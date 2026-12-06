@@ -13,6 +13,7 @@
 //! - [`transcript`]: token usage from transcript lines.
 //! - [`install`]: adds and removes the hooks in a Claude Code settings dir.
 
+pub mod hook;
 pub mod install;
 pub mod protocol;
 pub mod state;

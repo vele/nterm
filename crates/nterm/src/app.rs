@@ -641,7 +641,9 @@ impl App {
                 let path = Config::path();
                 #[cfg(windows)]
                 let result = std::process::Command::new("notepad.exe").arg(&path).spawn();
-                #[cfg(not(windows))]
+                #[cfg(target_os = "macos")]
+                let result = std::process::Command::new("open").arg("-t").arg(&path).spawn();
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let result = std::process::Command::new("xdg-open").arg(&path).spawn();
                 if let Err(e) = result {
                     log::warn!("could not open {}: {e}", path.display());
@@ -1412,7 +1414,9 @@ fn open_url(url: &str) {
     }
     #[cfg(windows)]
     let result = std::process::Command::new("explorer.exe").arg(url).spawn();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let result = std::process::Command::new("xdg-open").arg(url).spawn();
     if let Err(e) = result {
         log::warn!("could not open {url}: {e}");
@@ -1430,6 +1434,18 @@ fn profile_color(p: &Profile) -> Rgba {
         ProfileKind::User => 0xc49bf5,
     };
     [((hex >> 16) & 0xff) as f32 / 255.0, ((hex >> 8) & 0xff) as f32 / 255.0, (hex & 0xff) as f32 / 255.0, 1.0]
+}
+
+/// Decode an embedded PNG into a window icon.
+fn load_icon(png_bytes: &[u8]) -> Option<winit::window::Icon> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png_bytes)).read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    winit::window::Icon::from_rgba(buf, info.width, info.height).ok()
 }
 
 /// Resize direction when the pointer is on the edge of the (frameless) window.
@@ -1480,11 +1496,15 @@ impl ApplicationHandler<UserEvent> for App {
             .with_inner_size(LogicalSize::new(self.config.window.width, self.config.window.height))
             .with_min_inner_size(LogicalSize::new(420, 240))
             // nterm draws its own title bar: tabs and window controls live in it.
-            .with_decorations(false);
+            .with_decorations(false)
+            .with_window_icon(load_icon(include_bytes!("../../../assets/icon/nterm-64.png")));
         #[cfg(windows)]
         let attrs = {
             use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
-            attrs.with_undecorated_shadow(true).with_corner_preference(CornerPreference::Round)
+            attrs
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round)
+                .with_taskbar_icon(load_icon(include_bytes!("../../../assets/icon/nterm-256.png")))
         };
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),

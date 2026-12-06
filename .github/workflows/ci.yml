@@ -19,36 +19,86 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev jq
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
-  windows:
-    name: Build (Windows)
-    runs-on: windows-latest
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: Linux
+            os: ubuntu-22.04
+          - name: macOS
+            os: macos-14
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.name == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p nterm -p nterm-render -p nterm-config -p nterm-term
-      - run: cargo build --release -p nterm
+      - name: Version
+        shell: bash
+        run: echo "VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)" >> "$GITHUB_ENV"
+
+      - name: Test
+        if: matrix.name != 'Linux'
+        run: cargo test -p nterm -p nterm-render -p nterm-config -p nterm-term
+
+      - name: Package (Windows)
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release -p nterm --locked
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/nterm.exe dist/nterm.exe
+          Compress-Archive -Path target/release/nterm.exe, README.md, LICENSE-MIT, LICENSE-APACHE -DestinationPath "dist/nterm-$env:VERSION-windows-x64.zip"
+
+      - name: Package (Linux)
+        if: matrix.name == 'Linux'
+        run: |
+          cargo build --release -p nterm --locked
+          mkdir -p dist pkg/nterm
+          cp target/release/nterm packaging/linux/nterm.desktop packaging/linux/install.sh README.md LICENSE-MIT LICENSE-APACHE pkg/nterm/
+          cp assets/icon/nterm-256.png pkg/nterm/nterm.png
+          tar -C pkg -czf "dist/nterm-$VERSION-linux-x64.tar.gz" nterm
+
+      - name: Package (macOS)
+        if: matrix.name == 'macOS'
+        run: |
+          cargo build --release -p nterm --locked --target aarch64-apple-darwin
+          cargo build --release -p nterm --locked --target x86_64-apple-darwin
+          app=pkg/nterm.app/Contents
+          mkdir -p "$app/MacOS" "$app/Resources" dist
+          lipo -create -output "$app/MacOS/nterm" \
+            target/aarch64-apple-darwin/release/nterm target/x86_64-apple-darwin/release/nterm
+          cp assets/icon/nterm.icns "$app/Resources/nterm.icns"
+          sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$app/Info.plist"
+          codesign --force --deep --sign - pkg/nterm.app
+          ditto -c -k --keepParent pkg/nterm.app "dist/nterm-$VERSION-macos-universal.zip"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: nterm-windows-x64
-          path: target/release/nterm.exe
+          name: nterm-${{ matrix.name }}
+          path: dist/*
 
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, windows]
+    needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: nterm-windows-x64
-      - run: gh release create "$GITHUB_REF_NAME" nterm.exe --repo "$GITHUB_REPOSITORY" --title "nterm $GITHUB_REF_NAME" --generate-notes
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "nterm $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

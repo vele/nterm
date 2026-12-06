@@ -131,6 +131,67 @@ pub fn agent_view(tab: &str, session: &ClaudeSession, now: SystemTime) -> Option
     Some(AgentSessionView { tab: tab.to_string(), mark, headline, detail: detail.join(" · "), subagents })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookMode {
+    Event,
+    StatusLine,
+}
+
+/// Whether this process is Claude Code's hook: started as `nterm-hook.exe` (the copy
+/// the installer makes) or with `--claude-hook` / `--claude-statusline`.
+pub fn hook_mode() -> Option<HookMode> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--claude-statusline") => Some(HookMode::StatusLine),
+        Some("--claude-hook") => Some(HookMode::Event),
+        _ if is_hook_exe() && args.iter().any(|a| a == "--statusline") => Some(HookMode::StatusLine),
+        _ if is_hook_exe() => Some(HookMode::Event),
+        _ => None,
+    }
+}
+
+fn is_hook_exe() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().eq_ignore_ascii_case("nterm-hook")))
+        .unwrap_or(false)
+}
+
+/// Read the hook input from stdin and print the answer. Never fails loudly:
+/// a hook that errors would show up in Claude Code.
+pub fn run_hook(mode: HookMode) {
+    use std::io::{Read, Write};
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        return;
+    }
+    // Snapshots live next to the hook executable, or in <claude config>/nterm.
+    let here = if is_hook_exe() {
+        std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    } else {
+        std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| std::path::PathBuf::from(h).join(".claude")))
+            .map(|d| d.join("nterm"))
+    };
+    let Some(here) = here else { return };
+    let out = match mode {
+        HookMode::StatusLine => Some(nterm_claude::hook::statusline_output(&input, &here)),
+        HookMode::Event => {
+            if !nterm_claude::hook::enabled(|k| std::env::var(k).ok()) {
+                return;
+            }
+            let distro = std::env::var("WSL_DISTRO_NAME").ok();
+            nterm_claude::hook::event_output(&input, &here, distro.as_deref())
+        }
+    };
+    if let Some(out) = out {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{out}");
+        let _ = stdout.flush();
+    }
+}
+
 /// `nterm --install-claude-hooks` / `--uninstall-claude-hooks`: returns the report text.
 pub fn run_installer(uninstall: bool, distros: &[String]) -> String {
     let names: Vec<&str> = distros.iter().map(String::as_str).collect();
@@ -155,7 +216,13 @@ pub fn run_installer(uninstall: bool, distros: &[String]) -> String {
             }
             continue;
         }
-        match nterm_claude::install_hooks(&dir.path) {
+        // Claude Code on Windows may have no `sh`: use nterm itself as the hook there.
+        let native_hook = match dir.location {
+            nterm_claude::install::ClaudeDirLocation::Windows if cfg!(windows) => std::env::current_exe().ok(),
+            _ => None,
+        };
+        let options = nterm_claude::install::InstallOptions { native_hook, ..Default::default() };
+        match nterm_claude::install::install_hooks_with(&dir.path, &options) {
             Ok(r) => {
                 out.push_str(&format!("{place}: {}\n", r.settings_path.display()));
                 if !r.added.is_empty() {

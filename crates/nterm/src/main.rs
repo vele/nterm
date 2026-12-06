@@ -13,6 +13,11 @@ use anyhow::Result;
 use winit::event_loop::EventLoop;
 
 fn main() -> Result<()> {
+    // Running as Claude Code's hook or status line: answer and exit, no window.
+    if let Some(mode) = claude::hook_mode() {
+        claude::run_hook(mode);
+        return Ok(());
+    }
     let launch = match app::Launch::from_args(std::env::args().skip(1)) {
         Ok(l) => l,
         Err(msg) => {

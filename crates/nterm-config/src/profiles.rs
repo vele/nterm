@@ -12,11 +12,39 @@ fn profile(name: &str, command: impl Into<String>, args: &[&str], kind: ProfileK
     }
 }
 
+/// Wraps whatever prompt PowerShell ends up with (the user's profile, oh-my-posh…)
+/// so it also reports the current directory to nterm (OSC 9;9), which drives the
+/// git status. Runs after the profile, via -NoExit.
+pub const POWERSHELL_PROMPT_HOOK: &str = r#"if (-not $global:__nterm) { $global:__nterm = $function:prompt; function global:prompt { $p = $executionContext.SessionState.Path.CurrentLocation; $o = & $global:__nterm; if ($p.Provider.Name -eq 'FileSystem') { "$([char]27)]9;9;`"$($p.ProviderPath)`"$([char]27)\$o" } else { $o } } }"#;
+
+/// A PowerShell profile with the prompt hook, passed as -EncodedCommand (base64
+/// of UTF-16LE) so no quoting can break it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell(name: &str, exe: String) -> Profile {
+    let utf16: Vec<u8> = POWERSHELL_PROMPT_HOOK.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64(&utf16);
+    profile(name, exe, &["-NoLogo", "-NoExit", "-EncodedCommand", &encoded], ProfileKind::PowerShell)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
 pub(crate) fn fallback_profile() -> Profile {
     if cfg!(windows) {
         profile("cmd", "cmd.exe", &[], ProfileKind::Cmd)
     } else {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        // Apps started from the macOS Finder may have no $SHELL.
+        let default = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" };
+        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default.into());
         profile("shell", shell, &["-l"], ProfileKind::Unix)
     }
 }
@@ -30,9 +58,9 @@ pub fn detect_profiles() -> Vec<Profile> {
     if let Some(pwsh) = find_in_path("pwsh.exe")
         .or_else(|| existing(r"C:\Program Files\PowerShell\7\pwsh.exe"))
     {
-        out.push(profile("PowerShell", pwsh, &["-NoLogo"], ProfileKind::PowerShell));
+        out.push(powershell("PowerShell", pwsh));
     }
-    out.push(profile("Windows PowerShell", "powershell.exe", &["-NoLogo"], ProfileKind::PowerShell));
+    out.push(powershell("Windows PowerShell", "powershell.exe".into()));
 
     // WSL distros come right after PowerShell: they're the main reason to use nterm.
     out.extend(wsl_distros().into_iter().map(|d| {
@@ -100,6 +128,16 @@ pub fn detect_profiles() -> Vec<Profile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        let p = powershell("PowerShell", "pwsh.exe".into());
+        assert_eq!(p.args[..3], ["-NoLogo", "-NoExit", "-EncodedCommand"]);
+    }
 
     #[test]
     fn parses_utf16_wsl_list() {

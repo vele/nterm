@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=nterm
+GenericName=Terminal
+Comment=A GPU terminal built for working alongside coding agents
+Exec=nterm
+Icon=nterm
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;claude;
+StartupWMClass=nterm

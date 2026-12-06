@@ -67,6 +67,11 @@ pub const STATUSLINE_CHAIN_COMMAND: &str =
 pub const HOOK_TIMEOUT_SECS: u64 = 5;
 
 const HOOK_MARKER: &str = "nterm/nterm-hook.sh";
+
+/// Whether a status line command is one of nterm's.
+fn is_our_statusline(command: &str) -> bool {
+    command.contains(STATUSLINE_MARKER) || (command.contains(NATIVE_MARKER) && command.contains("--statusline"))
+}
 const STATUSLINE_MARKER: &str = "nterm/nterm-statusline.sh";
 const SCRIPT_DIR: &str = "nterm";
 const HOOK_FILE: &str = "nterm-hook.sh";
@@ -82,13 +87,21 @@ const BACKUP_SUFFIX: &str = ".nterm-backup";
 pub struct InstallOptions {
     /// Install nterm's status line command if the settings have none.
     pub statusline: bool,
+    /// For Claude Code on Windows: copy this nterm executable to
+    /// `<claude_dir>/nterm/nterm-hook.exe` and use it as the hook, run without a
+    /// shell, instead of the `sh` script (Windows may have no `sh`).
+    pub native_hook: Option<PathBuf>,
 }
 
 impl Default for InstallOptions {
     fn default() -> Self {
-        Self { statusline: true }
+        Self { statusline: true, native_hook: None }
     }
 }
+
+/// The native hook's file name; nterm runs as the hook when started under it.
+pub const NATIVE_HOOK_FILE: &str = "nterm-hook.exe";
+const NATIVE_MARKER: &str = "nterm/nterm-hook.exe";
 
 /// What happened to the `statusLine` setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +171,12 @@ pub fn install_hooks_with(claude_dir: &Path, options: &InstallOptions) -> Result
         .as_object_mut()
         .with_context(|| format!("{} is not a JSON object", settings_path.display()))?;
 
+    let native = options.native_hook.as_ref().map(|exe| (exe.clone(), claude_dir.join(SCRIPT_DIR).join(NATIVE_HOOK_FILE)));
+    if let Some((exe, dest)) = &native {
+        install_native_hook(exe, dest)?;
+    }
+    let native_path = native.as_ref().map(|(_, dest)| slashed(dest));
+
     let mut added = Vec::new();
     let mut updated = Vec::new();
     let mut unchanged = Vec::new();
@@ -173,7 +192,11 @@ pub fn install_hooks_with(claude_dir: &Path, options: &InstallOptions) -> Result
                 .or_insert_with(|| Value::Array(Vec::new()))
                 .as_array_mut()
                 .with_context(|| format!("hooks.{event} in settings.json is not an array"))?;
-            let list = match merge_hook(groups, &hook_handler(event)) {
+            let handler = match &native_path {
+                Some(path) => native_handler(event, path),
+                None => hook_handler(event),
+            };
+            let list = match merge_hook(groups, &handler) {
                 Merge::Added => &mut added,
                 Merge::Updated => &mut updated,
                 Merge::Unchanged => &mut unchanged,
@@ -183,7 +206,29 @@ pub fn install_hooks_with(claude_dir: &Path, options: &InstallOptions) -> Result
     }
 
     let script_dir = claude_dir.join(SCRIPT_DIR);
+    // The native status line goes through a shell (statusLine has no exec form), so
+    // only use it when its path needs no quoting.
+    let native_statusline = native_path.as_ref().filter(|p| !p.contains(' ')).map(|p| format!("{p} --statusline"));
     let statusline = match root.get_mut("statusLine") {
+        None | Some(Value::Null) if options.statusline && native_path.is_some() => match &native_statusline {
+            Some(cmd) => {
+                root.insert("statusLine".into(), json!({ "type": "command", "command": cmd }));
+                StatusLineOutcome::Installed
+            }
+            None => StatusLineOutcome::NotSet,
+        },
+        Some(current) if native_path.is_some() => {
+            let command = current.get("command").and_then(Value::as_str).map(str::to_owned);
+            match (command, &native_statusline) {
+                (Some(c), Some(cmd)) if is_our_statusline(&c) => {
+                    if let Some(obj) = current.as_object_mut() {
+                        obj.insert("command".into(), json!(cmd));
+                    }
+                    StatusLineOutcome::Ours
+                }
+                (other, _) => StatusLineOutcome::UserOwned(other),
+            }
+        }
         None | Some(Value::Null) if options.statusline => {
             root.insert("statusLine".into(), statusline_setting());
             StatusLineOutcome::Installed
@@ -215,9 +260,22 @@ pub fn install_hooks_with(claude_dir: &Path, options: &InstallOptions) -> Result
         }
     };
 
-    let hook_script = script_dir.join(HOOK_FILE);
-    write_script(&hook_script, HOOK_SCRIPT)?;
+    let hook_script = match &native {
+        Some((_, dest)) => {
+            // Scripts from an earlier sh-based install aren't used any more.
+            for file in [HOOK_FILE, STATUSLINE_FILE] {
+                let _ = fs::remove_file(script_dir.join(file));
+            }
+            dest.clone()
+        }
+        None => {
+            let path = script_dir.join(HOOK_FILE);
+            write_script(&path, HOOK_SCRIPT)?;
+            path
+        }
+    };
     let statusline_script = match statusline {
+        _ if native.is_some() => None,
         StatusLineOutcome::Installed | StatusLineOutcome::Ours | StatusLineOutcome::Chained(_) => {
             let path = script_dir.join(STATUSLINE_FILE);
             write_script(&path, STATUSLINE_SCRIPT)?;
@@ -280,7 +338,7 @@ pub fn uninstall_hooks(claude_dir: &Path) -> Result<UninstallReport> {
                 .get("statusLine")
                 .and_then(|s| s.get("command"))
                 .and_then(Value::as_str)
-                .is_some_and(|c| c.contains(STATUSLINE_MARKER));
+                .is_some_and(is_our_statusline);
             if ours {
                 // Put the user's own status line back if nterm's was chained to it.
                 let saved = fs::read_to_string(claude_dir.join(SCRIPT_DIR).join(CHAIN_JSON_FILE))
@@ -307,11 +365,13 @@ pub fn uninstall_hooks(claude_dir: &Path) -> Result<UninstallReport> {
 
     let script_dir = claude_dir.join(SCRIPT_DIR);
     let mut scripts_removed = Vec::new();
-    for file in [HOOK_FILE, STATUSLINE_FILE, CHAIN_CMD_FILE, CHAIN_JSON_FILE] {
+    for file in [HOOK_FILE, STATUSLINE_FILE, CHAIN_CMD_FILE, CHAIN_JSON_FILE, NATIVE_HOOK_FILE] {
         let path = script_dir.join(file);
         match fs::remove_file(&path) {
             Ok(()) => scripts_removed.push(path),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // The hook executable may be running right now; it's harmless left behind.
+            Err(_) if file == NATIVE_HOOK_FILE => {}
             Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
         }
     }
@@ -325,6 +385,17 @@ pub fn uninstall_hooks(claude_dir: &Path) -> Result<UninstallReport> {
         settings_changed,
         scripts_removed,
     })
+}
+
+/// The native handler: the copied executable, run directly (exec form). Claude Code
+/// versions without exec form run `command` in a shell, which works as long as the
+/// path has no spaces; the executable knows it's the hook by its name either way.
+fn native_handler(event: &str, path: &str) -> Value {
+    let mut handler = json!({ "type": "command", "command": path, "args": ["--claude-hook"] });
+    if event != "SessionEnd" {
+        handler["timeout"] = json!(HOOK_TIMEOUT_SECS);
+    }
+    handler
 }
 
 /// The handler nterm installs for `event`.
@@ -346,7 +417,34 @@ fn is_ours(handler: &Value) -> bool {
     handler
         .get("command")
         .and_then(Value::as_str)
-        .is_some_and(|c| c.contains(HOOK_MARKER))
+        .is_some_and(|c| c.contains(HOOK_MARKER) || c.contains(NATIVE_MARKER))
+}
+
+/// `path` with forward slashes, which both Git Bash and PowerShell accept.
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Copies the nterm executable to be the native hook. A copy that's busy (a
+/// hook running right now) is left as it is.
+fn install_native_hook(exe: &Path, dest: &Path) -> Result<()> {
+    if let Some(dir) = dest.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let same = fs::metadata(exe).ok().zip(fs::metadata(dest).ok()).is_some_and(|(a, b)| a.len() == b.len())
+        && fs::read(exe).ok() == fs::read(dest).ok();
+    if same {
+        return Ok(());
+    }
+    let tmp = dest.with_extension("exe.new");
+    fs::copy(exe, &tmp).with_context(|| format!("copying {} to {}", exe.display(), tmp.display()))?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        if !dest.exists() {
+            return Err(e).with_context(|| format!("installing {}", dest.display()));
+        }
+    }
+    Ok(())
 }
 
 enum Merge {
@@ -694,6 +792,38 @@ mod tests {
     }
 
     #[test]
+    fn native_hook_for_windows() {
+        let tmp = TempDir::new();
+        let exe = tmp.0.join("fake-nterm.exe");
+        fs::write(&exe, b"MZ fake").unwrap();
+        // An earlier sh-based install gets replaced.
+        install_hooks(&tmp.0).unwrap();
+        let options = InstallOptions { native_hook: Some(exe.clone()), ..Default::default() };
+        let report = install_hooks_with(&tmp.0, &options).unwrap();
+        assert_eq!(report.updated.len(), HOOK_EVENTS.len());
+        let dest = tmp.0.join("nterm").join(NATIVE_HOOK_FILE);
+        assert_eq!(fs::read(&dest).unwrap(), b"MZ fake");
+        let settings = read(&tmp.0.join("settings.json"));
+        let stop = &settings["hooks"]["Stop"][0]["hooks"][0];
+        assert_eq!(stop["command"], slashed(&dest));
+        assert_eq!(stop["args"], json!(["--claude-hook"]));
+        assert_eq!(settings["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(!stop["command"].as_str().unwrap().contains('\\'));
+        // The sh status line from before becomes the native one (no spaces in temp paths here).
+        if !slashed(&dest).contains(' ') {
+            assert_eq!(report.statusline, StatusLineOutcome::Ours);
+            assert_eq!(settings["statusLine"]["command"], format!("{} --statusline", slashed(&dest)));
+        }
+        // Again: unchanged.
+        assert!(!install_hooks_with(&tmp.0, &options).unwrap().settings_changed);
+        let un = uninstall_hooks(&tmp.0).unwrap();
+        assert_eq!(un.removed.len(), HOOK_EVENTS.len());
+        assert!(!dest.exists());
+        let settings = read(&tmp.0.join("settings.json"));
+        assert!(settings.get("statusLine").is_none() && settings.get("hooks").is_none());
+    }
+
+    #[test]
     fn install_fresh_with_statusline_and_upgrade() {
         let tmp = TempDir::new();
         let report = install_hooks(&tmp.0).unwrap();
@@ -729,7 +859,7 @@ mod tests {
     #[test]
     fn without_statusline_and_bad_settings() {
         let tmp = TempDir::new();
-        let report = install_hooks_with(&tmp.0, &InstallOptions { statusline: false }).unwrap();
+        let report = install_hooks_with(&tmp.0, &InstallOptions { statusline: false, native_hook: None }).unwrap();
         assert_eq!(report.statusline, StatusLineOutcome::NotSet);
         assert!(
             read(&tmp.0.join("settings.json"))

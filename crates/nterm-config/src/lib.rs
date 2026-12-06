@@ -82,8 +82,8 @@ impl Default for FontConfig {
         Self {
             // JetBrains Mono ships inside nterm, so the first entry always resolves.
             family: vec!["JetBrains Mono".into(), "Cascadia Mono".into(), "Consolas".into()],
-            size: 11.0,
-            line_height: 1.35,
+            size: 9.0,
+            line_height: 1.3,
         }
     }
 }
@@ -280,8 +280,8 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 
 [font]
 # family = ["JetBrains Mono", "Cascadia Mono", "Consolas"]   # JetBrains Mono is built in
-# size = 11.0
-# line_height = 1.35
+# size = 9.0       # points; Ctrl+= / Ctrl+- zoom
+# line_height = 1.3
 
 [window]
 # width = 1280

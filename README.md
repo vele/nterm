@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/intro.png" width="720" alt="nterm's startup animation: a pixel logo assembling itself"></p>
 
-# nterm
+# <img src="assets/icon/nterm-256.png" width="40" align="top" alt=""> nterm
 
 A GPU-rendered terminal for Windows, written in Rust, built for working alongside coding
 agents. It knows when Claude Code is running in a tab and what it's doing, shows the
@@ -34,8 +34,15 @@ scenes rather than a real session.
 
 ## Install
 
-Grab `nterm.exe` from [Releases](https://github.com/vele/nterm/releases) (a single file,
-nothing to install), or build it.
+Download from [Releases](https://github.com/vele/nterm/releases):
+
+| Platform | File | |
+|---|---|---|
+| Windows 10/11 (x64) | `nterm.exe` or `nterm-…-windows-x64.zip` | A single file; run it from anywhere. |
+| macOS 11+ (Apple silicon and Intel) | `nterm-…-macos-universal.zip` | Unzip, move `nterm.app` to Applications. It isn't notarized yet: the first time, right-click it and choose Open. |
+| Linux (x64) | `nterm-…-linux-x64.tar.gz` | Unzip and run `./install.sh` (puts `nterm` in `~/.local/bin` with a menu entry). |
+
+Windows is the main platform. The macOS and Linux builds are new; reports welcome.
 
 ## Build
 
@@ -94,9 +101,15 @@ recorded in their final state.
 ### Claude Code
 
 Run `nterm --install-claude-hooks` once (or pick "Install Claude Code hooks" in the
-command palette). It adds a small hook to `~/.claude/settings.json`,
-on Windows and in each WSL distro, backing the file up first and keeping your own hooks
-and status line; `--uninstall-claude-hooks` removes it. The hook makes Claude Code send
+command palette). It adds a small hook to `~/.claude/settings.json`, on Windows and in
+each WSL distro, backing the file up first and keeping your own hooks. If you already
+have a status line, nterm's runs in front of it and then shows yours unchanged (that's
+where cost and context % come from). `--uninstall-claude-hooks` puts everything back.
+
+It works wherever you run Claude Code: inside WSL (a POSIX `sh` hook), or natively on
+Windows from PowerShell, with or without Git Bash. For native Windows, nterm copies
+itself to `%USERPROFILE%\.claude\nterm\nterm-hook.exe`, which Claude Code runs directly,
+with no shell involved. The hook makes Claude Code send
 its state to nterm through a private OSC 777 sequence. That works inside WSL, over SSH and
 in containers, without any networking.
 
@@ -112,17 +125,15 @@ When Claude runs in a tab:
 When a tab's directory is inside a git repo, the status bar shows the repo and branch,
 the branch's PR, and its CI state: green ✓, red ✗ failing, or yellow ● running. The data
 comes from your `gh` login (or `GITHUB_TOKEN`), and WSL repos are read directly from
-`\\wsl.localhost` without running git. Bash in WSL reports its directory already. For
-PowerShell, add this to `$PROFILE`:
-
-```powershell
-function prompt { $p = $executionContext.SessionState.Path.CurrentLocation; "$([char]27)]9;9;`"$p`"$([char]27)\PS $p> " }
-```
+`\\wsl.localhost` without running git. This needs the shell to report its directory:
+Bash in WSL does already, and nterm starts PowerShell with a small prompt wrapper that
+does it (your own prompt, oh-my-posh included, still shows).
 
 ## Config
 
 `%APPDATA%\nterm\config.toml`, created on first run with every option commented out.
-Changes apply as soon as you save. You can set fonts (JetBrains Mono is bundled), the
+Changes apply as soon as you save. You can set fonts (JetBrains Mono is bundled, 9 pt by
+default; Ctrl+= / Ctrl+- zoom), the
 theme, padding, the status bar, history retention, the cursor (`blink`, `smooth`), the
 startup animation (`window.intro = false` turns it off), and extra `[[profiles]]`.
 
