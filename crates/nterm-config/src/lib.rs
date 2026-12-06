@@ -1,0 +1,340 @@
+//! nterm configuration: TOML file, theme, fonts and shell profiles.
+//!
+//! The config lives at `%APPDATA%\nterm\config.toml` on Windows and
+//! `~/.config/nterm/config.toml` elsewhere. Missing fields fall back to defaults,
+//! so an empty file is a valid config.
+
+mod profiles;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub use profiles::detect_profiles;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    pub font: FontConfig,
+    pub theme: Theme,
+    pub window: WindowConfig,
+    pub cursor: CursorConfig,
+    /// Lines of scrollback history per pane.
+    pub scrollback: usize,
+    /// Name of the profile opened in new tabs. Defaults to the first detected profile.
+    pub default_profile: Option<String>,
+    /// Show WSL distros, PowerShell, cmd and Git Bash automatically.
+    pub detect_profiles: bool,
+    /// Extra or overriding profiles. A profile with the same name as a detected one replaces it.
+    pub profiles: Vec<Profile>,
+    pub status_bar: StatusBarConfig,
+    pub history: HistoryConfig,
+}
+
+/// Searchable on-disk history of everything printed in every pane.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HistoryConfig {
+    pub enabled: bool,
+    /// Delete history older than this many days.
+    pub days: u64,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self { enabled: true, days: 14 }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            font: FontConfig::default(),
+            theme: Theme::default(),
+            window: WindowConfig::default(),
+            cursor: CursorConfig::default(),
+            scrollback: 10_000,
+            default_profile: None,
+            detect_profiles: true,
+            profiles: Vec::new(),
+            status_bar: StatusBarConfig::default(),
+            history: HistoryConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FontConfig {
+    /// Font family names, tried in order. Missing glyphs fall back to system fonts.
+    pub family: Vec<String>,
+    /// Size in points (scaled by the monitor's DPI).
+    pub size: f32,
+    /// Line height as a multiple of the font size.
+    pub line_height: f32,
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        Self {
+            // JetBrains Mono ships inside nterm, so the first entry always resolves.
+            family: vec!["JetBrains Mono".into(), "Cascadia Mono".into(), "Consolas".into()],
+            size: 11.0,
+            line_height: 1.35,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WindowConfig {
+    pub width: u32,
+    pub height: u32,
+    /// Padding around the terminal grid, in logical pixels.
+    pub padding: f32,
+    /// Play the logo animation at startup.
+    pub intro: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self { width: 1280, height: 800, padding: 12.0, intro: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CursorConfig {
+    /// Blink while you type; goes solid after a few seconds idle.
+    pub blink: bool,
+    /// Glide between positions instead of jumping.
+    pub smooth: bool,
+}
+
+impl Default for CursorConfig {
+    fn default() -> Self {
+        Self { blink: true, smooth: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StatusBarConfig {
+    pub enabled: bool,
+    /// How often CPU/memory figures refresh, in milliseconds.
+    pub refresh_ms: u64,
+}
+
+impl Default for StatusBarConfig {
+    fn default() -> Self {
+        Self { enabled: true, refresh_ms: 1000 }
+    }
+}
+
+/// Colors as `#rrggbb` strings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Theme {
+    pub foreground: String,
+    pub background: String,
+    pub cursor: String,
+    pub selection: String,
+    /// Tab bar / status bar background.
+    pub chrome: String,
+    /// Accent color for the active tab and progress bars.
+    pub accent: String,
+    /// The 16 ANSI colors: 8 normal followed by 8 bright.
+    pub ansi: [String; 16],
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        // nterm's default dark theme.
+        let ansi = [
+            "#1d202f", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5",
+            "#414868", "#ff8fa3", "#b9f27c", "#ffc777", "#8db0ff", "#c7a9ff", "#a4daff", "#e6ebff",
+        ]
+        .map(String::from);
+        Self {
+            foreground: "#c8d0e8".into(),
+            background: "#14161f".into(),
+            cursor: "#8fb4ff".into(),
+            selection: "#2e3a5c".into(),
+            chrome: "#0d0f15".into(),
+            accent: "#8fb4ff".into(),
+            ansi,
+        }
+    }
+}
+
+/// A shell that can be opened in a tab.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: HashMap<String, String>,
+    /// Where the profile came from; not read from the config file.
+    #[serde(skip)]
+    pub kind: ProfileKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProfileKind {
+    #[default]
+    User,
+    PowerShell,
+    Cmd,
+    GitBash,
+    Wsl,
+    Unix,
+}
+
+/// RGB color parsed from the theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim().trim_start_matches('#');
+        if s.len() != 6 {
+            return None;
+        }
+        let v = u32::from_str_radix(s, 16).ok()?;
+        Some(Self { r: (v >> 16) as u8, g: (v >> 8) as u8, b: v as u8 })
+    }
+
+    pub fn to_f32(self) -> [f32; 4] {
+        [self.r as f32 / 255.0, self.g as f32 / 255.0, self.b as f32 / 255.0, 1.0]
+    }
+}
+
+impl Theme {
+    pub fn color(&self, s: &str) -> Rgb {
+        Rgb::parse(s).unwrap_or(Rgb { r: 255, g: 0, b: 255 })
+    }
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("nterm").join("config.toml")
+    }
+
+    /// Load the config, writing a commented default file on first run.
+    pub fn load() -> Result<Self> {
+        let path = Self::path();
+        if !path.exists() {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).ok();
+            }
+            std::fs::write(&path, DEFAULT_CONFIG).ok();
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn modified() -> Option<SystemTime> {
+        std::fs::metadata(Self::path()).and_then(|m| m.modified()).ok()
+    }
+
+    /// Detected profiles merged with the user's own, user profiles winning on name clashes.
+    pub fn all_profiles(&self) -> Vec<Profile> {
+        let mut out = if self.detect_profiles { detect_profiles() } else { Vec::new() };
+        for p in &self.profiles {
+            match out.iter_mut().find(|d| d.name == p.name) {
+                Some(existing) => *existing = p.clone(),
+                None => out.push(p.clone()),
+            }
+        }
+        if out.is_empty() {
+            out.push(profiles::fallback_profile());
+        }
+        out
+    }
+
+    pub fn default_profile_index(&self, profiles: &[Profile]) -> usize {
+        self.default_profile
+            .as_ref()
+            .and_then(|name| profiles.iter().position(|p| &p.name == name))
+            .unwrap_or(0)
+    }
+}
+
+const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live.
+# Every setting is optional; delete a line to get the default back.
+
+# scrollback = 10000
+# default_profile = "Ubuntu"      # a profile name; see the profile menu (Ctrl+Shift+P)
+# detect_profiles = true          # PowerShell, cmd, Git Bash and every WSL distro
+
+[font]
+# family = ["JetBrains Mono", "Cascadia Mono", "Consolas"]   # JetBrains Mono is built in
+# size = 11.0
+# line_height = 1.35
+
+[window]
+# width = 1280
+# height = 800
+# padding = 12.0
+# intro = true      # logo animation at startup (any key skips it)
+
+[cursor]
+# blink = true
+# smooth = true     # glide between positions
+
+[status_bar]
+# enabled = true
+# refresh_ms = 1000
+
+[history]
+# enabled = true    # keep a searchable text log of every pane (Ctrl+Shift+F, then Tab)
+# days = 14
+
+[theme]
+# foreground = "#c8d0e8"
+# background = "#14161f"
+# chrome     = "#0d0f15"   # title bar and status bar
+# cursor     = "#8fb4ff"
+# selection  = "#2e3a5c"
+# accent     = "#8fb4ff"
+
+# Add your own shells:
+# [[profiles]]
+# name = "Dev box"
+# command = "ssh"
+# args = ["dev.example.com"]
+"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_config_is_default() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn default_config_file_parses() {
+        let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn parses_hex() {
+        assert_eq!(Rgb::parse("#ff8000"), Some(Rgb { r: 255, g: 128, b: 0 }));
+        assert_eq!(Rgb::parse("nope"), None);
+    }
+}

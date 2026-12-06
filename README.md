@@ -1,0 +1,156 @@
+<p align="center"><img src="docs/intro.png" width="720" alt="nterm's startup animation: a pixel logo assembling itself"></p>
+
+# nterm
+
+A GPU-rendered terminal for Windows, written in Rust, built for working alongside coding
+agents. It knows when Claude Code is running in a tab and what it's doing, shows the
+GitHub PR and CI state of the repo you're in, and remembers everything every tab printed
+so you can search back through days of output.
+
+![nterm with Claude Code working in a WSL tab](docs/hero.png)
+
+- **Claude Code aware.** A ✳ on the tab pulses while Claude works and turns into a yellow ●
+  when it needs you. The status bar shows the model, the current tool, subagents, cost and
+  context. Ctrl+Shift+A lists every session in every tab, with its subagents.
+- **GitHub in the status bar.** Branch, the branch's PR, and its CI result, for the
+  directory each tab is in, including repos inside WSL.
+- **History you can search.** Ctrl+Shift+F searches the scrollback; press Tab to search
+  every line any tab printed over the last two weeks, with timestamps and context.
+- **Command palette.** Ctrl+Shift+P: every action, profile and open tab, fuzzy-matched.
+- **Windows-native, WSL-first.** ConPTY, DX12, frameless window with tabs in the title
+  bar. WSL distros, PowerShell, Git Bash and cmd are detected automatically.
+- **Live resources.** CPU and memory for each tab's process tree, the whole system and
+  the WSL VM; `OSC 9;4` progress bars on tabs.
+- Ctrl+click links (plain URLs and `OSC 8`), a cursor that glides and blinks, true color,
+  ligature-free JetBrains Mono bundled, and shortcuts that work on any keyboard layout.
+
+| | |
+|---|---|
+| ![Claude Code sessions panel](docs/agents.png) | ![Command palette](docs/palette.png) |
+| ![History search across days](docs/history.png) | ![Intro](docs/intro-still.png) |
+
+These screenshots are rendered offscreen by `nterm --render-demo docs/`, from scripted
+scenes rather than a real session.
+
+## Install
+
+Grab `nterm.exe` from [Releases](https://github.com/vele/nterm/releases) (a single file,
+nothing to install), or build it.
+
+## Build
+
+On Windows, `cargo build --release` works as usual. nterm is mostly developed in WSL and
+cross-compiled to a Windows `.exe`:
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+sudo apt install mingw-w64
+cargo build --release --target x86_64-pc-windows-gnu
+# -> target/x86_64-pc-windows-gnu/release/nterm.exe
+cargo test
+```
+
+## Use
+
+```
+nterm [-p|--profile NAME]... [-e|--exec COMMAND [ARGS...]]
+
+nterm -p Ubuntu                 # open a WSL tab
+nterm -p PowerShell -p Ubuntu   # two tabs
+nterm -p Ubuntu -e claude       # run Claude Code inside the distro
+```
+
+| Keys | Action |
+|---|---|
+| Ctrl+Shift+T | New tab (default profile) |
+| Ctrl+Shift+P | Command palette: actions, profiles, tabs |
+| The ⌄ button | Profile menu: PowerShell, cmd, Git Bash, every WSL distro |
+| Ctrl+Shift+W, or middle-click a tab | Close tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+Alt+1…9 | Go to tab N |
+| Ctrl+Shift+F | Search the scrollback; **Tab** switches to all history on disk |
+| Ctrl+Shift+A | Claude Code sessions and their subagents, in every tab |
+| Ctrl+Shift+G | Open the current branch's PR (or the repo) on GitHub |
+| Ctrl+C with a selection, Ctrl+Shift+C | Copy |
+| Ctrl+Shift+V, Shift+Insert, right-click | Paste (right-click copies if something is selected) |
+| Ctrl+click | Open a link |
+| Shift+PageUp / PageDown, mouse wheel | Scroll |
+| Ctrl+= / Ctrl+- / Ctrl+0 | Zoom |
+| F11 | Full screen |
+
+Shortcuts go by key position, so they work the same on Cyrillic and other layouts.
+
+### Search and history
+
+Ctrl+Shift+F searches the scrollback: matches are highlighted, Enter / Shift+Enter (or ↑/↓)
+step older and newer, and a query with capitals is case-sensitive. Press **Tab** to search
+**history** instead: every line any tab printed, kept on disk as timestamped text for
+`history.days` days (default 14) under `%LOCALAPPDATA%\nterm\history`. Results show when
+each line was printed ("14:03:22  2h13m ago") and which profile printed it, with the
+surrounding lines previewed; Enter copies the line. Full-screen apps (vim, htop) aren't
+recorded, and redrawing UIs such as progress bars and Claude Code's prompt are only
+recorded in their final state.
+
+### Claude Code
+
+Run `nterm --install-claude-hooks` once (or pick "Install Claude Code hooks" in the
+command palette). It adds a small hook to `~/.claude/settings.json`,
+on Windows and in each WSL distro, backing the file up first and keeping your own hooks
+and status line; `--uninstall-claude-hooks` removes it. The hook makes Claude Code send
+its state to nterm through a private OSC 777 sequence. That works inside WSL, over SSH and
+in containers, without any networking.
+
+When Claude runs in a tab:
+- The tab shows a ✳ that pulses while it works, or a yellow ● when it needs your input.
+- The status bar shows the model, what it's doing (e.g. "Edit src/app.rs"), running
+  subagents, cost and context use.
+- Ctrl+Shift+A lists every session and its subagents; Enter jumps to that tab.
+- The taskbar flashes when a background session finishes or asks for something.
+
+### GitHub
+
+When a tab's directory is inside a git repo, the status bar shows the repo and branch,
+the branch's PR, and its CI state: green ✓, red ✗ failing, or yellow ● running. The data
+comes from your `gh` login (or `GITHUB_TOKEN`), and WSL repos are read directly from
+`\\wsl.localhost` without running git. Bash in WSL reports its directory already. For
+PowerShell, add this to `$PROFILE`:
+
+```powershell
+function prompt { $p = $executionContext.SessionState.Path.CurrentLocation; "$([char]27)]9;9;`"$p`"$([char]27)\PS $p> " }
+```
+
+## Config
+
+`%APPDATA%\nterm\config.toml`, created on first run with every option commented out.
+Changes apply as soon as you save. You can set fonts (JetBrains Mono is bundled), the
+theme, padding, the status bar, history retention, the cursor (`blink`, `smooth`), the
+startup animation (`window.intro = false` turns it off), and extra `[[profiles]]`.
+
+## Layout
+
+| Crate | What it does |
+|---|---|
+| `nterm` | Window, tabs, input, search, command palette, links, demo scenes, wiring |
+| `nterm-render` | wgpu renderer: one instanced pipeline, glyph atlas, shapes and glows drawn in the shader, the intro; renders to a window or offscreen |
+| `nterm-term` | Panes: ConPTY/PTY, alacritty_terminal grid, OSC scanner (progress, cwd, Claude events), history recorder |
+| `nterm-config` | TOML config, theme, shell profile detection (WSL distros, PowerShell, Git Bash, cmd) |
+| `nterm-sysmon` | CPU and memory per pane process tree, system-wide, and the WSL VM |
+| `nterm-git` | Repo, branch, PR and CI status for the pane's directory (works on WSL paths) |
+| `nterm-claude` | Claude Code hook protocol, session and subagent state, hook installer |
+
+## Roadmap
+
+- **Claude Code agents**: start parallel Claude Code sessions, each in its own git
+  worktree and optionally its own container. Containers go through the Docker Engine API,
+  so [Kiri](https://github.com/libracoder/kiri) (a light Rust container runtime that speaks
+  that API on Windows through WSL 2), Docker Desktop and Podman all work. Plus a panel to
+  watch, review and merge their work.
+- Split panes and a custom tab title per pane.
+- GPU usage in the status bar; an MSI installer and auto-update.
+
+## License
+
+MIT or Apache-2.0, at your option.
+
+Fonts: JetBrains Mono, © The JetBrains Mono Project Authors, SIL Open Font License 1.1
+(`crates/nterm-render/fonts/OFL.txt`).

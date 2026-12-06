@@ -1,0 +1,750 @@
+//! Installs nterm's hooks into a Claude Code settings directory.
+//!
+//! [`install_hooks`] merges one command hook per event in [`HOOK_EVENTS`] into
+//! `<claude_dir>/settings.json` and writes the hook script to
+//! `<claude_dir>/nterm/nterm-hook.sh`. Everything else in the settings file
+//! is kept, including the user's own hooks, and running it again changes
+//! nothing. The first change backs the file up to `settings.json.nterm-backup`.
+//!
+//! nterm also offers a status line command (it is what gives nterm the model
+//! name, cost and context use), but only where none is set: a user's own
+//! `statusLine` is reported and left alone.
+//!
+//! The hook command finds the script through `$CLAUDE_CONFIG_DIR` or
+//! `$HOME/.claude`, so the same settings work whether they were written from
+//! inside WSL or from Windows through `\\wsl.localhost`, and for Claude Code
+//! on Windows itself (where hooks run in Git Bash).
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+
+/// The hook events nterm listens to.
+///
+/// `SessionEnd` may never reach nterm: Claude Code discards that hook's JSON
+/// output, and the interface is closing anyway.
+pub const HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Notification",
+    "SubagentStart",
+    "SubagentStop",
+    "Stop",
+    "StopFailure",
+    "PreCompact",
+    "PostCompact",
+    "PostModelSwitch",
+];
+
+/// The hook script (POSIX sh).
+pub const HOOK_SCRIPT: &str = include_str!("../scripts/nterm-hook.sh");
+
+/// The status line script (POSIX sh).
+pub const STATUSLINE_SCRIPT: &str = include_str!("../scripts/nterm-statusline.sh");
+
+/// The command each hook runs.
+pub const HOOK_COMMAND: &str = r#"sh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/nterm/nterm-hook.sh""#;
+
+/// The status line command nterm installs when none is set.
+pub const STATUSLINE_COMMAND: &str =
+    r#"sh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/nterm/nterm-statusline.sh""#;
+
+/// Seconds Claude Code waits for the hook (it normally takes ~15 ms).
+pub const HOOK_TIMEOUT_SECS: u64 = 5;
+
+const HOOK_MARKER: &str = "nterm/nterm-hook.sh";
+const STATUSLINE_MARKER: &str = "nterm/nterm-statusline.sh";
+const SCRIPT_DIR: &str = "nterm";
+const HOOK_FILE: &str = "nterm-hook.sh";
+const STATUSLINE_FILE: &str = "nterm-statusline.sh";
+const BACKUP_SUFFIX: &str = ".nterm-backup";
+
+/// Options for [`install_hooks_with`].
+#[derive(Debug, Clone)]
+pub struct InstallOptions {
+    /// Install nterm's status line command if the settings have none.
+    pub statusline: bool,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self { statusline: true }
+    }
+}
+
+/// What happened to the `statusLine` setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusLineOutcome {
+    /// None was set, so nterm's was installed.
+    Installed,
+    /// nterm's was already there (and is now current).
+    Ours,
+    /// The user has their own; it was left alone. Holds its command, if any.
+    /// nterm then gets no cost or context percentage, only transcript usage.
+    UserOwned(Option<String>),
+    /// None is set and none was installed.
+    NotSet,
+}
+
+/// The result of [`install_hooks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallReport {
+    pub settings_path: PathBuf,
+    /// Set when this run made the backup.
+    pub backup_path: Option<PathBuf>,
+    pub hook_script: PathBuf,
+    /// The status line script, when nterm's status line is in use.
+    pub statusline_script: Option<PathBuf>,
+    /// Events that got nterm's hook.
+    pub added: Vec<String>,
+    /// Events whose nterm hook was out of date and was replaced.
+    pub updated: Vec<String>,
+    /// Events that already had the current hook.
+    pub unchanged: Vec<String>,
+    pub statusline: StatusLineOutcome,
+    /// Whether settings.json was rewritten.
+    pub settings_changed: bool,
+}
+
+/// The result of [`uninstall_hooks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UninstallReport {
+    pub settings_path: PathBuf,
+    /// Events nterm's hook was removed from.
+    pub removed: Vec<String>,
+    /// Whether nterm's status line was removed.
+    pub statusline_removed: bool,
+    /// Whether settings.json was rewritten.
+    pub settings_changed: bool,
+    /// Script files that were deleted.
+    pub scripts_removed: Vec<PathBuf>,
+}
+
+/// Installs nterm's hooks (and status line, if none is set) into
+/// `<claude_dir>/settings.json`. See the module docs.
+pub fn install_hooks(claude_dir: &Path) -> Result<InstallReport> {
+    install_hooks_with(claude_dir, &InstallOptions::default())
+}
+
+/// [`install_hooks`] with options.
+pub fn install_hooks_with(claude_dir: &Path, options: &InstallOptions) -> Result<InstallReport> {
+    let settings_path = claude_dir.join("settings.json");
+    let original = read_settings(&settings_path)?;
+    let mut settings = original
+        .clone()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let root = settings
+        .as_object_mut()
+        .with_context(|| format!("{} is not a JSON object", settings_path.display()))?;
+
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+    let mut unchanged = Vec::new();
+    {
+        let hooks = root
+            .entry("hooks")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .context("\"hooks\" in settings.json is not an object")?;
+        for &event in HOOK_EVENTS {
+            let groups = hooks
+                .entry(event)
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .with_context(|| format!("hooks.{event} in settings.json is not an array"))?;
+            let list = match merge_hook(groups, &hook_handler(event)) {
+                Merge::Added => &mut added,
+                Merge::Updated => &mut updated,
+                Merge::Unchanged => &mut unchanged,
+            };
+            list.push(event.to_owned());
+        }
+    }
+
+    let statusline = match root.get_mut("statusLine") {
+        None | Some(Value::Null) if options.statusline => {
+            root.insert("statusLine".into(), statusline_setting());
+            StatusLineOutcome::Installed
+        }
+        None | Some(Value::Null) => StatusLineOutcome::NotSet,
+        Some(current) => {
+            let command = current.get("command").and_then(Value::as_str);
+            if command.is_some_and(|c| c.contains(STATUSLINE_MARKER)) {
+                if let Some(obj) = current.as_object_mut() {
+                    obj.insert("type".into(), json!("command"));
+                    obj.insert("command".into(), json!(STATUSLINE_COMMAND));
+                }
+                StatusLineOutcome::Ours
+            } else {
+                StatusLineOutcome::UserOwned(command.map(str::to_owned))
+            }
+        }
+    };
+
+    let script_dir = claude_dir.join(SCRIPT_DIR);
+    let hook_script = script_dir.join(HOOK_FILE);
+    write_script(&hook_script, HOOK_SCRIPT)?;
+    let statusline_script = match statusline {
+        StatusLineOutcome::Installed | StatusLineOutcome::Ours => {
+            let path = script_dir.join(STATUSLINE_FILE);
+            write_script(&path, STATUSLINE_SCRIPT)?;
+            Some(path)
+        }
+        _ => None,
+    };
+
+    let settings_changed = original.as_ref() != Some(&settings);
+    let backup_path = if settings_changed {
+        let backup = backup_settings(&settings_path, original.is_some())?;
+        write_settings(&settings_path, &settings)?;
+        backup
+    } else {
+        None
+    };
+
+    Ok(InstallReport {
+        settings_path,
+        backup_path,
+        hook_script,
+        statusline_script,
+        added,
+        updated,
+        unchanged,
+        statusline,
+        settings_changed,
+    })
+}
+
+/// Removes everything [`install_hooks`] added: nterm's hook handlers (from
+/// any event), nterm's status line, and the scripts. Hooks and settings of
+/// the user's own are kept, as is the backup.
+pub fn uninstall_hooks(claude_dir: &Path) -> Result<UninstallReport> {
+    let settings_path = claude_dir.join("settings.json");
+    let original = read_settings(&settings_path)?;
+    let mut removed = Vec::new();
+    let mut statusline_removed = false;
+    let mut settings_changed = false;
+
+    if let Some(original) = &original {
+        let mut settings = original.clone();
+        if let Some(root) = settings.as_object_mut() {
+            if let Some(Value::Object(hooks)) = root.get_mut("hooks") {
+                for (event, groups) in hooks.iter_mut() {
+                    if let Value::Array(groups) = groups
+                        && remove_ours(groups)
+                    {
+                        removed.push(event.clone());
+                    }
+                }
+                hooks.retain(|event, groups| {
+                    !(removed.contains(event) && groups.as_array().is_some_and(Vec::is_empty))
+                });
+                if hooks.is_empty() && !removed.is_empty() {
+                    root.remove("hooks");
+                }
+            }
+            let ours = root
+                .get("statusLine")
+                .and_then(|s| s.get("command"))
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains(STATUSLINE_MARKER));
+            if ours {
+                root.remove("statusLine");
+                statusline_removed = true;
+            }
+        }
+        if &settings != original {
+            backup_settings(&settings_path, true)?;
+            write_settings(&settings_path, &settings)?;
+            settings_changed = true;
+        }
+    }
+
+    let script_dir = claude_dir.join(SCRIPT_DIR);
+    let mut scripts_removed = Vec::new();
+    for file in [HOOK_FILE, STATUSLINE_FILE] {
+        let path = script_dir.join(file);
+        match fs::remove_file(&path) {
+            Ok(()) => scripts_removed.push(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+    let _ = fs::remove_dir_all(script_dir.join("status"));
+    let _ = fs::remove_dir(&script_dir); // only if empty
+
+    Ok(UninstallReport {
+        settings_path,
+        removed,
+        statusline_removed,
+        settings_changed,
+        scripts_removed,
+    })
+}
+
+/// The handler nterm installs for `event`.
+fn hook_handler(event: &str) -> Value {
+    let mut handler = json!({ "type": "command", "command": HOOK_COMMAND });
+    // SessionEnd hooks share a 1.5 s budget that a longer per-hook timeout
+    // raises; leave it alone there.
+    if event != "SessionEnd" {
+        handler["timeout"] = json!(HOOK_TIMEOUT_SECS);
+    }
+    handler
+}
+
+fn statusline_setting() -> Value {
+    json!({ "type": "command", "command": STATUSLINE_COMMAND })
+}
+
+fn is_ours(handler: &Value) -> bool {
+    handler
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.contains(HOOK_MARKER))
+}
+
+enum Merge {
+    Added,
+    Updated,
+    Unchanged,
+}
+
+/// Puts `wanted` into an event's matcher groups: replaces the first nterm
+/// handler found, drops any further copies, or adds a new group.
+fn merge_hook(groups: &mut Vec<Value>, wanted: &Value) -> Merge {
+    let mut result = None;
+    for group in groups.iter_mut() {
+        let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut i = 0;
+        while i < handlers.len() {
+            if !is_ours(&handlers[i]) {
+                i += 1;
+            } else if result.is_some() {
+                handlers.remove(i);
+                result = Some(Merge::Updated);
+            } else {
+                result = Some(if &handlers[i] == wanted {
+                    Merge::Unchanged
+                } else {
+                    handlers[i] = wanted.clone();
+                    Merge::Updated
+                });
+                i += 1;
+            }
+        }
+    }
+    // Groups emptied by dropping duplicates.
+    groups.retain(|g| {
+        g.get("hooks")
+            .and_then(Value::as_array)
+            .is_none_or(|h| !h.is_empty())
+    });
+    result.unwrap_or_else(|| {
+        groups.push(json!({ "hooks": [wanted.clone()] }));
+        Merge::Added
+    })
+}
+
+/// Removes nterm's handlers from an event's groups; true if any were found.
+fn remove_ours(groups: &mut Vec<Value>) -> bool {
+    let mut found = false;
+    groups.retain_mut(|group| {
+        let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = handlers.len();
+        handlers.retain(|h| !is_ours(h));
+        if handlers.len() == before {
+            return true;
+        }
+        found = true;
+        !handlers.is_empty()
+    });
+    found
+}
+
+fn read_settings(path: &Path) -> Result<Option<Value>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .with_context(|| format!("{} is not valid JSON; not touching it", path.display()))?;
+    if !value.is_object() {
+        bail!("{} is not a JSON object; not touching it", path.display());
+    }
+    Ok(Some(value))
+}
+
+/// Copies settings.json to settings.json.nterm-backup unless a backup exists
+/// (the first one holds the settings from before nterm). Returns the backup
+/// path if one was made.
+fn backup_settings(path: &Path, exists: bool) -> Result<Option<PathBuf>> {
+    if !exists {
+        return Ok(None);
+    }
+    let mut backup = path.as_os_str().to_owned();
+    backup.push(BACKUP_SUFFIX);
+    let backup = PathBuf::from(backup);
+    if backup.exists() {
+        return Ok(None);
+    }
+    fs::copy(path, &backup).with_context(|| format!("backing up to {}", backup.display()))?;
+    Ok(Some(backup))
+}
+
+fn write_settings(path: &Path, settings: &Value) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(settings)?;
+    text.push('\n');
+    write_atomic(path, text.as_bytes())
+}
+
+fn write_script(path: &Path, content: &str) -> Result<()> {
+    let up_to_date = fs::read(path).is_ok_and(|old| old == content.as_bytes());
+    if !up_to_date {
+        write_atomic(path, content.as_bytes())?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("making {} executable", path.display()))?;
+    }
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".nterm-tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+/// Where a candidate Claude Code settings directory lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeDirLocation {
+    /// `%USERPROFILE%\.claude`, for Claude Code on Windows.
+    Windows,
+    /// A user's `~/.claude` inside a WSL distro.
+    Wsl { distro: String, user: String },
+}
+
+/// A candidate Claude Code settings directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeDir {
+    pub path: PathBuf,
+    pub location: ClaudeDirLocation,
+    /// Whether the directory exists (WSL candidates always do).
+    pub exists: bool,
+}
+
+/// The Claude Code settings directories on a Windows host:
+/// `%USERPROFILE%\.claude` (always listed, with `exists` telling whether it's
+/// there) and, for each WSL distro named, every
+/// `\\wsl.localhost\<distro>\home\<user>\.claude` (and `\root\.claude`) that
+/// exists. Listing a distro's files starts it if it isn't running.
+pub fn candidate_claude_dirs(distros: &[&str]) -> Vec<ClaudeDir> {
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    candidate_claude_dirs_in(profile.as_deref(), distros, wsl_distro_root)
+}
+
+/// [`candidate_claude_dirs`] with the profile directory and the way to reach
+/// a distro's root filesystem passed in.
+pub fn candidate_claude_dirs_in(
+    user_profile: Option<&Path>,
+    distros: &[&str],
+    distro_root: impl Fn(&str) -> PathBuf,
+) -> Vec<ClaudeDir> {
+    let mut dirs = Vec::new();
+    if let Some(profile) = user_profile {
+        let path = profile.join(".claude");
+        dirs.push(ClaudeDir {
+            exists: path.is_dir(),
+            path,
+            location: ClaudeDirLocation::Windows,
+        });
+    }
+    for &distro in distros {
+        let root = distro_root(distro);
+        let mut homes: Vec<(String, PathBuf)> = fs::read_dir(root.join("home"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                )
+            })
+            .collect();
+        homes.sort();
+        homes.push(("root".into(), root.join("root")));
+        for (user, home) in homes {
+            let path = home.join(".claude");
+            if path.is_dir() {
+                dirs.push(ClaudeDir {
+                    path,
+                    location: ClaudeDirLocation::Wsl {
+                        distro: distro.to_owned(),
+                        user,
+                    },
+                    exists: true,
+                });
+            }
+        }
+    }
+    dirs
+}
+
+/// A WSL distro's root as a Windows path: `\\wsl.localhost\<distro>`.
+pub fn wsl_distro_root(distro: &str) -> PathBuf {
+    PathBuf::from(format!(r"\\wsl.localhost\{distro}\"))
+}
+
+/// A Linux path inside a WSL distro as a Windows path, for reading a
+/// transcript from nterm: `/home/u/x.jsonl` in `Ubuntu` gives
+/// `\\wsl.localhost\Ubuntu\home\u\x.jsonl`.
+pub fn wsl_unc_path(distro: &str, linux_path: &str) -> PathBuf {
+    let rest = linux_path.trim_start_matches('/').replace('/', "\\");
+    PathBuf::from(format!(r"\\wsl.localhost\{distro}\{rest}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "nterm-claude-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn read(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    const USER_SETTINGS: &str = r#"{
+  "model": "opus",
+  "permissions": { "allow": ["Bash(git status)"] },
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "~/bin/check-bash.sh" } ] }
+    ],
+    "Notification": [
+      { "matcher": "permission_prompt", "hooks": [ { "type": "command", "command": "notify-send hi" } ] }
+    ]
+  },
+  "statusLine": { "type": "command", "command": "~/.claude/statusline.sh", "padding": 2 },
+  "zzz": [1, 2, 3]
+}
+"#;
+
+    #[test]
+    fn install_preserves_and_is_idempotent() {
+        let tmp = TempDir::new();
+        let settings_path = tmp.0.join("settings.json");
+        fs::write(&settings_path, USER_SETTINGS).unwrap();
+
+        let report = install_hooks(&tmp.0).unwrap();
+        assert!(report.settings_changed);
+        assert_eq!(report.added.len(), HOOK_EVENTS.len());
+        assert_eq!(
+            report.statusline,
+            StatusLineOutcome::UserOwned(Some("~/.claude/statusline.sh".into()))
+        );
+        assert_eq!(report.statusline_script, None);
+        let backup = report.backup_path.clone().unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), USER_SETTINGS);
+
+        let settings = read(&settings_path);
+        // Other keys survive, in their original order.
+        let keys: Vec<&str> = settings
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["model", "permissions", "hooks", "statusLine", "zzz"]);
+        assert_eq!(settings["statusLine"]["padding"], 2);
+        assert_eq!(settings["permissions"]["allow"][0], "Bash(git status)");
+        // The user's hooks come first and are untouched.
+        let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "~/bin/check-bash.sh");
+        assert_eq!(pre[1]["hooks"][0]["command"], HOOK_COMMAND);
+        assert_eq!(pre[1]["hooks"][0]["timeout"], HOOK_TIMEOUT_SECS);
+        assert!(pre[1].get("matcher").is_none());
+        assert!(
+            settings["hooks"]["SessionEnd"][0]["hooks"][0]
+                .get("timeout")
+                .is_none()
+        );
+        assert_eq!(
+            settings["hooks"]["Notification"].as_array().unwrap().len(),
+            2
+        );
+
+        let script = fs::read_to_string(&report.hook_script).unwrap();
+        assert!(script.starts_with("#!/bin/sh"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&report.hook_script)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+
+        // Again: nothing changes, nothing is duplicated, the backup stays.
+        let before = fs::read_to_string(&settings_path).unwrap();
+        let again = install_hooks(&tmp.0).unwrap();
+        assert!(!again.settings_changed);
+        assert_eq!(again.unchanged.len(), HOOK_EVENTS.len());
+        assert_eq!(again.backup_path, None);
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), before);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), USER_SETTINGS);
+
+        // Uninstall leaves exactly the user's settings.
+        let un = uninstall_hooks(&tmp.0).unwrap();
+        assert!(un.settings_changed);
+        assert_eq!(un.removed.len(), HOOK_EVENTS.len());
+        assert!(!un.statusline_removed);
+        assert_eq!(
+            read(&settings_path),
+            serde_json::from_str::<Value>(USER_SETTINGS).unwrap()
+        );
+        assert!(!tmp.0.join("nterm").exists());
+        assert!(backup.exists());
+    }
+
+    #[test]
+    fn install_fresh_with_statusline_and_upgrade() {
+        let tmp = TempDir::new();
+        let report = install_hooks(&tmp.0).unwrap();
+        assert_eq!(report.backup_path, None); // nothing to back up
+        assert_eq!(report.statusline, StatusLineOutcome::Installed);
+        assert!(report.statusline_script.as_ref().unwrap().exists());
+        let settings_path = tmp.0.join("settings.json");
+        let settings = read(&settings_path);
+        assert_eq!(settings["statusLine"]["command"], STATUSLINE_COMMAND);
+
+        // An older nterm entry (different timeout) plus a stray duplicate.
+        let mut settings = settings;
+        settings["hooks"]["Stop"][0]["hooks"][0]["timeout"] = json!(30);
+        settings["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "hooks": [ { "type": "command", "command": "sh ~/.claude/nterm/nterm-hook.sh" } ] }));
+        fs::write(&settings_path, serde_json::to_string(&settings).unwrap()).unwrap();
+
+        let report = install_hooks(&tmp.0).unwrap();
+        assert_eq!(report.updated, ["Stop"]);
+        assert_eq!(report.statusline, StatusLineOutcome::Ours);
+        assert!(report.backup_path.is_some());
+        let stop = read(&settings_path)["hooks"]["Stop"].clone();
+        assert_eq!(stop, json!([{ "hooks": [hook_handler("Stop")] }]));
+
+        let un = uninstall_hooks(&tmp.0).unwrap();
+        assert!(un.statusline_removed);
+        assert_eq!(read(&settings_path), json!({}));
+        assert_eq!(un.scripts_removed.len(), 2);
+    }
+
+    #[test]
+    fn without_statusline_and_bad_settings() {
+        let tmp = TempDir::new();
+        let report = install_hooks_with(&tmp.0, &InstallOptions { statusline: false }).unwrap();
+        assert_eq!(report.statusline, StatusLineOutcome::NotSet);
+        assert!(
+            read(&tmp.0.join("settings.json"))
+                .get("statusLine")
+                .is_none()
+        );
+
+        let bad = TempDir::new();
+        fs::write(bad.0.join("settings.json"), "{ \"a\": 1, // comment\n}").unwrap();
+        assert!(install_hooks(&bad.0).is_err());
+        assert!(!bad.0.join("settings.json.nterm-backup").exists());
+        fs::write(bad.0.join("settings.json"), r#"{"hooks": []}"#).unwrap();
+        assert!(install_hooks(&bad.0).is_err());
+        assert_eq!(
+            fs::read_to_string(bad.0.join("settings.json")).unwrap(),
+            r#"{"hooks": []}"#
+        );
+    }
+
+    #[test]
+    fn candidate_dirs() {
+        let tmp = TempDir::new();
+        let profile = tmp.0.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let ubuntu = tmp.0.join("Ubuntu");
+        fs::create_dir_all(ubuntu.join("home/someone/.claude")).unwrap();
+        fs::create_dir_all(ubuntu.join("home/other")).unwrap();
+        fs::create_dir_all(ubuntu.join("root/.claude")).unwrap();
+
+        let dirs =
+            candidate_claude_dirs_in(Some(&profile), &["Ubuntu", "Missing"], |d| tmp.0.join(d));
+        assert_eq!(dirs.len(), 3);
+        assert_eq!(dirs[0].location, ClaudeDirLocation::Windows);
+        assert!(!dirs[0].exists);
+        assert_eq!(dirs[1].path, ubuntu.join("home/someone/.claude"));
+        assert_eq!(
+            dirs[1].location,
+            ClaudeDirLocation::Wsl {
+                distro: "Ubuntu".into(),
+                user: "someone".into()
+            }
+        );
+        assert_eq!(
+            dirs[2].location,
+            ClaudeDirLocation::Wsl {
+                distro: "Ubuntu".into(),
+                user: "root".into()
+            }
+        );
+
+        assert_eq!(
+            wsl_unc_path("Ubuntu", "/home/u/.claude/projects/x.jsonl"),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\u\.claude\projects\x.jsonl")
+        );
+    }
+}

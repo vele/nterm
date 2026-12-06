@@ -1,0 +1,15 @@
+[package]
+name = "nterm-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+anyhow = "1.0.105"
+dirs = "7.0.0"
+log = "0.4.35"
+nterm-config = { version = "0.1.0", path = "../nterm-config" }
+parking_lot = "0.13.0"
+polling = "3"

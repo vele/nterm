@@ -1,0 +1,1213 @@
+//! Layout, hit testing and painting: terminal grid, title bar with tabs and window
+//! controls, status bar, and the profile menu.
+
+use alacritty_terminal::event::EventListener;
+use alacritty_terminal::index::Point;
+use alacritty_terminal::term::Term;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use nterm_term::Progress;
+
+use crate::Instance;
+use crate::atlas::{CellMetrics, GlyphCache, GlyphKey};
+use crate::palette::{Palette, Rgba, dim, mix};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+    fn inset(&self, dx: f32, dy: f32) -> Rect {
+        Rect { x: self.x + dx, y: self.y + dy, w: (self.w - 2.0 * dx).max(0.0), h: (self.h - 2.0 * dy).max(0.0) }
+    }
+    fn center(&self, w: f32, h: f32) -> Rect {
+        Rect { x: (self.x + (self.w - w) / 2.0).round(), y: (self.y + (self.h - h) / 2.0).round(), w, h }
+    }
+}
+
+/// What's under the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
+    ProfileMenu,
+    Minimize,
+    Maximize,
+    Close,
+    /// Empty title bar space: drag to move, double-click to maximize.
+    TitleBar,
+    Grid,
+    Status,
+}
+
+/// Where everything goes, in physical pixels.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub tab_bar: Rect,
+    pub status: Rect,
+    /// The cell grid in pixels.
+    pub grid: Rect,
+    pub cols: usize,
+    pub lines: usize,
+}
+
+pub struct TitleBarRects {
+    pub logo: Rect,
+    pub tabs: Vec<Rect>,
+    pub new_tab: Rect,
+    pub menu: Rect,
+    pub minimize: Rect,
+    pub maximize: Rect,
+    pub close: Rect,
+}
+
+impl Layout {
+    pub(crate) fn new(width: f32, height: f32, m: &CellMetrics, padding: f32, status_bar: bool, scale: f32) -> Self {
+        let tab_h = (38.0 * scale).max(m.height * 1.9).round();
+        let status_h = if status_bar { (26.0 * scale).max(m.height * 1.5).round() } else { 0.0 };
+        let avail_w = (width - 2.0 * padding).max(m.width);
+        let avail_h = (height - tab_h - status_h - 2.0 * padding).max(m.height);
+        let cols = (avail_w / m.width).floor().max(2.0) as usize;
+        let lines = (avail_h / m.height).floor().max(1.0) as usize;
+        Self {
+            width,
+            height,
+            scale,
+            cell_w: m.width,
+            cell_h: m.height,
+            tab_bar: Rect { x: 0.0, y: 0.0, w: width, h: tab_h },
+            status: Rect { x: 0.0, y: height - status_h, w: width, h: status_h },
+            grid: Rect { x: padding, y: tab_h + padding, w: cols as f32 * m.width, h: lines as f32 * m.height },
+            cols,
+            lines,
+        }
+    }
+
+    pub fn title_bar(&self, n: usize) -> TitleBarRects {
+        let s = self.scale;
+        let h = self.tab_bar.h;
+        let ctl_w = (46.0 * s).round();
+        let close = Rect { x: self.width - ctl_w, y: 0.0, w: ctl_w, h };
+        let maximize = Rect { x: close.x - ctl_w, ..close };
+        let minimize = Rect { x: maximize.x - ctl_w, ..close };
+        let logo = Rect { x: 0.0, y: 0.0, w: (40.0 * s).round(), h };
+        let btn = (32.0 * s).round();
+        let gap = (2.0 * s).round();
+
+        // Leave room for the buttons and a strip of draggable space.
+        let avail = (minimize.x - logo.w - 2.0 * btn - 48.0 * s).max(0.0);
+        let max_w = (220.0 * s).round();
+        let w = if n == 0 { 0.0 } else { (avail / n as f32).min(max_w).floor() };
+        let tabs = (0..n).map(|i| Rect { x: logo.w + i as f32 * w, y: 0.0, w: w - gap, h }).collect();
+        let x = logo.w + n as f32 * w;
+        let new_tab = Rect { x, y: 0.0, w: btn, h };
+        let menu = Rect { x: x + btn, y: 0.0, w: (btn * 0.75).round(), h };
+        TitleBarRects { logo, tabs, new_tab, menu, minimize, maximize, close }
+    }
+
+    /// The pill a tab is drawn in.
+    fn tab_pill(&self, tab: Rect) -> Rect {
+        tab.inset(0.0, (7.0 * self.scale).round())
+    }
+
+    pub fn tab_close_rect(&self, tab: Rect) -> Rect {
+        let pill = self.tab_pill(tab);
+        let s = (18.0 * self.scale).round();
+        Rect { x: pill.x + pill.w - s - (7.0 * self.scale).round(), y: pill.y + (pill.h - s) / 2.0, w: s, h: s }
+    }
+
+    pub fn hit(&self, x: f32, y: f32, tabs: usize) -> Hit {
+        if self.tab_bar.contains(x, y) {
+            let t = self.title_bar(tabs);
+            if t.close.contains(x, y) {
+                return Hit::Close;
+            }
+            if t.maximize.contains(x, y) {
+                return Hit::Maximize;
+            }
+            if t.minimize.contains(x, y) {
+                return Hit::Minimize;
+            }
+            if t.new_tab.contains(x, y) {
+                return Hit::NewTab;
+            }
+            if t.menu.contains(x, y) {
+                return Hit::ProfileMenu;
+            }
+            for (i, r) in t.tabs.iter().enumerate() {
+                if r.contains(x, y) {
+                    return if self.tab_close_rect(*r).contains(x, y) { Hit::TabClose(i) } else { Hit::Tab(i) };
+                }
+            }
+            return Hit::TitleBar;
+        }
+        if self.status.h > 0.0 && self.status.contains(x, y) {
+            return Hit::Status;
+        }
+        Hit::Grid
+    }
+
+    /// Cell under a pixel position, clamped to the grid; `true` for the right half of the cell.
+    pub fn cell_at(&self, x: f32, y: f32) -> (usize, usize, bool) {
+        let cx = ((x - self.grid.x) / self.cell_w).max(0.0);
+        let col = (cx.floor() as usize).min(self.cols.saturating_sub(1));
+        let line = (((y - self.grid.y) / self.cell_h).max(0.0).floor() as usize).min(self.lines.saturating_sub(1));
+        (col, line, cx.fract() >= 0.5)
+    }
+
+    /// Menu panel and its rows.
+    pub fn menu_rects(&self, n: usize) -> (Rect, Vec<Rect>) {
+        let s = self.scale;
+        let row_h = (34.0 * s).max(self.cell_h * 1.6).round();
+        let header = (40.0 * s).round();
+        let pad = (6.0 * s).round();
+        let w = (self.cell_w * 40.0).max(320.0 * s).min(self.width - 40.0 * s).round();
+        let h = header + row_h * n as f32 + pad;
+        let x = ((self.width - w) / 2.0).round();
+        let y = (self.tab_bar.h + 48.0 * s).round();
+        let rows = (0..n)
+            .map(|i| Rect { x: x + pad, y: y + header + row_h * i as f32, w: w - 2.0 * pad, h: row_h })
+            .collect();
+        (Rect { x, y, w, h }, rows)
+    }
+}
+
+/// Claude Code's state in a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeMark {
+    Working,
+    NeedsInput,
+    Idle,
+}
+
+pub const CLAUDE_COLOR: Rgba = [0.851, 0.467, 0.341, 1.0];
+
+pub struct TabView<'a> {
+    pub title: &'a str,
+    /// Set while Claude Code runs in the tab; replaces the profile dot.
+    pub claude: Option<ClaudeMark>,
+    /// Color identifying the profile kind (PowerShell, WSL, ...).
+    pub dot: Rgba,
+    pub progress: Option<Progress>,
+    pub exited: bool,
+    /// Output arrived while the tab was in the background.
+    pub activity: bool,
+}
+
+pub enum Segment {
+    Text { text: String, warn: bool },
+    /// Text in its own color, e.g. a branch with CI state.
+    Badge { text: String, color: Rgba },
+    /// A labelled mini bar, `value` in 0–1.
+    Meter { label: String, value: f32, text: String },
+}
+
+#[derive(Default)]
+pub struct StatusView {
+    pub dot: Option<Rgba>,
+    /// Shown right after the dot, e.g. Claude's state.
+    pub badge: Option<(String, Rgba)>,
+    pub left: String,
+    pub progress: Option<Progress>,
+    pub right: Vec<Segment>,
+}
+
+/// One Claude Code session in the agents panel.
+pub struct AgentSessionView {
+    pub tab: String,
+    pub mark: ClaudeMark,
+    pub headline: String,
+    pub detail: String,
+    /// Subagents: (label, running, elapsed or finished text).
+    pub subagents: Vec<(String, bool, String)>,
+}
+
+pub struct AgentsView {
+    pub sessions: Vec<AgentSessionView>,
+    pub selected: usize,
+}
+
+pub struct MenuView<'a> {
+    pub title: &'a str,
+    pub items: Vec<(String, Rgba)>,
+    pub selected: usize,
+}
+
+/// A history search result, preformatted for display.
+pub struct HistoryRow {
+    pub when: String,
+    pub profile: String,
+    pub text: String,
+}
+
+pub struct SearchView<'a> {
+    pub query: &'a str,
+    /// Searching the on-disk history instead of the scrollback.
+    pub history_mode: bool,
+    /// "3 of 17", "no matches", "searching…".
+    pub status: String,
+    /// Visible scrollback matches, in grid coordinates (inclusive).
+    pub matches: Vec<(Point, Point)>,
+    pub current: Option<(Point, Point)>,
+    pub results: Vec<HistoryRow>,
+    pub selected: usize,
+    /// Lines around the selected result: (time, text, is the hit).
+    pub context: Vec<(String, String, bool)>,
+}
+
+/// One row of the command palette.
+pub struct CommandItem {
+    pub label: String,
+    /// Right-aligned, e.g. the keyboard shortcut.
+    pub hint: String,
+    pub dot: Option<Rgba>,
+    /// Char indices of `label` that matched the query.
+    pub matched: Vec<usize>,
+}
+
+pub struct CommandsView<'a> {
+    pub query: &'a str,
+    pub items: Vec<CommandItem>,
+    pub selected: usize,
+}
+
+/// How the cursor is drawn this frame.
+#[derive(Debug, Clone, Copy)]
+pub struct CursorView {
+    /// The terminal wants a cursor (DECTCEM) and the view isn't scrolled away from it.
+    pub visible: bool,
+    /// Blink phase, 0..=1.
+    pub alpha: f32,
+    /// Animated position in (column, line) cells, while gliding to the real one.
+    pub glide: Option<(f32, f32)>,
+}
+
+impl Default for CursorView {
+    fn default() -> Self {
+        Self { visible: true, alpha: 1.0, glide: None }
+    }
+}
+
+pub struct Ui<'a, T: EventListener> {
+    pub tabs: Vec<TabView<'a>>,
+    pub active: usize,
+    pub hover: Option<Hit>,
+    pub term: Option<&'a Term<T>>,
+    pub cursor: CursorView,
+    /// A hyperlink under the mouse (Ctrl held), in grid coordinates, inclusive.
+    pub link: Option<(Point, Point)>,
+    pub commands: Option<CommandsView<'a>>,
+    /// Seconds into the startup intro, while it plays.
+    pub intro: Option<f32>,
+    /// A short message and its opacity.
+    pub toast: Option<(&'a str, f32)>,
+    pub status: StatusView,
+    pub menu: Option<MenuView<'a>>,
+    pub search: Option<SearchView<'a>>,
+    pub agents: Option<AgentsView>,
+    pub maximized: bool,
+    pub focused: bool,
+    /// Seconds since start, for animations.
+    pub time: f32,
+}
+
+impl<T: EventListener> Ui<'_, T> {
+    pub fn background(&self, palette: &Palette) -> Rgba {
+        match self.term {
+            Some(t) => palette.resolve(Color::Named(NamedColor::Background), t.colors()),
+            None => palette.background,
+        }
+    }
+}
+
+/// Instances in draw order.
+#[derive(Default)]
+pub(crate) struct Layers {
+    pub grid_bg: Vec<Instance>,
+    pub grid_fg: Vec<Instance>,
+    pub chrome_bg: Vec<Instance>,
+    pub chrome_fg: Vec<Instance>,
+    pub overlay_bg: Vec<Instance>,
+    pub overlay_fg: Vec<Instance>,
+}
+
+impl Layers {
+    pub fn flatten_into(self, out: &mut Vec<Instance>) {
+        for layer in [self.grid_bg, self.grid_fg, self.chrome_bg, self.chrome_fg, self.overlay_bg, self.overlay_fg] {
+            out.extend(layer);
+        }
+    }
+}
+
+pub(crate) fn rect(out: &mut Vec<Instance>, r: Rect, color: Rgba) {
+    out.push(Instance {
+        pos: [r.x.round(), r.y.round()],
+        size: [r.w.round(), r.h.round()],
+        uv: GlyphCache::white_uv(),
+        color,
+        mode: 0.0,
+    });
+}
+
+pub(crate) fn rrect(out: &mut Vec<Instance>, r: Rect, color: Rgba, radius: f32) {
+    out.push(Instance {
+        pos: [r.x.round(), r.y.round()],
+        size: [r.w.round(), r.h.round()],
+        uv: GlyphCache::white_uv(),
+        color,
+        mode: 2.0 + radius.max(0.0),
+    });
+}
+
+/// A soft glow filling `r`, fading out over `soft` pixels at its edges.
+pub(crate) fn glow(out: &mut Vec<Instance>, r: Rect, color: Rgba, soft: f32) {
+    out.push(Instance {
+        pos: [r.x.round(), r.y.round()],
+        size: [r.w.round(), r.h.round()],
+        uv: GlyphCache::white_uv(),
+        color,
+        mode: 10000.0 + soft.max(1.0),
+    });
+}
+
+/// An "×" filling `r`.
+fn cross(out: &mut Vec<Instance>, r: Rect, color: Rgba, stroke: f32) {
+    out.push(Instance {
+        pos: [r.x.round(), r.y.round()],
+        size: [r.w.round(), r.h.round()],
+        uv: GlyphCache::white_uv(),
+        color,
+        mode: -1.0 - stroke,
+    });
+}
+
+pub(crate) fn with_alpha(c: Rgba, a: f32) -> Rgba {
+    [c[0], c[1], c[2], c[3] * a]
+}
+
+/// Draw one character with its cell's top-left at (x, y).
+pub(crate) fn glyph(out: &mut Vec<Instance>, cache: &mut GlyphCache, x: f32, y: f32, key: GlyphKey, color: Rgba) {
+    if let Some(g) = cache.get(key) {
+        out.push(Instance {
+            pos: [(x + g.offset[0]).round(), (y + g.offset[1]).round()],
+            size: g.size,
+            uv: g.uv,
+            color,
+            mode: if g.colored { 1.0 } else { 0.0 },
+        });
+    }
+}
+
+/// Monospace text, truncated with an ellipsis to fit `max_w`. Returns the width drawn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn text(out: &mut Vec<Instance>, cache: &mut GlyphCache, x: f32, y: f32, s: &str, color: Rgba, bold: bool, max_w: f32) -> f32 {
+    let cw = cache.metrics.width;
+    let max_chars = (max_w / cw).floor().max(0.0) as usize;
+    let count = s.chars().count();
+    let mut cx = x;
+    for (i, c) in s.chars().enumerate() {
+        if i >= max_chars {
+            break;
+        }
+        let c = if count > max_chars && i + 1 == max_chars { '…' } else { c };
+        glyph(out, cache, cx, y, GlyphKey { c, bold, italic: false }, color);
+        cx += cw;
+    }
+    cx - x
+}
+
+pub(crate) fn text_width(cache: &GlyphCache, s: &str) -> f32 {
+    s.chars().count() as f32 * cache.metrics.width
+}
+
+/// Top y that vertically centers a line of text in `r`.
+fn text_y(r: Rect, cell_h: f32) -> f32 {
+    (r.y + (r.h - cell_h) / 2.0).round()
+}
+
+pub(crate) fn paint<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, ui: &Ui<'_, T>) {
+    if let Some(term) = ui.term {
+        paint_grid(layers, cache, palette, layout, term, ui.cursor, ui.focused, ui.link, ui.search.as_ref());
+    }
+    paint_title_bar(layers, cache, palette, layout, ui);
+    if layout.status.h > 0.0 {
+        paint_status(layers, cache, palette, layout, &ui.status, ui.time);
+    }
+    if let Some(search) = &ui.search {
+        paint_search(layers, cache, palette, layout, search, ui.time);
+    }
+    if let Some(menu) = &ui.menu {
+        paint_menu(layers, cache, palette, layout, menu);
+    }
+    if let Some(agents) = &ui.agents {
+        paint_agents(layers, cache, palette, layout, agents, ui.time);
+    }
+    if let Some(commands) = &ui.commands {
+        paint_commands(layers, cache, palette, layout, commands, ui.time);
+    }
+    if let Some((msg, alpha)) = ui.toast {
+        paint_toast(layers, cache, palette, layout, msg, alpha);
+    }
+    if let Some(t) = ui.intro {
+        crate::intro::paint_intro(layers, cache, palette, layout, t);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_grid<T: EventListener>(
+    layers: &mut Layers,
+    cache: &mut GlyphCache,
+    palette: &Palette,
+    layout: &Layout,
+    term: &Term<T>,
+    cursor_view: CursorView,
+    focused: bool,
+    link: Option<(Point, Point)>,
+    search: Option<&SearchView<'_>>,
+) {
+    let content = term.renderable_content();
+    let match_bg = mix(palette.background, palette.colors[3], 0.35);
+    let in_match = |p: Point| -> Option<bool> {
+        let s = search.filter(|s| !s.history_mode)?;
+        if s.current.is_some_and(|(a, b)| p >= a && p <= b) {
+            return Some(true);
+        }
+        s.matches.iter().any(|&(a, b)| p >= a && p <= b).then_some(false)
+    };
+    let colors = content.colors;
+    let offset = content.display_offset as i32;
+    let default_bg = palette.resolve(Color::Named(NamedColor::Background), colors);
+    let cursor_color = colors[NamedColor::Cursor as usize]
+        .map(|c| [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0])
+        .unwrap_or(palette.cursor);
+    let (cw, ch) = (layout.cell_w, layout.cell_h);
+    let baseline = cache.metrics.baseline;
+
+    let cursor = content.cursor;
+    let cursor_line = cursor.point.line.0 + offset;
+    let cursor_col = cursor.point.column.0;
+    let cursor_visible = cursor_view.visible && cursor.shape != CursorShape::Hidden;
+    // An unfocused window shows a hollow block.
+    let shape = if !focused && cursor.shape == CursorShape::Block { CursorShape::HollowBlock } else { cursor.shape };
+    let gliding = cursor_view.glide.filter(|&(gx, gy)| (gx - cursor_col as f32).abs() + (gy - cursor_line as f32).abs() > 0.02);
+    // The block inverts its cell only while at rest and fully lit.
+    let block_cursor = cursor_visible && shape == CursorShape::Block && gliding.is_none() && cursor_view.alpha > 0.5;
+
+    for indexed in content.display_iter {
+        let line = indexed.point.line.0 + offset;
+        if line < 0 || line as usize >= layout.lines {
+            continue;
+        }
+        let col = indexed.point.column.0;
+        let cell = indexed.cell;
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let x = layout.grid.x + col as f32 * cw;
+        let y = layout.grid.y + line as f32 * ch;
+        let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2.0 } else { 1.0 };
+
+        let mut fg = palette.resolve(cell.fg, colors);
+        let mut bg = palette.resolve(cell.bg, colors);
+        if cell.flags.contains(Flags::DIM) {
+            fg = dim(fg);
+        }
+        if cell.flags.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if content.selection.is_some_and(|s| s.contains(indexed.point)) {
+            bg = palette.selection;
+        }
+        match in_match(indexed.point) {
+            Some(true) => {
+                bg = palette.colors[3];
+                fg = palette.background;
+            }
+            Some(false) => bg = match_bg,
+            None => {}
+        }
+        let in_link = link.is_some_and(|(a, b)| indexed.point >= a && indexed.point <= b);
+        if in_link {
+            fg = palette.accent;
+        }
+        if block_cursor && line == cursor_line && col == cursor_col {
+            fg = bg;
+            bg = cursor_color;
+        }
+
+        if bg != default_bg {
+            rect(&mut layers.grid_bg, Rect { x, y, w: cw * width, h: ch }, bg);
+        }
+        if cell.flags.contains(Flags::HIDDEN) {
+            continue;
+        }
+        let key = GlyphKey { c: cell.c, bold: cell.flags.contains(Flags::BOLD), italic: cell.flags.contains(Flags::ITALIC) };
+        glyph(&mut layers.grid_fg, cache, x, y, key, fg);
+
+        let thick = (ch / 16.0).round().max(1.0);
+        if in_link || cell.flags.intersects(Flags::ALL_UNDERLINES) {
+            let uy = (y + baseline + thick * 1.5).min(y + ch - thick);
+            rect(&mut layers.grid_fg, Rect { x, y: uy, w: cw * width, h: thick }, fg);
+            if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
+                rect(&mut layers.grid_fg, Rect { x, y: uy - thick * 2.0, w: cw * width, h: thick }, fg);
+            }
+        }
+        if cell.flags.contains(Flags::STRIKEOUT) {
+            let sy = y + (baseline * 0.65).round();
+            rect(&mut layers.grid_fg, Rect { x, y: sy, w: cw * width, h: thick }, fg);
+        }
+    }
+
+    if cursor_visible && cursor_line >= 0 && (cursor_line as usize) < layout.lines {
+        let (gx, gy) = gliding.unwrap_or((cursor_col as f32, cursor_line as f32));
+        let x = layout.grid.x + gx * cw;
+        let y = layout.grid.y + gy * ch;
+        let t = (cw / 8.0).round().max(2.0);
+        let cursor_color = with_alpha(cursor_color, cursor_view.alpha);
+        if shape == CursorShape::Block && !block_cursor {
+            // Moving or fading: a translucent block behind the text.
+            rrect(&mut layers.grid_bg, Rect { x, y, w: cw, h: ch }, with_alpha(cursor_color, 0.85), (cw * 0.12).round());
+        }
+        match shape {
+            CursorShape::Beam => rect(&mut layers.grid_fg, Rect { x, y, w: t, h: ch }, cursor_color),
+            CursorShape::Underline => rect(&mut layers.grid_fg, Rect { x, y: y + ch - t, w: cw, h: t }, cursor_color),
+            CursorShape::HollowBlock => {
+                for r in [
+                    Rect { x, y, w: cw, h: 1.0 },
+                    Rect { x, y: y + ch - 1.0, w: cw, h: 1.0 },
+                    Rect { x, y, w: 1.0, h: ch },
+                    Rect { x: x + cw - 1.0, y, w: 1.0, h: ch },
+                ] {
+                    rect(&mut layers.grid_fg, r, cursor_color);
+                }
+            }
+            CursorShape::Block | CursorShape::Hidden => {}
+        }
+    }
+}
+
+fn progress_color(p: Progress, palette: &Palette) -> Rgba {
+    match p {
+        Progress::Error(_) => palette.colors[1],
+        Progress::Paused(_) => palette.colors[3],
+        _ => palette.accent,
+    }
+}
+
+/// A rounded progress bar inside `r`; indeterminate progress sweeps across.
+fn progress_bar(out: &mut Vec<Instance>, r: Rect, p: Progress, palette: &Palette, time: f32) {
+    let color = progress_color(p, palette);
+    let radius = r.h / 2.0;
+    match p {
+        Progress::Normal(v) | Progress::Error(v) | Progress::Paused(v) => {
+            let w = (r.w * v as f32 / 100.0).max(if v > 0 { r.h } else { 0.0 });
+            rrect(out, Rect { w, ..r }, color, radius);
+        }
+        Progress::Indeterminate => {
+            let chunk = r.w * 0.3;
+            let t = (time * 0.7).fract();
+            let x = r.x + (r.w + chunk) * t - chunk;
+            let x0 = x.max(r.x);
+            let x1 = (x + chunk).min(r.x + r.w);
+            if x1 > x0 {
+                rrect(out, Rect { x: x0, w: x1 - x0, ..r }, color, radius);
+            }
+        }
+    }
+}
+
+fn paint_title_bar<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, ui: &Ui<'_, T>) {
+    let s = layout.scale;
+    let bar = layout.tab_bar;
+    let fg = palette.foreground;
+    let chrome = palette.chrome;
+    let ch = layout.cell_h;
+    let hover = ui.hover;
+    // Everything in the title bar fades a little when the window loses focus.
+    let focus = if ui.focused { 1.0 } else { 0.6 };
+    let muted = with_alpha(mix(chrome, fg, 0.55), focus);
+    let bright = with_alpha(fg, focus);
+
+    rect(&mut layers.chrome_bg, bar, chrome);
+    let t = layout.title_bar(ui.tabs.len());
+
+    // Logo: a prompt chevron in the accent color.
+    glyph(
+        &mut layers.chrome_fg,
+        cache,
+        t.logo.x + ((t.logo.w - layout.cell_w) / 2.0).round(),
+        text_y(t.logo, ch),
+        GlyphKey { c: '❯', bold: true, italic: false },
+        with_alpha(palette.accent, focus),
+    );
+
+    for (i, (tab, r)) in ui.tabs.iter().zip(&t.tabs).enumerate() {
+        let active = i == ui.active;
+        let hovered = matches!(hover, Some(Hit::Tab(j)) | Some(Hit::TabClose(j)) if j == i);
+        let pill = layout.tab_pill(*r);
+        let radius = (8.0 * s).round();
+        if active {
+            rrect(&mut layers.chrome_bg, pill, mix(chrome, fg, 0.10), radius);
+        } else if hovered {
+            rrect(&mut layers.chrome_bg, pill, mix(chrome, fg, 0.05), radius);
+        }
+
+        let pad = (12.0 * s).round();
+        let ty = text_y(pill, ch);
+        let mut x = pill.x + pad;
+
+        // Profile dot; it becomes a ring for background activity and red when the shell failed.
+        let d = (8.0 * s).round();
+        let dot = Rect { x, y: (pill.y + (pill.h - d) / 2.0).round(), w: d, h: d };
+        if let Some(mark) = tab.claude {
+            claude_mark(&mut layers.chrome_fg, &mut layers.chrome_bg, cache, x, ty, layout.cell_w, mark, palette, ui.time, focus);
+            x += layout.cell_w + (6.0 * s).round();
+        } else {
+            let dot_color = if tab.exited { palette.colors[1] } else { tab.dot };
+            rrect(&mut layers.chrome_fg, dot, with_alpha(dot_color, if active || tab.activity { focus } else { 0.55 * focus }), d);
+            if tab.activity && !active {
+                rrect(&mut layers.chrome_bg, dot.inset(-3.0 * s, -3.0 * s), with_alpha(dot_color, 0.25), d);
+            }
+            x += d + (8.0 * s).round();
+        }
+
+        let close = layout.tab_close_rect(*r);
+        let title_w = close.x - x - (4.0 * s).round();
+        text(&mut layers.chrome_fg, cache, x, ty, tab.title, if active { bright } else { muted }, false, title_w);
+
+        if active || hovered {
+            if hover == Some(Hit::TabClose(i)) {
+                rrect(&mut layers.chrome_bg, close, mix(chrome, fg, 0.16), (4.0 * s).round());
+            }
+            cross(&mut layers.chrome_fg, close.center((8.0 * s).round(), (8.0 * s).round()), muted, 1.2 * s);
+        }
+
+        if let Some(p) = tab.progress {
+            let h = (3.0 * s).round().max(2.0);
+            let track = Rect { x: pill.x + pad, y: pill.y + pill.h - h - (3.0 * s).round(), w: pill.w - 2.0 * pad, h };
+            rrect(&mut layers.chrome_bg, track, mix(chrome, fg, 0.12), h);
+            progress_bar(&mut layers.chrome_fg, track, p, palette, ui.time);
+        }
+    }
+
+    // New tab and profile menu buttons.
+    for (r, which) in [(t.new_tab, Hit::NewTab), (t.menu, Hit::ProfileMenu)] {
+        if hover == Some(which) {
+            rrect(&mut layers.chrome_bg, r.inset((3.0 * s).round(), (8.0 * s).round()), mix(chrome, fg, 0.08), (6.0 * s).round());
+        }
+    }
+    let plus = t.new_tab.center((10.0 * s).round(), (10.0 * s).round());
+    let th = (1.0 * s).round().max(1.0);
+    rect(&mut layers.chrome_fg, Rect { y: (plus.y + (plus.h - th) / 2.0).round(), h: th, ..plus }, muted);
+    rect(&mut layers.chrome_fg, Rect { x: (plus.x + (plus.w - th) / 2.0).round(), w: th, ..plus }, muted);
+    // Chevron for the menu: two short strokes would need rotation, so use a small glyph.
+    glyph(
+        &mut layers.chrome_fg,
+        cache,
+        t.menu.x + ((t.menu.w - layout.cell_w) / 2.0).round(),
+        text_y(t.menu, ch),
+        GlyphKey { c: '⌄', bold: false, italic: false },
+        muted,
+    );
+
+    // Window controls, Windows 11 style.
+    let icon = (10.0 * s).round();
+    for (r, which) in [(t.minimize, Hit::Minimize), (t.maximize, Hit::Maximize), (t.close, Hit::Close)] {
+        let hovered = hover == Some(which);
+        let color = if which == Hit::Close && hovered { [1.0, 1.0, 1.0, 1.0] } else { muted };
+        if hovered {
+            let bg = if which == Hit::Close { [0.77, 0.17, 0.11, 1.0] } else { mix(chrome, fg, 0.08) };
+            rect(&mut layers.chrome_bg, r, bg);
+        }
+        let ic = r.center(icon, icon);
+        match which {
+            Hit::Minimize => rect(&mut layers.chrome_fg, Rect { y: ic.y + (icon / 2.0).round(), h: th, ..ic }, color),
+            Hit::Maximize if ui.maximized => {
+                // Restore: two overlapping squares.
+                let o = (2.0 * s).round();
+                outline(&mut layers.chrome_fg, Rect { x: ic.x + o, y: ic.y, w: icon - o, h: icon - o }, color, th);
+                outline(&mut layers.chrome_fg, Rect { x: ic.x, y: ic.y + o, w: icon - o, h: icon - o }, color, th);
+            }
+            Hit::Maximize => outline(&mut layers.chrome_fg, ic, color, th),
+            _ => cross(&mut layers.chrome_fg, ic, color, 1.1 * s),
+        }
+    }
+}
+
+fn outline(out: &mut Vec<Instance>, r: Rect, color: Rgba, t: f32) {
+    rect(out, Rect { h: t, ..r }, color);
+    rect(out, Rect { y: r.y + r.h - t, h: t, ..r }, color);
+    rect(out, Rect { w: t, ..r }, color);
+    rect(out, Rect { x: r.x + r.w - t, w: t, ..r }, color);
+}
+
+fn paint_status(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, status: &StatusView, time: f32) {
+    let s = layout.scale;
+    let r = layout.status;
+    let chrome = palette.chrome;
+    let fg = palette.foreground;
+    rect(&mut layers.chrome_bg, r, chrome);
+    let ty = text_y(r, layout.cell_h);
+    let muted = mix(chrome, fg, 0.5);
+    let label = mix(chrome, fg, 0.35);
+    let warn = palette.colors[3];
+    let gap = (18.0 * s).round();
+    let meter_w = (36.0 * s).round();
+    let meter_h = (4.0 * s).round().max(3.0);
+
+    // Right segments, laid out from the right edge.
+    let mut x = r.w - (12.0 * s).round();
+    for seg in status.right.iter().rev() {
+        match seg {
+            Segment::Text { text: t, warn: w } => {
+                x -= text_width(cache, t);
+                text(&mut layers.chrome_fg, cache, x, ty, t, if *w { warn } else { muted }, false, f32::MAX);
+            }
+            Segment::Badge { text: t, color } => {
+                x -= text_width(cache, t);
+                text(&mut layers.chrome_fg, cache, x, ty, t, *color, false, f32::MAX);
+            }
+            Segment::Meter { label: l, value, text: t } => {
+                let hot = *value > 0.85;
+                x -= text_width(cache, t);
+                text(&mut layers.chrome_fg, cache, x, ty, t, if hot { warn } else { muted }, false, f32::MAX);
+                x -= meter_w + (6.0 * s).round();
+                let track = Rect { x, y: (r.y + (r.h - meter_h) / 2.0).round(), w: meter_w, h: meter_h };
+                rrect(&mut layers.chrome_bg, track, mix(chrome, fg, 0.10), meter_h);
+                let fill = (meter_w * value.clamp(0.0, 1.0)).max(meter_h);
+                rrect(&mut layers.chrome_fg, Rect { w: fill, ..track }, if hot { warn } else { palette.accent }, meter_h);
+                x -= text_width(cache, l) + (6.0 * s).round();
+                text(&mut layers.chrome_fg, cache, x, ty, l, label, false, f32::MAX);
+            }
+        }
+        x -= gap;
+    }
+    let right_edge = x;
+
+    let mut lx = (12.0 * s).round();
+    if let Some(dot) = status.dot {
+        let d = (7.0 * s).round();
+        rrect(&mut layers.chrome_fg, Rect { x: lx, y: (r.y + (r.h - d) / 2.0).round(), w: d, h: d }, dot, d);
+        lx += d + (8.0 * s).round();
+    }
+    if let Some((badge, color)) = &status.badge {
+        let mut badge = badge.as_str();
+        if let Some(rest) = badge.strip_prefix("✳ ") {
+            spark(&mut layers.chrome_fg, lx + layout.cell_w / 2.0, ty + layout.cell_h / 2.0, layout.cell_w * 0.45, *color);
+            lx += layout.cell_w * 2.0;
+            badge = rest;
+        }
+        let max = (right_edge - lx - gap).max(0.0) * 0.8;
+        lx += text(&mut layers.chrome_fg, cache, lx, ty, badge, *color, false, max) + gap;
+    }
+    let left_max = if status.progress.is_some() { r.w * 0.38 - lx } else { right_edge - lx - gap };
+    text(&mut layers.chrome_fg, cache, lx, ty, &status.left, muted, false, left_max.max(0.0));
+
+    if let Some(p) = status.progress {
+        let x0 = (r.w * 0.40).round();
+        let label_w = layout.cell_w * 5.0;
+        let w = (right_edge - x0 - label_w - gap).max(layout.cell_w * 6.0);
+        let bar = Rect { x: x0, y: (r.y + (r.h - meter_h) / 2.0).round(), w, h: meter_h };
+        rrect(&mut layers.chrome_bg, bar, mix(chrome, fg, 0.10), meter_h);
+        progress_bar(&mut layers.chrome_fg, bar, p, palette, time);
+        let pct = match p {
+            Progress::Normal(v) | Progress::Paused(v) | Progress::Error(v) => format!("{v}%"),
+            Progress::Indeterminate => "···".into(),
+        };
+        text(&mut layers.chrome_fg, cache, x0 + w + (8.0 * s).round(), ty, &pct, progress_color(p, palette), false, label_w);
+    }
+}
+
+fn paint_menu(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, menu: &MenuView<'_>) {
+    let s = layout.scale;
+    let (frame, rows) = layout.menu_rects(menu.items.len());
+    let fg = palette.foreground;
+    let panel = mix(palette.chrome, fg, 0.06);
+    let radius = (12.0 * s).round();
+
+    rect(&mut layers.overlay_bg, Rect { x: 0.0, y: 0.0, w: layout.width, h: layout.height }, [0.0, 0.0, 0.0, 0.35]);
+    // Soft shadow.
+    for i in 1..=4 {
+        let g = i as f32 * 3.0 * s;
+        rrect(&mut layers.overlay_bg, frame.inset(-g, -g), [0.0, 0.0, 0.0, 0.10], radius + g);
+    }
+    rrect(&mut layers.overlay_bg, frame.inset(-1.0, -1.0), mix(panel, fg, 0.12), radius + 1.0);
+    rrect(&mut layers.overlay_bg, frame, panel, radius);
+
+    let header = Rect { h: rows.first().map_or(frame.h, |r| r.y - frame.y), ..frame };
+    let pad = (16.0 * s).round();
+    let muted = mix(panel, fg, 0.45);
+    text(&mut layers.overlay_fg, cache, frame.x + pad, text_y(header, layout.cell_h), menu.title, muted, false, frame.w);
+    let hint = "↑↓ Enter · Esc";
+    let hw = text_width(cache, hint);
+    text(&mut layers.overlay_fg, cache, frame.x + frame.w - pad - hw, text_y(header, layout.cell_h), hint, mix(panel, fg, 0.3), false, hw + 1.0);
+
+    for (i, ((name, dot), r)) in menu.items.iter().zip(&rows).enumerate() {
+        let selected = i == menu.selected;
+        if selected {
+            rrect(&mut layers.overlay_bg, *r, mix(panel, palette.accent, 0.18), (8.0 * s).round());
+        }
+        let ty = text_y(*r, layout.cell_h);
+        let d = (8.0 * s).round();
+        let mut x = r.x + (12.0 * s).round();
+        rrect(&mut layers.overlay_fg, Rect { x, y: (r.y + (r.h - d) / 2.0).round(), w: d, h: d }, *dot, d);
+        x += d + (12.0 * s).round();
+        let color = if selected { fg } else { mix(panel, fg, 0.8) };
+        let key = if i < 9 { format!("{}", i + 1) } else { String::new() };
+        let kw = text_width(cache, &key);
+        text(&mut layers.overlay_fg, cache, x, ty, name, color, selected, r.x + r.w - x - kw - pad);
+        text(&mut layers.overlay_fg, cache, r.x + r.w - (12.0 * s).round() - kw, ty, &key, mix(panel, fg, 0.35), false, kw + 1.0);
+    }
+}
+
+fn paint_search(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, search: &SearchView<'_>, time: f32) {
+    let s = layout.scale;
+    let fg = palette.foreground;
+    let panel = mix(palette.chrome, fg, 0.06);
+    let border = mix(panel, fg, 0.14);
+    let muted = mix(panel, fg, 0.45);
+    let cw = layout.cell_w;
+    let ch = layout.cell_h;
+
+    // Floating search bar, top-right of the terminal area.
+    let bar_h = (36.0 * s).max(ch * 1.7).round();
+    let bar_w = (cw * 56.0).min(layout.width - 32.0 * s).round();
+    let bar = Rect {
+        x: (layout.width - bar_w - 16.0 * s).round(),
+        y: (layout.tab_bar.h + 10.0 * s).round(),
+        w: bar_w,
+        h: bar_h,
+    };
+    for i in 1..=3 {
+        let g = i as f32 * 3.0 * s;
+        rrect(&mut layers.overlay_bg, bar.inset(-g, -g), [0.0, 0.0, 0.0, 0.12], 10.0 * s + g);
+    }
+    rrect(&mut layers.overlay_bg, bar.inset(-1.0, -1.0), palette.accent, 10.0 * s + 1.0);
+    rrect(&mut layers.overlay_bg, bar, panel, 10.0 * s);
+
+    let ty = text_y(bar, ch);
+    let pad = (12.0 * s).round();
+    // Mode chips on the right.
+    let chips = [("Buffer", !search.history_mode), ("History", search.history_mode)];
+    let mut x = bar.x + bar.w - pad;
+    for (label, active) in chips.iter().rev() {
+        let w = text_width(cache, label) + (14.0 * s).round();
+        x -= w;
+        let chip = Rect { x, y: bar.y + (6.0 * s).round(), w, h: bar.h - (12.0 * s).round() };
+        if *active {
+            rrect(&mut layers.overlay_bg, chip, mix(panel, palette.accent, 0.25), (6.0 * s).round());
+        }
+        text(&mut layers.overlay_fg, cache, chip.x + (7.0 * s).round(), ty, label, if *active { fg } else { muted }, false, w);
+        x -= (4.0 * s).round();
+    }
+    let status_w = text_width(cache, &search.status);
+    x -= status_w + pad;
+    text(&mut layers.overlay_fg, cache, x, ty, &search.status, muted, false, status_w + 1.0);
+    let query_max = x - bar.x - pad * 2.0 - cw * 2.0;
+
+    let mut qx = bar.x + pad;
+    qx += text(&mut layers.overlay_fg, cache, qx, ty, "⌕ ", palette.accent, false, cw * 2.0);
+    if search.query.is_empty() {
+        text(&mut layers.overlay_fg, cache, qx, ty, "search…  Tab: history", mix(panel, fg, 0.3), false, query_max);
+    } else {
+        // Show the end of long queries.
+        let n = (query_max / cw) as usize;
+        let skip = search.query.chars().count().saturating_sub(n);
+        let shown: String = search.query.chars().skip(skip).collect();
+        qx += text(&mut layers.overlay_fg, cache, qx, ty, &shown, fg, false, query_max);
+    }
+    // Blinking caret.
+    if (time * 1.6).fract() < 0.6 {
+        rect(&mut layers.overlay_fg, Rect { x: qx + 1.0, y: ty, w: (2.0 * s).round(), h: ch }, palette.accent);
+    }
+
+    if !search.history_mode {
+        return;
+    }
+
+    // History results panel below the bar.
+    let frame = Rect {
+        x: (16.0 * s).round(),
+        y: bar.y + bar.h + (10.0 * s).round(),
+        w: layout.width - (32.0 * s).round(),
+        h: (layout.status.y - bar.y - bar.h - 22.0 * s).max(ch * 6.0),
+    };
+    rrect(&mut layers.overlay_bg, frame.inset(-1.0, -1.0), border, 12.0 * s + 1.0);
+    rrect(&mut layers.overlay_bg, frame, mix(palette.chrome, palette.background, 0.5), 12.0 * s);
+
+    let row_h = (ch * 1.45).round();
+    let ctx_lines = search.context.len().max(1) as f32;
+    let ctx_h = if search.context.is_empty() { 0.0 } else { ctx_lines * ch + 2.0 * pad };
+    let list = Rect { x: frame.x + pad * 0.5, y: frame.y + pad * 0.5, w: frame.w - pad, h: frame.h - ctx_h - pad };
+    let visible = ((list.h / row_h).floor() as usize).max(1);
+    let first = search.selected.saturating_sub(visible.saturating_sub(1));
+    let when_w = cw * 22.0;
+    let prof_w = cw * 14.0;
+    let needle = search.query.to_lowercase();
+    let smart = search.query.chars().any(char::is_uppercase);
+
+    if search.results.is_empty() {
+        let msg = if search.query.is_empty() { "type to search everything printed in any tab" } else { search.status.as_str() };
+        text(&mut layers.overlay_fg, cache, list.x + pad, list.y + pad, msg, muted, false, list.w);
+    }
+    for (i, row) in search.results.iter().enumerate().skip(first).take(visible) {
+        let r = Rect { y: list.y + (i - first) as f32 * row_h, h: row_h, ..list };
+        let selected = i == search.selected;
+        if selected {
+            rrect(&mut layers.overlay_bg, r, mix(panel, palette.accent, 0.2), (7.0 * s).round());
+        }
+        let ty = text_y(r, ch);
+        let mut x = r.x + pad;
+        text(&mut layers.overlay_fg, cache, x, ty, &row.when, muted, false, when_w);
+        x += when_w;
+        text(&mut layers.overlay_fg, cache, x, ty, &row.profile, mix(panel, palette.accent, 0.7), false, prof_w - cw);
+        x += prof_w;
+        // Highlight the matched part of the line.
+        let hay = if smart { row.text.clone() } else { row.text.to_lowercase() };
+        let needle = if smart { search.query.to_string() } else { needle.clone() };
+        if let Some(byte) = hay.find(&needle).filter(|_| !needle.is_empty()) {
+            let start = hay[..byte].chars().count() as f32;
+            let len = needle.chars().count() as f32;
+            let avail = (r.x + r.w - x - pad) / cw;
+            if start < avail {
+                let hl = Rect { x: x + start * cw, y: ty, w: (len.min(avail - start)) * cw, h: ch };
+                rrect(&mut layers.overlay_bg, hl, mix(panel, palette.colors[3], 0.45), 3.0 * s);
+            }
+        }
+        text(&mut layers.overlay_fg, cache, x, ty, &row.text, if selected { fg } else { mix(panel, fg, 0.85) }, false, r.x + r.w - x - pad);
+    }
+
+    if !search.context.is_empty() {
+        let c = Rect { x: frame.x, y: frame.y + frame.h - ctx_h, w: frame.w, h: ctx_h };
+        rect(&mut layers.overlay_bg, Rect { x: c.x + pad, y: c.y, w: c.w - 2.0 * pad, h: 1.0 }, border);
+        for (i, (when, line, hit)) in search.context.iter().enumerate() {
+            let y = c.y + pad + i as f32 * ch;
+            let color = if *hit { fg } else { mix(panel, fg, 0.55) };
+            if *hit {
+                rrect(&mut layers.overlay_bg, Rect { x: c.x + pad * 0.5, y, w: c.w - pad, h: ch }, mix(panel, palette.accent, 0.12), 4.0 * s);
+            }
+            text(&mut layers.overlay_fg, cache, c.x + pad, y, when, muted, false, cw * 10.0);
+            text(&mut layers.overlay_fg, cache, c.x + pad + cw * 10.0, y, line, color, false, c.w - cw * 10.0 - 2.0 * pad);
+        }
+    }
+}
+
+/// The ✳ mark for a tab running Claude Code: pulses while working, gets a ring when it needs input.
+#[allow(clippy::too_many_arguments)]
+fn claude_mark(
+    fg_layer: &mut Vec<Instance>,
+    bg_layer: &mut Vec<Instance>,
+    cache: &mut GlyphCache,
+    x: f32,
+    y: f32,
+    cell_w: f32,
+    mark: ClaudeMark,
+    palette: &Palette,
+    time: f32,
+    focus: f32,
+) {
+    let h = cache.metrics.height;
+    let (cx, cy) = (x + cell_w / 2.0, y + h / 2.0);
+    match mark {
+        ClaudeMark::Working => {
+            let pulse = (time * 3.0).sin().abs();
+            glow(bg_layer, Rect { x: cx - cell_w, y: cy - cell_w, w: cell_w * 2.0, h: cell_w * 2.0 }, with_alpha(CLAUDE_COLOR, 0.35 * pulse * focus), cell_w * 0.7);
+            spark(fg_layer, cx, cy, cell_w * (0.48 + 0.06 * pulse), with_alpha(CLAUDE_COLOR, (0.7 + 0.3 * pulse) * focus));
+        }
+        ClaudeMark::Idle => spark(fg_layer, cx, cy, cell_w * 0.48, with_alpha(CLAUDE_COLOR, 0.55 * focus)),
+        ClaudeMark::NeedsInput => {
+            let yellow = palette.colors[3];
+            let ring = cell_w * 1.3;
+            rrect(bg_layer, Rect { x: cx - ring / 2.0, y: cy - ring / 2.0, w: ring, h: ring }, with_alpha(yellow, 0.25 * focus), ring);
+            let d = cell_w * 0.7;
+            rrect(fg_layer, Rect { x: cx - d / 2.0, y: cy - d / 2.0, w: d, h: d }, with_alpha(yellow, focus), d);
+        }
+    }
+}
+
+/// Claude's eight-ray spark, drawn as shapes so it never falls back to an emoji font.
+pub(crate) fn spark(out: &mut Vec<Instance>, cx: f32, cy: f32, r: f32, color: Rgba) {
+    let t = (r * 0.3).max(1.5);
+    rrect(out, Rect { x: cx - r, y: cy - t / 2.0, w: 2.0 * r, h: t }, color, t / 2.0);
+    rrect(out, Rect { x: cx - t / 2.0, y: cy - r, w: t, h: 2.0 * r }, color, t / 2.0);
+    let a = r * std::f32::consts::SQRT_2 * 0.92;
+    out.push(Instance { pos: [cx - a / 2.0, cy - a / 2.0], size: [a, a], uv: GlyphCache::white_uv(), color, mode: -1.0 - t });
+}
+
+fn paint_agents(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, agents: &AgentsView, time: f32) {
+    let s = layout.scale;
+    let fg = palette.foreground;
+    let panel = mix(palette.chrome, fg, 0.06);
+    let muted = mix(panel, fg, 0.45);
+    let cw = layout.cell_w;
+    let ch = layout.cell_h;
+    let pad = (16.0 * s).round();
+    let line = (ch * 1.3).round();
+
+    // Height: header + per session two lines + subagents.
+    let rows: f32 = agents.sessions.iter().map(|a| 2.0 + a.subagents.len() as f32 + 0.6).sum();
+    let header = (40.0 * s).round();
+    let w = (cw * 72.0).min(layout.width - 40.0 * s).round();
+    let h = (header + rows.max(2.0) * line + pad).min(layout.status.y - layout.tab_bar.h - 40.0 * s);
+    let frame = Rect { x: ((layout.width - w) / 2.0).round(), y: (layout.tab_bar.h + 32.0 * s).round(), w, h };
+
+    rect(&mut layers.overlay_bg, Rect { x: 0.0, y: 0.0, w: layout.width, h: layout.height }, [0.0, 0.0, 0.0, 0.35]);
+    for i in 1..=4 {
+        let g = i as f32 * 3.0 * s;
+        rrect(&mut layers.overlay_bg, frame.inset(-g, -g), [0.0, 0.0, 0.0, 0.10], 12.0 * s + g);
+    }
+    rrect(&mut layers.overlay_bg, frame.inset(-1.0, -1.0), mix(panel, CLAUDE_COLOR, 0.5), 12.0 * s + 1.0);
+    rrect(&mut layers.overlay_bg, frame, panel, 12.0 * s);
+
+    let head = Rect { h: header, ..frame };
+    let ty = text_y(head, ch);
+    let mut hx = frame.x + pad;
+    hx += text(&mut layers.overlay_fg, cache, hx, ty, "✳ ", CLAUDE_COLOR, true, cw * 2.0);
+    text(&mut layers.overlay_fg, cache, hx, ty, "Claude Code sessions", fg, true, frame.w);
+    let hint = "↑↓ Enter: go to tab · Esc";
+    let hw = text_width(cache, hint);
+    text(&mut layers.overlay_fg, cache, frame.x + frame.w - pad - hw, ty, hint, mix(panel, fg, 0.3), false, hw + 1.0);
+
+    if agents.sessions.is_empty() {
+        let msg = "No Claude Code sessions yet. To connect Claude Code: Ctrl+Shift+P, then \"Install Claude Code hooks\".";
+        text(&mut layers.overlay_fg, cache, frame.x + pad, frame.y + header, msg, muted, false, frame.w - 2.0 * pad);
+        return;
+    }
+
+    let mut y = frame.y + header;
+    let bottom = frame.y + frame.h - pad * 0.5;
+    for (i, a) in agents.sessions.iter().enumerate() {
+        if y + line * 2.0 > bottom {
+            break;
+        }
+        let block_h = line * (2.0 + a.subagents.len() as f32) + line * 0.3;
+        let block = Rect { x: frame.x + pad * 0.5, y, w: frame.w - pad, h: block_h.min(bottom - y) };
+        if i == agents.selected {
+            rrect(&mut layers.overlay_bg, block, mix(panel, CLAUDE_COLOR, 0.12), (8.0 * s).round());
+        }
+        let x0 = block.x + pad * 0.5;
+        let ty = y + ((line - ch) / 2.0).round();
+        claude_mark(&mut layers.overlay_fg, &mut layers.overlay_bg, cache, x0, ty, cw, a.mark, palette, time, 1.0);
+        let mut x = x0 + cw * 2.0;
+        x += text(&mut layers.overlay_fg, cache, x, ty, &a.tab, mix(panel, palette.accent, 0.8), false, cw * 22.0) + cw * 2.0;
+        text(&mut layers.overlay_fg, cache, x, ty, &a.headline, fg, true, block.x + block.w - x - pad * 0.5);
+        y += line;
+        let ty = y + ((line - ch) / 2.0).round();
+        text(&mut layers.overlay_fg, cache, x0 + cw * 2.0, ty, &a.detail, muted, false, block.w - cw * 3.0);
+        y += line;
+        for (label, running, when) in &a.subagents {
+            if y + line > bottom {
+                break;
+            }
+            let ty = y + ((line - ch) / 2.0).round();
+            let (mark, color) = if *running { ("◐", CLAUDE_COLOR) } else { ("✓", palette.colors[2]) };
+            let sx = x0 + cw * 4.0;
+            text(&mut layers.overlay_fg, cache, sx, ty, mark, color, false, cw * 2.0);
+            let ww = text_width(cache, when);
+            text(&mut layers.overlay_fg, cache, block.x + block.w - pad * 0.5 - ww, ty, when, muted, false, ww + 1.0);
+            text(&mut layers.overlay_fg, cache, sx + cw * 2.0, ty, label, if *running { fg } else { muted }, false, block.w - cw * 8.0 - ww - pad);
+            y += line;
+        }
+        y += line * 0.3;
+    }
+}
+
+fn paint_commands(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, view: &CommandsView<'_>, time: f32) {
+    let s = layout.scale;
+    let fg = palette.foreground;
+    let panel = mix(palette.chrome, fg, 0.06);
+    let muted = mix(panel, fg, 0.45);
+    let (cw, ch) = (layout.cell_w, layout.cell_h);
+    let pad = (14.0 * s).round();
+    let radius = (12.0 * s).round();
+    let row_h = (ch * 1.55).round();
+    let input_h = (ch * 2.4).round();
+    let max_rows = (((layout.height * 0.6) - input_h) / row_h).floor().clamp(3.0, 12.0) as usize;
+    let shown = view.items.len().min(max_rows);
+    let w = (cw * 70.0).min(layout.width - 40.0 * s).round();
+    let h = input_h + shown.max(1) as f32 * row_h + pad * 0.6;
+    let frame = Rect { x: ((layout.width - w) / 2.0).round(), y: (layout.tab_bar.h + 24.0 * s).round(), w, h };
+
+    rect(&mut layers.overlay_bg, Rect { x: 0.0, y: 0.0, w: layout.width, h: layout.height }, [0.0, 0.0, 0.0, 0.35]);
+    glow(&mut layers.overlay_bg, frame.inset(-18.0 * s, -18.0 * s), [0.0, 0.0, 0.0, 0.45], 18.0 * s);
+    rrect(&mut layers.overlay_bg, frame.inset(-1.0, -1.0), mix(panel, palette.accent, 0.35), radius + 1.0);
+    rrect(&mut layers.overlay_bg, frame, panel, radius);
+
+    // Input line.
+    let input = Rect { h: input_h, ..frame };
+    let ty = text_y(input, ch);
+    let mut x = frame.x + pad;
+    x += text(&mut layers.overlay_fg, cache, x, ty, "❯ ", palette.accent, true, cw * 2.0);
+    if view.query.is_empty() {
+        text(&mut layers.overlay_fg, cache, x + cw * 0.4, ty, "Type a command, a profile, or a tab…", mix(panel, fg, 0.3), false, frame.w - 2.0 * pad);
+    }
+    x += text(&mut layers.overlay_fg, cache, x, ty, view.query, fg, false, frame.w - 2.0 * pad);
+    if (time * 2.0).fract() < 0.6 {
+        rect(&mut layers.overlay_fg, Rect { x: x + 1.0, y: ty, w: (2.0 * s).round(), h: ch }, palette.accent);
+    }
+    let count = format!("{}", view.items.len());
+    let cwid = text_width(cache, &count);
+    text(&mut layers.overlay_fg, cache, frame.x + frame.w - pad - cwid, ty, &count, mix(panel, fg, 0.3), false, cwid + 1.0);
+    rect(&mut layers.overlay_bg, Rect { x: frame.x, y: frame.y + input_h - 1.0, w: frame.w, h: 1.0 }, mix(panel, fg, 0.1));
+
+    if view.items.is_empty() {
+        let r = Rect { y: frame.y + input_h, h: row_h, ..frame };
+        text(&mut layers.overlay_fg, cache, frame.x + pad, text_y(r, ch), "No matches", muted, false, frame.w);
+        return;
+    }
+    // Keep the selection in view.
+    let first = view.selected.saturating_sub(shown.saturating_sub(1));
+    for (i, item) in view.items.iter().enumerate().skip(first).take(shown) {
+        let r = Rect { x: frame.x + pad * 0.4, y: frame.y + input_h + pad * 0.3 + (i - first) as f32 * row_h, w: frame.w - pad * 0.8, h: row_h };
+        let selected = i == view.selected;
+        if selected {
+            rrect(&mut layers.overlay_bg, r, mix(panel, palette.accent, 0.16), (8.0 * s).round());
+            rrect(&mut layers.overlay_bg, Rect { x: r.x, y: r.y + r.h * 0.25, w: (3.0 * s).round(), h: r.h * 0.5 }, palette.accent, 2.0 * s);
+        }
+        let ty = text_y(r, ch);
+        let mut x = r.x + pad;
+        if let Some(dot) = item.dot {
+            let d = (8.0 * s).round();
+            rrect(&mut layers.overlay_fg, Rect { x, y: (r.y + (r.h - d) / 2.0).round(), w: d, h: d }, dot, d);
+        }
+        x += cw * 1.6;
+        let hw = text_width(cache, &item.hint);
+        let max_chars = ((r.x + r.w - pad - hw - x - cw) / cw).floor().max(0.0) as usize;
+        let base = if selected { fg } else { mix(panel, fg, 0.82) };
+        for (ci, c) in item.label.chars().take(max_chars).enumerate() {
+            let hit = item.matched.contains(&ci);
+            let color = if hit { palette.accent } else { base };
+            glyph(&mut layers.overlay_fg, cache, x + ci as f32 * cw, ty, GlyphKey { c, bold: hit, italic: false }, color);
+        }
+        text(&mut layers.overlay_fg, cache, r.x + r.w - pad - hw, ty, &item.hint, mix(panel, fg, 0.38), false, hw + 1.0);
+    }
+}
+
+fn paint_toast(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, msg: &str, alpha: f32) {
+    let s = layout.scale;
+    let fg = palette.foreground;
+    let panel = mix(palette.chrome, fg, 0.08);
+    let pad = (16.0 * s).round();
+    let w = (text_width(cache, msg) + pad * 2.0).min(layout.width - 40.0 * s);
+    let h = (layout.cell_h * 2.0).round();
+    let bottom = if layout.status.h > 0.0 { layout.status.y } else { layout.height };
+    let rise = (1.0 - alpha) * 8.0 * s;
+    let r = Rect { x: ((layout.width - w) / 2.0).round(), y: (bottom - h - 16.0 * s + rise).round(), w: w.round(), h };
+    glow(&mut layers.overlay_bg, r.inset(-12.0 * s, -12.0 * s), [0.0, 0.0, 0.0, 0.35 * alpha], 12.0 * s);
+    rrect(&mut layers.overlay_bg, r.inset(-1.0, -1.0), with_alpha(mix(panel, palette.accent, 0.4), alpha), h / 2.0 + 1.0);
+    rrect(&mut layers.overlay_bg, r, with_alpha(panel, alpha), h / 2.0);
+    text(&mut layers.overlay_fg, cache, r.x + pad, text_y(r, layout.cell_h), msg, with_alpha(fg, alpha), false, r.w - 2.0 * pad);
+}
