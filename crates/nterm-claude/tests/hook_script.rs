@@ -30,12 +30,11 @@ fn run_hook(input: &str, envs: &[(&str, &str)]) -> Option<String> {
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().ok()?;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    // A gated-off hook exits without reading stdin, so the pipe may already be closed.
+    match child.stdin.take().unwrap().write_all(input.as_bytes()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        r => r.unwrap(),
+    }
     let out = child.wait_with_output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success());
