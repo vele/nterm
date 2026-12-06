@@ -100,3 +100,30 @@ fn quiet_in_other_terminals() {
     assert_eq!(out, "");
     assert_eq!(run_hook("", &[]).unwrap(), "");
 }
+
+#[test]
+fn chained_status_line_shows_the_users_and_saves_a_snapshot() {
+    use nterm_claude::install::STATUSLINE_SCRIPT;
+    let dir = std::env::temp_dir().join(format!("nterm-claude-chain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("nterm-statusline.sh");
+    std::fs::write(&script, STATUSLINE_SCRIPT).unwrap();
+    // The user's own status line: echoes the model from its stdin.
+    std::fs::write(dir.join("statusline-chain.cmd"), "jq -r '\"MINE \" + .model.display_name'\n").unwrap();
+
+    let input = r#"{"session_id":"abc-1","model":{"id":"claude-opus-5-5","display_name":"Opus 5.5"},"cost":{"total_cost_usd":0.42},"context_window":{"used_percentage":37}}"#;
+    let mut child = Command::new("sh")
+        .arg(&script)
+        .arg("--chain")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "MINE Opus 5.5");
+    let snap = std::fs::read_to_string(dir.join("status/abc-1.json")).unwrap();
+    assert!(snap.contains("0.42") && snap.contains("37"), "{snap}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -173,6 +173,9 @@ pub fn run_installer(uninstall: bool, distros: &[String]) -> String {
                 let sl = match &r.statusline {
                     nterm_claude::install::StatusLineOutcome::Installed => "status line: installed nterm's".to_string(),
                     nterm_claude::install::StatusLineOutcome::Ours => "status line: nterm's (current)".to_string(),
+                    nterm_claude::install::StatusLineOutcome::Chained(cmd) => {
+                        format!("status line: yours ({cmd}) still shows; nterm reads cost/context first")
+                    }
                     nterm_claude::install::StatusLineOutcome::UserOwned(_) => {
                         "status line: yours, left alone (cost/context % won't show in nterm)".to_string()
                     }
@@ -220,6 +223,36 @@ mod tests {
         // A different session id replaces the old session.
         apply_payloads(&mut s, vec![payload(r#"{"hook_event_name":"SessionStart","session_id":"b"}"#)], now);
         assert_eq!(s.as_ref().unwrap().session_id.as_deref(), Some("b"));
+    }
+
+    /// Events captured from a real interactive Claude Code session (hooks installed,
+    /// paths scrubbed), sent the way Claude Code writes them and read back through
+    /// the same OSC scanner the PTY reader uses.
+    #[test]
+    fn replays_a_real_session_through_the_scanner() {
+        let fixture = include_str!("../tests/fixtures/claude-interactive-session.jsonl");
+        let mut bytes = b"prompt$ ".to_vec();
+        for line in fixture.lines() {
+            bytes.extend(nterm_claude::protocol::encode_osc(line.as_bytes()));
+            bytes.extend(b"\x1b[2Ksome tui output\r\n");
+        }
+        let mut scanner = nterm_term::osc::OscScanner::default();
+        let mut signals = nterm_term::Signals::default();
+        // Split at an awkward place, as PTY reads do.
+        let (a, b) = bytes.split_at(bytes.len() / 2 + 7);
+        scanner.feed(a, &mut signals);
+        scanner.feed(b, &mut signals);
+        assert_eq!(signals.claude.len(), 3);
+
+        let mut session = None;
+        let t = apply_payloads(&mut session, std::mem::take(&mut signals.claude), SystemTime::now());
+        assert!(t.finished, "Stop after a prompt is a finished turn");
+        let s = session.unwrap();
+        assert_eq!(s.status, Status::Idle);
+        assert_eq!(s.model_name().as_deref(), Some("Haiku 5.5"));
+        assert!(s.total_cost_usd.is_some_and(|c| c > 0.0));
+        assert_eq!(s.wsl_distro.as_deref(), Some("Ubuntu"));
+        assert_eq!(mark(&s), Some(ClaudeMark::Idle));
     }
 
     #[test]

@@ -6,9 +6,11 @@
 //! is kept, including the user's own hooks, and running it again changes
 //! nothing. The first change backs the file up to `settings.json.nterm-backup`.
 //!
-//! nterm also offers a status line command (it is what gives nterm the model
-//! name, cost and context use), but only where none is set: a user's own
-//! `statusLine` is reported and left alone.
+//! nterm also installs a status line command: it is what gives nterm the model
+//! name, cost and context use. Where the user already has one, nterm's chains
+//! to it: it saves its snapshot, then runs the user's command and prints that
+//! output, so their status line looks the same. Uninstalling restores the
+//! original setting.
 //!
 //! The hook command finds the script through `$CLAUDE_CONFIG_DIR` or
 //! `$HOME/.claude`, so the same settings work whether they were written from
@@ -57,6 +59,10 @@ pub const HOOK_COMMAND: &str = r#"sh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/nterm/
 pub const STATUSLINE_COMMAND: &str =
     r#"sh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/nterm/nterm-statusline.sh""#;
 
+/// The status line command when it chains to the user's own.
+pub const STATUSLINE_CHAIN_COMMAND: &str =
+    r#"sh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/nterm/nterm-statusline.sh" --chain"#;
+
 /// Seconds Claude Code waits for the hook (it normally takes ~15 ms).
 pub const HOOK_TIMEOUT_SECS: u64 = 5;
 
@@ -65,6 +71,10 @@ const STATUSLINE_MARKER: &str = "nterm/nterm-statusline.sh";
 const SCRIPT_DIR: &str = "nterm";
 const HOOK_FILE: &str = "nterm-hook.sh";
 const STATUSLINE_FILE: &str = "nterm-statusline.sh";
+/// The user's status line command, run by the script in chain mode.
+const CHAIN_CMD_FILE: &str = "statusline-chain.cmd";
+/// The user's whole `statusLine` setting, restored on uninstall.
+const CHAIN_JSON_FILE: &str = "statusline-chain.json";
 const BACKUP_SUFFIX: &str = ".nterm-backup";
 
 /// Options for [`install_hooks_with`].
@@ -87,8 +97,11 @@ pub enum StatusLineOutcome {
     Installed,
     /// nterm's was already there (and is now current).
     Ours,
-    /// The user has their own; it was left alone. Holds its command, if any.
-    /// nterm then gets no cost or context percentage, only transcript usage.
+    /// The user has their own; nterm's now runs first and then theirs, whose
+    /// output is what shows. Holds their command.
+    Chained(String),
+    /// The user has their own and chaining was off (or it has no command); it
+    /// was left alone. nterm then gets no cost or context percentage.
     UserOwned(Option<String>),
     /// None is set and none was installed.
     NotSet,
@@ -169,6 +182,7 @@ pub fn install_hooks_with(claude_dir: &Path, options: &InstallOptions) -> Result
         }
     }
 
+    let script_dir = claude_dir.join(SCRIPT_DIR);
     let statusline = match root.get_mut("statusLine") {
         None | Some(Value::Null) if options.statusline => {
             root.insert("statusLine".into(), statusline_setting());
@@ -176,24 +190,35 @@ pub fn install_hooks_with(claude_dir: &Path, options: &InstallOptions) -> Result
         }
         None | Some(Value::Null) => StatusLineOutcome::NotSet,
         Some(current) => {
-            let command = current.get("command").and_then(Value::as_str);
-            if command.is_some_and(|c| c.contains(STATUSLINE_MARKER)) {
-                if let Some(obj) = current.as_object_mut() {
-                    obj.insert("type".into(), json!("command"));
-                    obj.insert("command".into(), json!(STATUSLINE_COMMAND));
+            let command = current.get("command").and_then(Value::as_str).map(str::to_owned);
+            match command {
+                Some(c) if c.contains(STATUSLINE_MARKER) => {
+                    let chained = c.contains("--chain") && script_dir.join(CHAIN_CMD_FILE).is_file();
+                    if let Some(obj) = current.as_object_mut() {
+                        obj.insert("type".into(), json!("command"));
+                        let cmd = if chained { STATUSLINE_CHAIN_COMMAND } else { STATUSLINE_COMMAND };
+                        obj.insert("command".into(), json!(cmd));
+                    }
+                    StatusLineOutcome::Ours
                 }
-                StatusLineOutcome::Ours
-            } else {
-                StatusLineOutcome::UserOwned(command.map(str::to_owned))
+                Some(c) if options.statusline && current.get("type").and_then(Value::as_str).is_none_or(|t| t == "command") => {
+                    fs::create_dir_all(&script_dir).with_context(|| format!("creating {}", script_dir.display()))?;
+                    write_atomic(&script_dir.join(CHAIN_CMD_FILE), format!("{c}\n").as_bytes())?;
+                    write_atomic(&script_dir.join(CHAIN_JSON_FILE), serde_json::to_string_pretty(current)?.as_bytes())?;
+                    if let Some(obj) = current.as_object_mut() {
+                        obj.insert("command".into(), json!(STATUSLINE_CHAIN_COMMAND));
+                    }
+                    StatusLineOutcome::Chained(c)
+                }
+                other => StatusLineOutcome::UserOwned(other),
             }
         }
     };
 
-    let script_dir = claude_dir.join(SCRIPT_DIR);
     let hook_script = script_dir.join(HOOK_FILE);
     write_script(&hook_script, HOOK_SCRIPT)?;
     let statusline_script = match statusline {
-        StatusLineOutcome::Installed | StatusLineOutcome::Ours => {
+        StatusLineOutcome::Installed | StatusLineOutcome::Ours | StatusLineOutcome::Chained(_) => {
             let path = script_dir.join(STATUSLINE_FILE);
             write_script(&path, STATUSLINE_SCRIPT)?;
             Some(path)
@@ -257,7 +282,19 @@ pub fn uninstall_hooks(claude_dir: &Path) -> Result<UninstallReport> {
                 .and_then(Value::as_str)
                 .is_some_and(|c| c.contains(STATUSLINE_MARKER));
             if ours {
-                root.remove("statusLine");
+                // Put the user's own status line back if nterm's was chained to it.
+                let saved = fs::read_to_string(claude_dir.join(SCRIPT_DIR).join(CHAIN_JSON_FILE))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .filter(Value::is_object);
+                match saved {
+                    Some(original) => {
+                        root.insert("statusLine".into(), original);
+                    }
+                    None => {
+                        root.remove("statusLine");
+                    }
+                }
                 statusline_removed = true;
             }
         }
@@ -270,7 +307,7 @@ pub fn uninstall_hooks(claude_dir: &Path) -> Result<UninstallReport> {
 
     let script_dir = claude_dir.join(SCRIPT_DIR);
     let mut scripts_removed = Vec::new();
-    for file in [HOOK_FILE, STATUSLINE_FILE] {
+    for file in [HOOK_FILE, STATUSLINE_FILE, CHAIN_CMD_FILE, CHAIN_JSON_FILE] {
         let path = script_dir.join(file);
         match fs::remove_file(&path) {
             Ok(()) => scripts_removed.push(path),
@@ -585,11 +622,10 @@ mod tests {
         let report = install_hooks(&tmp.0).unwrap();
         assert!(report.settings_changed);
         assert_eq!(report.added.len(), HOOK_EVENTS.len());
-        assert_eq!(
-            report.statusline,
-            StatusLineOutcome::UserOwned(Some("~/.claude/statusline.sh".into()))
-        );
-        assert_eq!(report.statusline_script, None);
+        // The user's status line is chained, not replaced.
+        assert_eq!(report.statusline, StatusLineOutcome::Chained("~/.claude/statusline.sh".into()));
+        assert!(report.statusline_script.as_ref().unwrap().exists());
+        assert_eq!(fs::read_to_string(tmp.0.join("nterm").join(CHAIN_CMD_FILE)).unwrap(), "~/.claude/statusline.sh\n");
         let backup = report.backup_path.clone().unwrap();
         assert_eq!(fs::read_to_string(&backup).unwrap(), USER_SETTINGS);
 
@@ -603,6 +639,7 @@ mod tests {
             .collect();
         assert_eq!(keys, ["model", "permissions", "hooks", "statusLine", "zzz"]);
         assert_eq!(settings["statusLine"]["padding"], 2);
+        assert_eq!(settings["statusLine"]["command"], STATUSLINE_CHAIN_COMMAND);
         assert_eq!(settings["permissions"]["allow"][0], "Bash(git status)");
         // The user's hooks come first and are untouched.
         let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
@@ -637,6 +674,7 @@ mod tests {
         let before = fs::read_to_string(&settings_path).unwrap();
         let again = install_hooks(&tmp.0).unwrap();
         assert!(!again.settings_changed);
+        assert_eq!(again.statusline, StatusLineOutcome::Ours);
         assert_eq!(again.unchanged.len(), HOOK_EVENTS.len());
         assert_eq!(again.backup_path, None);
         assert_eq!(fs::read_to_string(&settings_path).unwrap(), before);
@@ -646,7 +684,7 @@ mod tests {
         let un = uninstall_hooks(&tmp.0).unwrap();
         assert!(un.settings_changed);
         assert_eq!(un.removed.len(), HOOK_EVENTS.len());
-        assert!(!un.statusline_removed);
+        assert!(un.statusline_removed);
         assert_eq!(
             read(&settings_path),
             serde_json::from_str::<Value>(USER_SETTINGS).unwrap()
