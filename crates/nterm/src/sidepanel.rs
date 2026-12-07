@@ -22,10 +22,11 @@ pub enum Tab {
     Git,
     Ci,
     A32,
+    Vault,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Agents, Tab::Git, Tab::Ci, Tab::A32];
+    pub const ALL: [Tab; 5] = [Tab::Agents, Tab::Git, Tab::Ci, Tab::A32, Tab::Vault];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -33,6 +34,7 @@ impl Tab {
             Tab::Git => "Git",
             Tab::Ci => "CI",
             Tab::A32 => "a32",
+            Tab::Vault => "Vault",
         }
     }
 
@@ -67,6 +69,18 @@ pub enum Do {
     /// Open a tab running `a32 shell` / `a32 chat` on the instance.
     A32Shell(String),
     A32Chat(String),
+    /// A Vault folder ("…/") or secret.
+    VaultOpen(String),
+    /// Ask for a Vault token.
+    VaultLogin,
+    SecretCopy(crate::vault::Which),
+    /// Ask for a variable name, then open a tab with the secret in it.
+    SecretEnv(crate::vault::Which),
+    /// Open (Some) or close a LastPass folder.
+    LpFolder(Option<String>),
+    LpSelect(Option<String>),
+    /// Open a shell tab with this typed at the prompt, not run.
+    TypeInNewTab(String),
 }
 
 pub struct SidePanel {
@@ -599,6 +613,115 @@ pub fn a32(p: &Palette, fleet: &crate::a32::Fleet, now: SystemTime) -> Content {
         (false, None) => "click to refresh".into(),
     };
     c.line(0, vec![s(footer, muted)], Some(Do::Refresh));
+    c
+}
+
+/// HashiCorp Vault and LastPass. Values are never shown, only used.
+pub fn vault(p: &Palette, x: &crate::vault::Secrets) -> Content {
+    use crate::vault::Which;
+    let fg = p.foreground;
+    let muted = mix(p.chrome, fg, 0.5);
+    let yellow = p.colors[3];
+    let mut c = Content::default();
+    let v = &x.vault;
+
+    c.push(SideItem::Section("HASHICORP VAULT".into()), None);
+    let mut head = Vec::new();
+    if let Some(a) = &v.addr {
+        head.push(a.trim_start_matches("https://").to_string());
+    }
+    if let Some(who) = &v.identity {
+        head.push(who.clone());
+    }
+    if !head.is_empty() {
+        c.line(0, vec![s(head.join(" · "), muted)], Some(Do::Refresh));
+    }
+    if let Some(e) = &v.error {
+        for l in e.lines().take(3) {
+            c.line(0, vec![s(l.to_string(), yellow)], Some(Do::Refresh));
+        }
+    }
+    if v.needs_login {
+        if v.error.is_none() {
+            c.line(0, vec![s("No Vault token (VAULT_TOKEN or ~/.vault-token).", muted)], None);
+        }
+        c.buttons(vec![("Log in with a token", Some(Do::VaultLogin))]);
+    } else if v.addr.is_some() && v.error.is_none() || !v.keys.is_empty() {
+        if !v.path.is_empty() {
+            let trimmed = v.path.trim_end_matches('/');
+            let parent = trimmed.rfind('/').map_or(String::new(), |i| trimmed[..=i].to_string());
+            c.line(0, vec![s("↩ ", p.accent), b(v.path.clone(), fg)], Some(Do::VaultOpen(parent)));
+        } else if v.keys.is_empty() {
+            c.line(0, vec![s("No KV secrets engines this token can see.", muted)], None);
+        }
+        for k in &v.keys {
+            let full = format!("{}{k}", v.path);
+            if k.ends_with('/') {
+                c.line(1, vec![s("▸ ", p.accent), s(k.clone(), fg)], Some(Do::VaultOpen(full)));
+                continue;
+            }
+            let open = v.open.as_ref().filter(|(path, _)| *path == full);
+            c.line(1, vec![s(if open.is_some() { "▾ " } else { "  " }, p.accent), b(k.clone(), fg)], Some(Do::VaultOpen(full.clone())));
+            for field in open.map(|(_, f)| f.as_slice()).unwrap_or_default() {
+                let which = Which::Vault { path: full.clone(), field: field.clone() };
+                c.line(4, vec![s(field.clone(), fg), s("  ••••••••", muted)], None);
+                c.buttons(vec![("Copy", Some(Do::SecretCopy(which.clone()))), (&format!("Env ${}", which.env_name(None)), Some(Do::SecretEnv(which)))]);
+            }
+        }
+    }
+
+    c.push(SideItem::Gap, None);
+    c.push(SideItem::Section("LASTPASS".into()), None);
+    let lp = &x.lastpass;
+    match lp.installed {
+        None => c.line(0, vec![s("Looking for lpass…", muted)], None),
+        Some(false) => {
+            c.line(0, vec![s(if cfg!(windows) { "The lpass CLI isn't installed in WSL." } else { "The lpass CLI isn't installed." }, muted)], None);
+            c.buttons(vec![("Install lastpass-cli", Some(Do::TypeInNewTab("sudo apt install -y lastpass-cli".into())))]);
+        }
+        Some(true) if !lp.logged_in => {
+            c.line(0, vec![s("Not logged in to LastPass.", muted)], None);
+            c.buttons(vec![("Log in", Some(Do::TypeInNewTab("lpass login --trust ".into()))), ("Check again", Some(Do::Refresh))]);
+        }
+        Some(true) => {
+            if let Some(e) = &lp.error {
+                c.line(0, vec![s(e.clone(), yellow)], Some(Do::Refresh));
+            }
+            let mut folders: Vec<&str> = lp.entries.iter().map(|e| e.2.as_str()).collect();
+            folders.dedup();
+            for f in folders {
+                let n = lp.entries.iter().filter(|e| e.2 == f).count();
+                let is_open = lp.folder.as_deref() == Some(f);
+                let label = if f.is_empty() { "(no folder)" } else { f };
+                let toggle = Do::LpFolder(if is_open { None } else { Some(f.to_string()) });
+                c.line(0, vec![s(if is_open { "▾ " } else { "▸ " }, p.accent), s(label.to_string(), fg), s(format!("  {n}"), muted)], Some(toggle));
+                if !is_open {
+                    continue;
+                }
+                for (id, name, _) in lp.entries.iter().filter(|e| e.2 == f) {
+                    let selected = lp.selected.as_deref() == Some(id.as_str());
+                    c.line(2, vec![s(name.clone(), if selected { fg } else { mix(muted, fg, 0.5) })], Some(Do::LpSelect(if selected { None } else { Some(id.clone()) })));
+                    if selected {
+                        let w = |field| Which::LastPass { id: id.clone(), field };
+                        let env = format!("Env ${}", w("password").env_name(Some(name)));
+                        c.buttons(vec![
+                            ("Copy password", Some(Do::SecretCopy(w("password")))),
+                            ("Copy user", Some(Do::SecretCopy(w("username")))),
+                            (&env, Some(Do::SecretEnv(w("password")))),
+                        ]);
+                    }
+                }
+            }
+            if lp.entries.is_empty() && lp.error.is_none() {
+                c.line(0, vec![s("The vault is empty.", muted)], None);
+            }
+        }
+    }
+    c.push(SideItem::Gap, None);
+    c.line(0, vec![s("Copies clear in 30 s · hidden on screen", muted)], None);
+    if x.busy {
+        c.line(0, vec![s("Working…", muted)], None);
+    }
     c
 }
 

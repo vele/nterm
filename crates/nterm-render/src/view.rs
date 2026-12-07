@@ -456,6 +456,8 @@ pub struct PaneView<'a, T: EventListener> {
     pub broadcast: bool,
     /// The visual bell, fading from 1 to 0.
     pub flash: f32,
+    /// Cells showing a secret: (screen line, column), drawn as dots.
+    pub masked: Vec<(usize, usize)>,
 }
 
 /// A quick select target: screen (line, column) of its first and last cells.
@@ -1712,6 +1714,16 @@ fn paint_pane_extras<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCac
                 glyph(&mut layers.overlay_fg, cache, x, r.y, GlyphKey { c: c.to_ascii_uppercase(), bold: true, italic: false }, color);
                 x += cw;
             }
+        }
+    }
+
+    if !pane.masked.is_empty() {
+        let bg = palette.resolve(Color::Named(NamedColor::Background), pane.term.colors());
+        let dot = mix(bg, palette.foreground, 0.45);
+        for &(line, col) in pane.masked.iter().filter(|(l, c)| *l < pane.lines && *c < cols) {
+            let r = cell(line, col);
+            rect(&mut layers.chrome_bg, r, bg);
+            glyph(&mut layers.chrome_fg, cache, r.x, r.y, GlyphKey { c: '•', bold: false, italic: false }, dot);
         }
     }
 

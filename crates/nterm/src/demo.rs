@@ -108,7 +108,7 @@ fn ui<'a>(r: &Renderer, scene: Scene<'a>) -> Ui<'a, VoidListener> {
         tabs: tabs(scene.claude),
         active: 0,
         hover: None,
-        panes: vec![PaneView { term: scene.term, grid: r.layout().grid, lines: r.layout().lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 }],
+        panes: vec![PaneView { term: scene.term, grid: r.layout().grid, lines: r.layout().lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() }],
         dividers: Vec::new(),
         cursor: CursorView::default(),
         link: scene.link,
@@ -245,7 +245,7 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
         .iter()
         .map(|h| nterm_render::HintView { start: (h.start.line.0 as usize, h.start.column.0), end: (h.end.line.0 as usize, h.end.column.0), label: h.label.clone(), typed: 0 })
         .collect();
-    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints, copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 };
+    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints, copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() };
     let ui = frame(&term, pane, base_status("QUICK SELECT  type a label to copy it · Shift+label types it · Esc"));
     save(dir, "quickselect.png", &r.render_to_rgba(&ui)?)?;
     drop(ui);
@@ -293,7 +293,7 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
     let s = l.scale;
     let track = nterm_render::Rect { x: l.content.x + l.content.w - 8.0 * s, y: l.grid.y, w: (4.0 * s).round(), h: l.grid.h };
     let scrollbar = Some(nterm_render::ScrollbarView { track, thumb: ((history - 14.0) / total, l.lines as f32 / total), marks: sb_marks, alpha: 1.0 });
-    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks, hints: Vec::new(), copy_cursor, header, scrollbar, broadcast: false, flash: 0.0 };
+    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks, hints: Vec::new(), copy_cursor, header, scrollbar, broadcast: false, flash: 0.0, masked: Vec::new() };
     let ui = frame(&term, pane, base_status("COPY MODE  arrows/hjkl w b e · v select · V lines · y copy · Esc"));
     save(dir, "scrollback.png", &r.render_to_rgba(&ui)?)?;
     drop(ui);
@@ -307,7 +307,7 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
     let visible = l.theme_builder_rects(tb.names.len()).theme_rows.len();
     tb.keep_visible(visible);
     r.set_theme(&tb.theme);
-    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 };
+    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() };
     let mut ui = frame(&term, pane, base_status("THEME midnight (edited)  ↑↓ channel · ←→ adjust · Tab themes · Ctrl+S save · Esc"));
     ui.status.right.push(Segment::Badge { text: "◐ nterm".into(), color: p.accent });
     ui.theme_builder = Some(tb.view(visible, "nterm"));
@@ -379,7 +379,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         error: None,
     };
     let content = crate::sidepanel::agents(&p, &usage, &rows, now);
-    let pane = PaneView { term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 };
+    let pane = PaneView { term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() };
     let side = |items, active| nterm_render::SidePanelView { tabs: crate::sidepanel::Tab::labels(), active, items, scroll: 0, hover: None };
     let mut ui = Ui {
         tabs: vec![TabView { title: "~/src/nterm", claude: Some(ClaudeMark::Working), dot: rgb(WSL), progress: None, exited: false, activity: false, color: None }],
@@ -522,6 +522,41 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     let content = crate::sidepanel::a32(&p, &fleet, now);
     ui.side_panel = Some(side(content.items, 3));
     save(dir, "a32panel.png", &r.render_to_rgba(&ui)?)?;
+
+    let secrets = crate::vault::Secrets {
+        vault: crate::vault::VaultView {
+            addr: Some("https://vault.internal:8200".into()),
+            identity: Some("oidc-you · 7h59m left".into()),
+            path: "secret/api/".into(),
+            keys: vec!["db".into(), "stripe".into(), "staging/".into()],
+            open: Some(("secret/api/db".into(), vec!["password".into(), "username".into()])),
+            ..Default::default()
+        },
+        lastpass: crate::vault::LastPassView {
+            installed: Some(true),
+            logged_in: true,
+            entries: vec![
+                ("1".into(), "AWS root".into(), "Infra".into()),
+                ("2".into(), "Cloudflare".into(), "Infra".into()),
+                ("3".into(), "Grafana admin".into(), "Infra".into()),
+                ("4".into(), "Gmail".into(), "Personal".into()),
+            ],
+            folder: Some("Infra".into()),
+            selected: Some("2".into()),
+            ..Default::default()
+        },
+        busy: false,
+    };
+    let content = crate::sidepanel::vault(&p, &secrets);
+    let shown = term_with(
+        "\x1b[38;2;137;180;250m~/src/api\x1b[0m \x1b[38;2;166;227;161m❯\x1b[0m echo \"postgres://api:$DB_PASSWORD@db:5432/api\"\r\npostgres://api:s3cr3t-pa55-xyz@db:5432/api\r\n\x1b[38;2;137;180;250m~/src/api\x1b[0m \x1b[38;2;166;227;161m❯\x1b[0m ",
+        l.cols,
+        l.lines,
+    );
+    let masked = crate::app::mask_view(&shown, l.lines, &["s3cr3t-pa55-xyz".to_string()]);
+    ui.panes = vec![PaneView { term: &shown, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked }];
+    ui.side_panel = Some(side(content.items, 4));
+    save(dir, "vaultpanel.png", &r.render_to_rgba(&ui)?)?;
     drop(ui);
     r.set_side_panel(0);
     Ok(())
@@ -550,7 +585,7 @@ fn render_themes(dir: &Path) -> Result<()> {
             ],
             active: 0,
             hover: None,
-            panes: vec![PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 }],
+            panes: vec![PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() }],
             dividers: Vec::new(),
             cursor: CursorView::default(),
             link: None,
@@ -739,7 +774,7 @@ pub fn run(dir: &Path) -> Result<()> {
         let mut scene = ui(&r, base(0.3));
         // The git pane's finished command gets its ✓ mark in the gutter.
         let marks = |i: usize| if i == 2 { vec![(0, 0)] } else { Vec::new() };
-        scene.panes = terms.iter().enumerate().map(|(i, (t, grid, lines, focused))| PaneView { term: t, grid: *grid, lines: *lines, focused: *focused, marks: marks(i), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 }).collect();
+        scene.panes = terms.iter().enumerate().map(|(i, (t, grid, lines, focused))| PaneView { term: t, grid: *grid, lines: *lines, focused: *focused, marks: marks(i), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() }).collect();
         scene.dividers = dividers.iter().map(|d| d.rect).collect();
         save(dir, "panes.png", &r.render_to_rgba(&scene)?)?;
     }

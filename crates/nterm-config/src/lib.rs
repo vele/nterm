@@ -47,6 +47,8 @@ pub struct PanelsConfig {
     pub ci_repos: Vec<String>,
     /// agent-32's control plane; "" = A32_URL, else https://app.a32.es.
     pub a32_url: String,
+    /// HashiCorp Vault's address; "" = VAULT_ADDR.
+    pub vault_addr: String,
 }
 
 /// Desktop notifications (Windows toasts, notify-send, macOS Notification Center).
@@ -475,6 +477,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 [panels]
 # ci_repos = ["owner/repo"]   # the CI tab always shows these, besides the repos open in panes
 # a32_url = ""                # agent-32 control plane (default: A32_URL, else https://app.a32.es)
+# vault_addr = ""             # HashiCorp Vault (default: VAULT_ADDR); the token is VAULT_TOKEN or ~/.vault-token
 
 [history]
 # enabled = true    # keep a searchable text log of every pane (Ctrl+Shift+F, then Tab)

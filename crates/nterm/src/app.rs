@@ -360,6 +360,10 @@ enum Prompt {
     TabColor,
     /// A commit message, from the git panel.
     Commit,
+    /// A Vault token (shown as dots).
+    VaultToken,
+    /// The variable to put a secret in.
+    EnvName,
 }
 
 /// A right-click menu: label, shortcut hint, and what picking it does (None = disabled).
@@ -460,6 +464,11 @@ pub struct App {
     a32: crate::a32::A32Watcher,
     /// A Stop or Restart that needs a second click: (instance id, verb, when).
     a32_confirm: Option<(String, &'static str, Instant)>,
+    secrets: crate::vault::SecretsWatcher,
+    /// The secret waiting on a variable name.
+    secret_env: Option<crate::vault::Which>,
+    /// Secret values to hide wherever they show on screen.
+    masked: Vec<String>,
     actions: nterm_git::actions::ActionsWatcher,
     /// The git panel's data for the focused pane's repository.
     git_panel: std::sync::Arc<std::sync::Mutex<GitPanel>>,
@@ -502,6 +511,11 @@ impl App {
             let _ = a32_proxy.send_event(UserEvent::Git);
         });
 
+        let secrets_proxy = proxy.clone();
+        let secrets = crate::vault::SecretsWatcher::new(config.panels.vault_addr.clone(), move || {
+            let _ = secrets_proxy.send_event(UserEvent::Git);
+        });
+
         let actions_proxy = proxy.clone();
         let actions = nterm_git::actions::ActionsWatcher::new(move || {
             let _ = actions_proxy.send_event(UserEvent::Git);
@@ -538,6 +552,9 @@ impl App {
             actions,
             a32,
             a32_confirm: None,
+            secrets,
+            secret_env: None,
+            masked: Vec::new(),
             git_panel: Default::default(),
         }
     }
@@ -1453,6 +1470,19 @@ impl App {
                 out.push(Command::new("Stage everything (new files too) and commit", "", Action::RunCommand(format!("git add -A && git commit -m {m}"))));
                 return out;
             }
+            Some((Prompt::VaultToken, token)) => {
+                if !token.is_empty() {
+                    out.push(Command::new("Log in to Vault with this token (saved to ~/.vault-token)", "Enter", Action::VaultToken(token.to_string())));
+                }
+                return out;
+            }
+            Some((Prompt::EnvName, name)) => {
+                let valid = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if valid {
+                    out.push(Command::new(format!("Open a tab with ${name} set"), "Enter", Action::SecretEnv(name.to_string())));
+                }
+                return out;
+            }
             Some((Prompt::Rename, name)) => {
                 let label = if name.is_empty() { "Use the program's title".to_string() } else { format!("Rename tab to \u{201c}{name}\u{201d}") };
                 out.push(Command::new(label, "Enter", Action::NameTab(Some(name.to_string()).filter(|n| !n.is_empty()))));
@@ -1594,6 +1624,7 @@ impl App {
                     self.actions.set_active(true);
                 }
                 SideTab::A32 => self.a32.set_active(true),
+                SideTab::Vault => self.secrets.set_active(true),
             }
         }
         self.relayout();
@@ -1612,23 +1643,67 @@ impl App {
             Ok(l) => l,
             Err(e) => return self.toast(e),
         };
+        let Some(mut profile) = self.profiles.get(self.wsl_profile_index()).cloned() else { return };
+        profile.env.insert("A32_URL".into(), login.url);
+        profile.env.insert("A32_API_KEY".into(), login.key);
+        self.open_with(profile, format!("a32 {what} {id}\r"), Some(format!("a32 {what} {id}")));
+    }
+
+    /// The default profile if it's WSL, else the first WSL one, else the default.
+    fn wsl_profile_index(&self) -> usize {
         let default = self.config.default_profile_index(&self.profiles);
-        let i = if self.profiles.get(default).is_some_and(|p| p.kind == ProfileKind::Wsl) {
+        if self.profiles.get(default).is_some_and(|p| p.kind == ProfileKind::Wsl) {
             default
         } else {
             self.profiles.iter().position(|p| p.kind == ProfileKind::Wsl).unwrap_or(default)
-        };
-        let Some(mut profile) = self.profiles.get(i).cloned() else { return };
-        profile.env.insert("A32_URL".into(), login.url);
-        profile.env.insert("A32_API_KEY".into(), login.key);
+        }
+    }
+
+    /// A new tab of `profile` with `typed` typed at its prompt once it's ready.
+    fn open_with(&mut self, profile: Profile, typed: String, name: Option<String>) {
         let Some(mut slot) = self.spawn(&profile) else { return };
-        slot.pending = Some((format!("a32 {what} {id}\r"), Instant::now()));
+        if !typed.is_empty() {
+            slot.pending = Some((typed, Instant::now()));
+        }
         let Some(state) = self.state.as_mut() else { return };
         let mut tab = Tab::new(slot);
-        tab.name = Some(format!("a32 {what} {id}"));
+        tab.name = name;
         state.tabs.push(tab);
         state.active = state.tabs.len() - 1;
         self.after_tabs_changed();
+    }
+
+    /// Use the secrets the vault panel fetched, and learn their values for masking.
+    fn take_secrets(&mut self) {
+        for v in self.secrets.take_seen() {
+            if v.chars().count() >= 4 && !self.masked.contains(&v) {
+                self.masked.push(v);
+            }
+        }
+        let Some(delivery) = self.secrets.take_delivery() else { return };
+        let d = match delivery {
+            Ok(d) => d,
+            Err(e) => return self.toast(e),
+        };
+        match d.how {
+            crate::vault::Use::Copy => match crate::vault::copy_secret(d.value) {
+                Ok(()) => self.toast(format!("Copied {} · clears in 30 s", d.label)),
+                Err(e) => self.toast(format!("Couldn't copy: {e}")),
+            },
+            crate::vault::Use::Env(name) => {
+                // A tab like the focused one, in the same folder, with the variable set.
+                let Some(state) = self.state.as_ref() else { return };
+                let Some(tab) = state.tabs.get(state.active) else { return };
+                let pane = tab.pane();
+                let mut profile = self.profiles.iter().find(|p| p.name == pane.profile.name).cloned().unwrap_or_else(|| pane.profile.clone());
+                if let Some(cwd) = pane.signals.lock().cwd.clone() {
+                    start_in(&mut profile, &cwd);
+                }
+                profile.env.insert(name.clone(), d.value);
+                self.open_with(profile, String::new(), Some(format!("${name}")));
+                self.toast(format!("This tab has ${name} ({})", d.label));
+            }
+        }
     }
 
     /// GitHub repositories for the CI tab: the focused pane's, the other panes',
@@ -1717,6 +1792,7 @@ impl App {
             }
             SideTab::Ci => crate::sidepanel::ci(palette, &self.actions.get(), SystemTime::now()),
             SideTab::A32 => crate::sidepanel::a32(palette, &self.a32.get(), SystemTime::now()),
+            SideTab::Vault => crate::sidepanel::vault(palette, &self.secrets.get()),
             SideTab::Git => {
                 let g = self.git_panel.lock().ok()?;
                 // The pane's repo status (PR, checks) only describes the pane's own folder.
@@ -1776,6 +1852,7 @@ impl App {
                     Some(SideTab::Git) => self.refresh_git_panel(true),
                     Some(SideTab::Ci) => self.actions.refresh(),
                     Some(SideTab::A32) => self.a32.refresh(),
+                    Some(SideTab::Vault) => self.secrets.refresh(),
                     _ => self.usage.refresh(),
                 }
                 self.toast("Refreshing…");
@@ -1823,6 +1900,32 @@ impl App {
                 }
                 self.a32.lifecycle(id, verb);
                 self.toast(format!("{}: {name}…", capitalize(verb)));
+            }
+            SideDo::VaultOpen(path) => self.secrets.open(path),
+            SideDo::VaultLogin => {
+                let Some(state) = self.state.as_mut() else { return };
+                state.commands = Some(PaletteState { prompt: Some(Prompt::VaultToken), ..PaletteState::default() });
+                state.window.request_redraw();
+            }
+            SideDo::SecretCopy(which) => self.secrets.fetch(which, crate::vault::Use::Copy),
+            SideDo::SecretEnv(which) => {
+                let lp_name = match &which {
+                    crate::vault::Which::LastPass { id, .. } => self.secrets.lastpass_name(id),
+                    _ => None,
+                };
+                let name = which.env_name(lp_name.as_deref());
+                self.secret_env = Some(which);
+                let Some(state) = self.state.as_mut() else { return };
+                state.commands = Some(PaletteState { prompt: Some(Prompt::EnvName), query: name, ..PaletteState::default() });
+                state.window.request_redraw();
+            }
+            SideDo::LpFolder(f) => self.secrets.folder(f),
+            SideDo::LpSelect(id) => self.secrets.select(id),
+            SideDo::TypeInNewTab(text) => {
+                let i = self.wsl_profile_index();
+                if let Some(profile) = self.profiles.get(i).cloned() {
+                    self.open_with(profile, text, None);
+                }
             }
             SideDo::A32Shell(id) => self.open_a32(&id, "shell"),
             SideDo::A32Chat(id) => self.open_a32(&id, "chat"),
@@ -2313,6 +2416,15 @@ impl App {
             Action::GoToTab(i) => self.select_tab(i),
             Action::DuplicateTab => self.duplicate_tab(),
             Action::RenameTab => self.start_rename(),
+            Action::VaultToken(token) => {
+                self.secrets.login(token);
+                self.toast("Logging in to Vault…");
+            }
+            Action::SecretEnv(name) => {
+                if let Some(which) = self.secret_env.take() {
+                    self.secrets.fetch(which, crate::vault::Use::Env(name));
+                }
+            }
             Action::NameTab(name) => {
                 if let Some(tab) = state.tabs.get_mut(state.active) {
                     tab.name = name;
@@ -3720,6 +3832,8 @@ impl App {
         }
         self.actions.set_active(side_tab == Some(SideTab::Ci));
         self.a32.set_active(side_tab == Some(SideTab::A32));
+        self.secrets.set_active(side_tab == Some(SideTab::Vault));
+        self.take_secrets();
         let side_view = self.side_content().and_then(|c| {
             let side = self.state.as_ref()?.side.as_ref()?;
             let max = c.items.len().saturating_sub(1);
@@ -3810,7 +3924,8 @@ impl App {
         let toast = state.toast.as_ref().map(|(m, t)| (m.clone(), t.elapsed().as_secs_f32())).filter(|(_, t)| *t < 2.2);
         let toast_view = toast.as_ref().map(|(m, t)| (m.as_str(), (t / 0.15).min(1.0).min((2.2 - t) / 0.4)));
 
-        let palette_items = state.commands.as_ref().map(|p| (p.query.clone(), p.selected, p.prompt));
+        // A token being typed shows as dots.
+        let palette_items = state.commands.as_ref().map(|p| (if p.prompt == Some(Prompt::VaultToken) { "•".repeat(p.query.chars().count()) } else { p.query.clone() }, p.selected, p.prompt));
         // Lock every visible pane once; the focused one also drives the cursor and search.
         let layout = state.renderer.layout();
         let (geoms, dividers) = state.tabs.get(state.active).map(|t| tab_geometry(&layout, t)).unwrap_or_default();
@@ -3858,6 +3973,8 @@ impl App {
                 Some(Prompt::Recent) => "Recent commands: Enter types it at the prompt (without running it)…",
                 Some(Prompt::TabColor) => "A color for this tab…",
                 Some(Prompt::Commit) => "Commit message…",
+                Some(Prompt::VaultToken) => "Paste a Vault token…",
+                Some(Prompt::EnvName) => "Environment variable name…",
                 None => PALETTE_PLACEHOLDER,
             };
             CommandsView { query, placeholder, items, selected }
@@ -3904,7 +4021,8 @@ impl App {
                     let copy_cursor = state.copy_mode.as_ref().filter(|_| focused).and_then(|c| c.screen_cursor(t, g.lines));
                     let header = if hints.is_empty() { crate::marks::header(t, &signals).map(|h| header_view(&h, &signals)) } else { None };
                     let flash = state.bell.filter(|(id, _)| *id == tab.slots[g.slot].pane.id).map_or(0.0, |(_, at)| (1.0 - at.elapsed().as_secs_f32() / 0.2).max(0.0));
-                    PaneView { term: t, grid: g.grid, lines: g.lines, focused, marks, hints, copy_cursor, header, scrollbar, broadcast: tab.broadcast, flash }
+                    let masked = if self.masked.is_empty() { Vec::new() } else { mask_view(t, g.lines, &self.masked) };
+                    PaneView { term: t, grid: g.grid, lines: g.lines, focused, marks, hints, copy_cursor, header, scrollbar, broadcast: tab.broadcast, flash, masked }
                 })
                 .collect(),
             dividers: dividers.iter().map(|d| d.rect).collect(),
@@ -4095,6 +4213,23 @@ fn pane_dir(slot: &Slot, default_distro: Option<&str>) -> Option<(String, Option
         d => d,
     };
     Some((cwd, distro))
+}
+
+/// The cells of `term`'s visible lines that show one of `secrets`.
+pub(crate) fn mask_view<T: alacritty_terminal::event::EventListener>(term: &alacritty_terminal::Term<T>, lines: usize, secrets: &[String]) -> Vec<(usize, usize)> {
+    use alacritty_terminal::term::cell::Flags;
+    let grid = term.grid();
+    let offset = grid.display_offset() as i32;
+    let cols = grid.columns();
+    let mut text = Vec::with_capacity(lines);
+    let mut wraps = Vec::with_capacity(lines);
+    for line in 0..lines.min(grid.screen_lines()) {
+        let row = &grid[Line(line as i32 - offset)];
+        let cells: Vec<(char, usize)> = (0..cols).filter(|&c| !row[Column(c)].flags.contains(Flags::WIDE_CHAR_SPACER)).map(|c| (row[Column(c)].c, c)).collect();
+        wraps.push(cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE));
+        text.push(cells);
+    }
+    crate::vault::mask_cells(&text, &wraps, secrets)
 }
 
 fn capitalize(s: &str) -> String {

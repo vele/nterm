@@ -20,6 +20,7 @@ mod notify;
 mod sidepanel;
 mod themebuilder;
 mod usage;
+mod vault;
 
 use anyhow::Result;
 use winit::event_loop::EventLoop;

@@ -187,6 +187,32 @@ impl Perform for LineBuilder {
     }
 }
 
+/// Secrets nterm handed out (from the vault panel): never written to a log.
+static SECRETS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Keep `secret` out of every history file from now on (lines still pending are covered too).
+pub fn redact(secret: &str) {
+    if secret.chars().count() < 4 {
+        return;
+    }
+    if let Ok(mut s) = SECRETS.write()
+        && !s.iter().any(|x| x == secret)
+    {
+        s.push(secret.to_string());
+        // Longest first, so a secret containing another is replaced whole.
+        s.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    }
+}
+
+fn redacted(text: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(secrets) = SECRETS.read() else { return text.into() };
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for s in secrets.iter().filter(|s| text.contains(s.as_str())) {
+        out = out.replace(s.as_str(), "••••••").into();
+    }
+    out
+}
+
 /// Records one pane's output to its history file.
 pub struct HistoryWriter {
     parser: Parser,
@@ -225,6 +251,7 @@ impl HistoryWriter {
     fn write_committed(&mut self) {
         let Some(out) = self.out.as_mut() else { return };
         for (ts, text) in self.builder.committed.drain(..) {
+            let text = redacted(&text);
             self.written += text.len() as u64 + 16;
             if self.written > MAX_FILE_BYTES || writeln!(out, "{ts}\t{text}").is_err() {
                 self.out = None;
@@ -357,6 +384,13 @@ mod tests {
     #[test]
     fn alt_screen_is_not_logged() {
         assert_eq!(lines(b"shell\n\x1b[?1049hvim stuff\n\x1b[?1049lback\n"), ["shell", "back"]);
+    }
+
+    #[test]
+    fn secrets_stay_out() {
+        redact("hunter2-xyz");
+        assert_eq!(redacted("pw is hunter2-xyz!"), "pw is ••••••!");
+        assert_eq!(redacted("nothing here"), "nothing here");
     }
 
     #[test]

@@ -58,6 +58,10 @@ pub enum Action {
     RecentCommands,
     /// Type this at the prompt, without running it.
     TypeText(String),
+    /// Log in to Vault with this token.
+    VaultToken(String),
+    /// Open a tab with the secret being handed out in this variable.
+    SecretEnv(String),
     /// Write the pane's scrollback to a text file.
     SaveScrollback,
     /// Ask for the active tab's color.
