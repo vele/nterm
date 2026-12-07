@@ -164,6 +164,83 @@ const SPLIT_GIT: &str = "\
 \x1b[33m7e0fd68\x1b[0m nterm: a GPU terminal for Windows
 \x1b[38;2;143;180;255m~/src/nterm\x1b[0m \x1b[38;2;139;209;124m❯\x1b[0m ";
 
+/// A screen that uses the 16 ANSI colors, so themes show their difference.
+const THEME_SAMPLE: &str = "\
+\x1b[34m~/src/nterm\x1b[0m \x1b[35mmain\x1b[0m \x1b[32m❯\x1b[0m ls
+\x1b[1;34massets\x1b[0m  \x1b[1;34mcrates\x1b[0m  \x1b[1;34mdocs\x1b[0m  Cargo.toml  \x1b[1;32minstall.sh\x1b[0m  README.md
+\x1b[34m~/src/nterm\x1b[0m \x1b[35mmain\x1b[0m \x1b[32m❯\x1b[0m git diff --stat
+ crates/nterm/src/app.rs      | 42 \x1b[32m+++++++++\x1b[31m---\x1b[0m
+ crates/nterm/src/session.rs  | 96 \x1b[32m++++++++++++\x1b[0m
+\x1b[34m~/src/nterm\x1b[0m \x1b[35mmain\x1b[0m \x1b[32m❯\x1b[0m cargo test -q
+\x1b[1;33mwarning\x1b[0m: unused variable: `tab`
+\x1b[1;31merror[E0425]\x1b[0m: cannot find value `slot`
+test result: \x1b[32mok\x1b[0m. 104 passed; \x1b[36m0 ignored\x1b[0m
+\x1b[34m~/src/nterm\x1b[0m \x1b[35mmain\x1b[0m \x1b[32m❯\x1b[0m ";
+
+/// Every built-in theme, tiled 3×3.
+fn render_themes(dir: &Path) -> Result<()> {
+    let gap = 16u32;
+    let (tw, th) = ((W - 2 * gap) / 3, (H - 2 * gap) / 3);
+    let mut out = vec![0u8; (W * H * 4) as usize];
+    for (k, name) in nterm_config::themes::NAMES.iter().enumerate() {
+        let mut config = Config::default();
+        config.theme.name = name.to_string();
+        let mut r = pollster::block_on(Renderer::headless(tw, th, 1.0, &config))?;
+        let l = r.layout();
+        let term = term_with(THEME_SAMPLE, l.cols, l.lines);
+        let p = r.palette();
+        let muted = nterm_render::palette::mix(p.chrome, p.foreground, 0.6);
+        let scene = Ui {
+            tabs: vec![
+                TabView { title: name, claude: None, dot: p.accent, progress: None, exited: false, activity: false },
+            ],
+            active: 0,
+            hover: None,
+            panes: vec![PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true }],
+            dividers: Vec::new(),
+            cursor: CursorView::default(),
+            link: None,
+            commands: None,
+            intro: None,
+            toast: None,
+            status: StatusView {
+                dot: Some(p.accent),
+                badge: None,
+                left: "~/src/nterm".into(),
+                progress: None,
+                right: vec![
+                    Segment::Badge { text: "⎇ main".into(), color: muted },
+                    Segment::Badge { text: "#42 ✓".into(), color: p.colors[2] },
+                ],
+            },
+            menu: None,
+            search: None,
+            agents: None,
+            maximized: false,
+            focused: true,
+            time: 0.3,
+        };
+        let mut px = r.render_to_rgba(&scene)?;
+        for a in px.iter_mut().skip(3).step_by(4) {
+            *a = 255;
+        }
+        round_corners(&mut px, tw, th, 8.0);
+        let (ox, oy) = ((k as u32 % 3) * (tw + gap), (k as u32 / 3) * (th + gap));
+        for y in 0..th {
+            let src = (y * tw * 4) as usize;
+            let dst = (((oy + y) * W + ox) * 4) as usize;
+            out[dst..dst + (tw * 4) as usize].copy_from_slice(&px[src..src + (tw * 4) as usize]);
+        }
+    }
+    let file = std::fs::File::create(dir.join("themes.png"))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W, H);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::High);
+    enc.write_header()?.write_image_data(&out)?;
+    Ok(())
+}
+
 pub fn run(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let config = Config::default();
@@ -293,7 +370,8 @@ pub fn run(dir: &Path) -> Result<()> {
     }
     let still = ui(&r, Scene { intro: Some(1.6), ..base(1.6) });
     save(dir, "intro-still.png", &r.render_to_rgba(&still)?)?;
-    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, intro.png, intro-still.png to {}", dir.display());
+    render_themes(dir)?;
+    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, themes.png, intro.png, intro-still.png to {}", dir.display());
     Ok(())
 }
 

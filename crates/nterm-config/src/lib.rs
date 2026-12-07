@@ -5,6 +5,7 @@
 //! so an empty file is a valid config.
 
 mod profiles;
+pub mod themes;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ pub use profiles::detect_profiles;
 #[serde(default)]
 pub struct Config {
     pub font: FontConfig,
-    pub theme: Theme,
+    pub theme: ThemeConfig,
     pub window: WindowConfig,
     pub cursor: CursorConfig,
     pub clipboard: ClipboardConfig,
@@ -54,7 +55,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             font: FontConfig::default(),
-            theme: Theme::default(),
+            theme: ThemeConfig::default(),
             window: WindowConfig::default(),
             cursor: CursorConfig::default(),
             clipboard: ClipboardConfig::default(),
@@ -155,6 +156,56 @@ pub struct StatusBarConfig {
 impl Default for StatusBarConfig {
     fn default() -> Self {
         Self { enabled: true, refresh_ms: 1000 }
+    }
+}
+
+/// `[theme]`: a built-in theme by name, with any of its colors overridden.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ThemeConfig {
+    /// One of [`themes::NAMES`].
+    pub name: String,
+    pub foreground: Option<String>,
+    pub background: Option<String>,
+    pub cursor: Option<String>,
+    pub selection: Option<String>,
+    pub chrome: Option<String>,
+    pub accent: Option<String>,
+    pub ansi: Option<[String; 16]>,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self { name: "nterm".into(), foreground: None, background: None, cursor: None, selection: None, chrome: None, accent: None, ansi: None }
+    }
+}
+
+impl ThemeConfig {
+    /// The colors to draw with: the named theme (nterm's if unknown) plus overrides.
+    pub fn resolve(&self) -> Theme {
+        self.resolve_as(&self.name)
+    }
+
+    /// The colors for another built-in theme, keeping this config's overrides.
+    pub fn resolve_as(&self, name: &str) -> Theme {
+        let mut t = themes::builtin(name).unwrap_or_default();
+        let set = |dst: &mut String, src: &Option<String>| {
+            if let Some(s) = src.as_ref().filter(|s| Rgb::parse(s).is_some()) {
+                *dst = s.clone();
+            }
+        };
+        set(&mut t.foreground, &self.foreground);
+        set(&mut t.background, &self.background);
+        set(&mut t.cursor, &self.cursor);
+        set(&mut t.selection, &self.selection);
+        set(&mut t.chrome, &self.chrome);
+        set(&mut t.accent, &self.accent);
+        if let Some(ansi) = &self.ansi {
+            for (dst, src) in t.ansi.iter_mut().zip(ansi) {
+                set(dst, &Some(src.clone()));
+            }
+        }
+        t
     }
 }
 
@@ -268,6 +319,14 @@ impl Config {
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
+    /// Switch to a built-in theme by writing its name into the config file
+    /// (which is then reloaded like any other edit).
+    pub fn save_theme_name(name: &str) -> Result<()> {
+        let path = Self::path();
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_CONFIG.to_string());
+        std::fs::write(&path, themes::set_name_in(&text, name)).with_context(|| format!("writing {}", path.display()))
+    }
+
     pub fn modified() -> Option<SystemTime> {
         std::fs::metadata(Self::path()).and_then(|m| m.modified()).ok()
     }
@@ -333,6 +392,8 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # days = 14
 
 [theme]
+# name = "nterm"   # or midnight, ember, tokyo-night, catppuccin-mocha, dracula, gruvbox-dark, nord, solarized-light
+#                  # (Ctrl+Shift+P, "Theme" previews them). Colors below override the theme's.
 # foreground = "#c8d0e8"
 # background = "#14161f"
 # chrome     = "#0d0f15"   # title bar and status bar

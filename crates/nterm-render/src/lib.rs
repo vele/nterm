@@ -52,6 +52,8 @@ pub struct Renderer {
     palette: Palette,
     scale: f32,
     font_size: f32,
+    /// `font.size` from the config, which `font_size` is zoomed from.
+    configured_font_size: f32,
     line_height: f32,
     padding: f32,
     status_bar: bool,
@@ -256,9 +258,10 @@ impl Renderer {
             instances,
             instance_capacity,
             glyphs,
-            palette: Palette::from_theme(&config.theme),
+            palette: Palette::from_theme(&config.theme.resolve()),
             scale,
             font_size,
+            configured_font_size: font_size,
             line_height,
             padding: config.window.padding,
             status_bar: config.status_bar.enabled,
@@ -299,11 +302,20 @@ impl Renderer {
         self.glyphs.set_size(font_px(self.font_size, self.scale), self.line_height);
     }
 
+    /// Draw with these colors (a theme preview) until the next config change.
+    pub fn set_theme(&mut self, theme: &nterm_config::Theme) {
+        self.palette = Palette::from_theme(theme);
+    }
+
     pub fn apply_config(&mut self, config: &Config) {
-        self.palette = Palette::from_theme(&config.theme);
+        self.palette = Palette::from_theme(&config.theme.resolve());
         self.padding = config.window.padding;
         self.status_bar = config.status_bar.enabled;
-        self.font_size = config.font.size;
+        // Keep a Ctrl+= zoom across config reloads unless the size itself changed.
+        if self.configured_font_size != config.font.size {
+            self.font_size = config.font.size;
+            self.configured_font_size = config.font.size;
+        }
         self.line_height = config.font.line_height;
         self.glyphs.set_families(&config.font.family);
         self.glyphs.set_size(font_px(self.font_size, self.scale), self.line_height);

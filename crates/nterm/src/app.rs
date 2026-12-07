@@ -10,7 +10,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::Rgb;
 use nterm_config::{Config, Profile, ProfileKind};
-use nterm_render::{AgentsView, CLAUDE_COLOR, CommandsView, CursorView, Hit, INTRO_SECONDS, Layout, MenuView, PaneView, Rect, Renderer, Rgba, Segment, StatusView, TabView, Ui};
+use nterm_render::{AgentsView, CLAUDE_COLOR, CommandsView, CursorView, Hit, INTRO_SECONDS, Layout, MenuView, PaneView, Palette, Rect, Renderer, Rgba, Segment, StatusView, TabView, Ui};
 use nterm_git::{CheckState, GitWatcher, RepoStatus};
 use nterm_sysmon::{Monitor, human_bytes};
 use nterm_term::{GridSize, Pane, PaneId, Progress};
@@ -287,6 +287,8 @@ struct WindowState {
     last_tab_click: Option<(Instant, usize)>,
     /// A tab being dragged to a new place.
     tab_drag: Option<usize>,
+    /// The theme drawn while the palette's selection is on it.
+    theme_preview: Option<String>,
     menu: Option<Menu>,
     search: Option<SearchState>,
     /// The Claude agents panel, with its selected row.
@@ -1047,6 +1049,11 @@ impl App {
             });
         }
         out.extend(crate::commands::actions());
+        for name in nterm_config::themes::NAMES {
+            let current = self.config.theme.name.eq_ignore_ascii_case(name);
+            let accent = nterm_config::themes::builtin(name).map(|t| Palette::from_theme(&t).accent);
+            out.push(Command { dot: accent, ..Command::new(format!("Theme: {name}"), if current { "current" } else { "" }, Action::SetTheme(name.to_string())) });
+        }
         out
     }
 
@@ -1227,6 +1234,17 @@ impl App {
                 self.toast("Installing Claude Code hooks…");
             }
             Action::ReplayIntro => state.intro = Some(Instant::now()),
+            Action::SetTheme(name) => {
+                self.config.theme.name = name.clone();
+                state.renderer.set_theme(&self.config.theme.resolve());
+                match Config::save_theme_name(&name) {
+                    Ok(()) => self.toast(format!("Theme: {name}")),
+                    Err(e) => {
+                        log::warn!("could not save the theme: {e:#}");
+                        self.toast(format!("Theme: {name} (not saved: {e})"));
+                    }
+                }
+            }
         }
         if let Some(s) = self.state.as_ref() {
             s.window.request_redraw();
@@ -1973,6 +1991,20 @@ impl App {
         let time = self.start.elapsed().as_secs_f32();
         let commands_list = if self.state.as_ref().is_some_and(|s| s.commands.is_some()) { self.command_list() } else { Vec::new() };
         let Some(state) = self.state.as_mut() else { return };
+        // Preview the theme the palette's selection is on; go back when it moves off.
+        let preview = state.commands.as_ref().and_then(|p| {
+            let hits = crate::commands::filter(&commands_list, &p.query);
+            let (i, _) = hits.get(p.selected.min(hits.len().saturating_sub(1)))?;
+            match &commands_list[*i].action {
+                Action::SetTheme(name) => Some(name.clone()),
+                _ => None,
+            }
+        });
+        if preview != state.theme_preview {
+            let theme = preview.as_deref().map_or_else(|| self.config.theme.resolve(), |n| self.config.theme.resolve_as(n));
+            state.renderer.set_theme(&theme);
+            state.theme_preview = preview;
+        }
 
         let signals: Vec<_> = state.tabs.iter().map(|t| t.pane().signals.lock().progress).collect();
         let tabs: Vec<TabView> = state
@@ -2295,6 +2327,7 @@ impl ApplicationHandler<UserEvent> for App {
             last_title_click: None,
             last_tab_click: None,
             tab_drag: None,
+            theme_preview: None,
             menu: None,
             search: None,
             agents: None,

@@ -35,6 +35,8 @@ pub enum Action {
     OpenConfig,
     InstallClaudeHooks,
     ReplayIntro,
+    /// Switch to a built-in theme (previewed while selected).
+    SetTheme(String),
 }
 
 #[derive(Debug, Clone)]

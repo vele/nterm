@@ -25,6 +25,8 @@ so you can search back through days of output.
   directory; Alt+arrows move between panes, and dividers drag. Run Claude in one pane and
   your tests in another.
 - **Command palette.** Ctrl+Shift+P: every action, profile and open tab, fuzzy-matched.
+- **Themes.** Nine built in, from nterm's own to Catppuccin, Dracula, Gruvbox, Nord and
+  Solarized Light. Type "theme" in the palette and each one previews as you move to it.
 - **Windows-native, WSL-first.** ConPTY, DX12, frameless window with tabs in the title
   bar. WSL distros, PowerShell, Git Bash and cmd are detected automatically.
 - **Live resources.** CPU and memory for each tab's process tree, the whole system and
@@ -36,6 +38,8 @@ so you can search back through days of output.
 |---|---|
 | ![Claude Code sessions panel](docs/agents.png) | ![Command palette](docs/palette.png) |
 | ![History search across days](docs/history.png) | ![Split panes](docs/panes.png) |
+
+![The built-in themes](docs/themes.png)
 
 These screenshots are rendered offscreen by `nterm --render-demo docs/`, from scripted
 scenes rather than a real session.
