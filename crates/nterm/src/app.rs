@@ -10,7 +10,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::Rgb;
 use nterm_config::{Config, Profile, ProfileKind};
-use nterm_render::{AgentsView, CLAUDE_COLOR, CommandsView, CursorView, Hit, INTRO_SECONDS, MenuView, Renderer, Rgba, Segment, StatusView, TabView, Ui};
+use nterm_render::{AgentsView, CLAUDE_COLOR, CommandsView, CursorView, Hit, INTRO_SECONDS, Layout, MenuView, PaneView, Rect, Renderer, Rgba, Segment, StatusView, TabView, Ui};
 use nterm_git::{CheckState, GitWatcher, RepoStatus};
 use nterm_sysmon::{Monitor, human_bytes};
 use nterm_term::{GridSize, Pane, PaneId, Progress};
@@ -24,6 +24,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, UserAttentionType, 
 use crate::input::{self, MouseButton as TermButton};
 use crate::commands::{Action, Command};
 use crate::links::Link;
+use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
 
 /// What to open in the first tab, from the command line.
@@ -102,15 +103,107 @@ pub enum UserEvent {
     Toast(String),
 }
 
-struct Tab {
+/// One terminal in a tab.
+struct Slot {
     pane: Pane,
-    /// Output arrived while in the background.
-    activity: bool,
     exit_code: Option<i32>,
     /// The cwd last handed to the git watcher.
     git_cwd: Option<String>,
     /// Claude Code running in this pane, from its hook events.
     claude: Option<nterm_claude::ClaudeSession>,
+}
+
+impl Slot {
+    fn new(pane: Pane) -> Self {
+        Self { pane, exit_code: None, git_cwd: None, claude: None }
+    }
+}
+
+/// A tab: one or more panes, split in a tree.
+struct Tab {
+    slots: Vec<Slot>,
+    /// Index into `slots` of the pane with the keyboard.
+    focus: usize,
+    tree: Node,
+    /// Show only the focused pane, full size.
+    zoomed: bool,
+    /// Output arrived while in the background.
+    activity: bool,
+}
+
+impl Tab {
+    fn new(slot: Slot) -> Self {
+        let tree = Node::Leaf(slot.pane.id);
+        Self { slots: vec![slot], focus: 0, tree, zoomed: false, activity: false }
+    }
+
+    fn slot(&self) -> &Slot {
+        &self.slots[self.focus]
+    }
+
+    fn pane(&self) -> &Pane {
+        &self.slots[self.focus].pane
+    }
+
+    fn index_of(&self, id: PaneId) -> Option<usize> {
+        self.slots.iter().position(|s| s.pane.id == id)
+    }
+
+    /// The Claude session the tab shows: the focused pane's, else one waiting for you, else any.
+    fn claude(&self) -> Option<&nterm_claude::ClaudeSession> {
+        if let Some(c) = self.slot().claude.as_ref() {
+            return Some(c);
+        }
+        let all: Vec<_> = self.slots.iter().filter_map(|s| s.claude.as_ref()).collect();
+        all.iter().find(|c| c.status == nterm_claude::Status::WaitingForInput).or(all.first()).copied()
+    }
+}
+
+/// Where a pane is drawn: its slot, and its whole-cell grid.
+#[derive(Debug, Clone, Copy)]
+struct PaneGeom {
+    slot: usize,
+    /// The space it was given (larger than `grid`, which snaps to whole cells).
+    area: Rect,
+    grid: Rect,
+    cols: usize,
+    lines: usize,
+}
+
+fn pane_gap(layout: &Layout) -> f32 {
+    crate::panes::gap(layout.cell_w)
+}
+
+fn tab_geometry(layout: &Layout, tab: &Tab) -> (Vec<PaneGeom>, Vec<Divider>) {
+    let geom = |slot, area: Rect| {
+        let (grid, cols, lines) = layout.fit(crate::panes::padded(area, layout.content, layout.cell_w));
+        PaneGeom { slot, area, grid, cols, lines }
+    };
+    if tab.zoomed || tab.slots.len() == 1 {
+        return (vec![geom(tab.focus, layout.content)], Vec::new());
+    }
+    let (rects, dividers) = tab.tree.layout(layout.content, pane_gap(layout));
+    let panes = rects.into_iter().filter_map(|(id, r)| Some(geom(tab.index_of(id)?, r))).collect();
+    (panes, dividers)
+}
+
+/// Start `profile` in `cwd` (a path as the shell reported it).
+fn start_in(profile: &mut Profile, cwd: &str) {
+    if profile.kind == ProfileKind::Wsl {
+        if !cwd.starts_with('/') {
+            return;
+        }
+        if let Some(i) = profile.args.iter().position(|a| a == "--cd") {
+            if let Some(v) = profile.args.get_mut(i + 1) {
+                *v = cwd.to_string();
+            }
+        } else {
+            let at = profile.args.iter().position(|a| a == "--" || a == "-e" || a == "--exec").unwrap_or(profile.args.len());
+            profile.args.splice(at..at, ["--cd".to_string(), cwd.to_string()]);
+        }
+    } else if std::path::Path::new(cwd).is_dir() {
+        profile.cwd = Some(cwd.into());
+    }
 }
 
 struct Menu {
@@ -131,6 +224,8 @@ struct WindowState {
     modifiers: ModifiersState,
     mouse: PhysicalPosition<f64>,
     selecting: bool,
+    /// A split divider being dragged.
+    drag: Option<Divider>,
     /// For double/triple-click detection.
     last_click: Option<(Instant, Point, u8)>,
     hover: Option<Hit>,
@@ -228,22 +323,30 @@ impl App {
         }
     }
 
-    fn open_profile(&mut self, profile: Profile) {
-        let Some(state) = self.state.as_mut() else { return };
+    /// Start a shell for a new pane.
+    fn spawn(&mut self, profile: &Profile) -> Option<Slot> {
+        let state = self.state.as_ref()?;
         let id = self.next_pane;
         self.next_pane += 1;
         let proxy = self.proxy.clone();
         let sink = Arc::new(move |id, ev| {
             let _ = proxy.send_event(UserEvent::Term(id, ev));
         });
-        match Pane::spawn(id, &profile, Self::grid_size(state), self.config.scrollback, self.config.history.enabled, sink) {
-            Ok(pane) => {
-                state.tabs.push(Tab { pane, activity: false, exit_code: None, git_cwd: None, claude: None });
-                state.active = state.tabs.len() - 1;
-                self.after_tabs_changed();
+        match Pane::spawn(id, profile, Self::grid_size(state), self.config.scrollback, self.config.history.enabled, sink) {
+            Ok(pane) => Some(Slot::new(pane)),
+            Err(e) => {
+                log::error!("could not start {}: {e:#}", profile.name);
+                None
             }
-            Err(e) => log::error!("could not start {}: {e:#}", profile.name),
         }
+    }
+
+    fn open_profile(&mut self, profile: Profile) {
+        let Some(slot) = self.spawn(&profile) else { return };
+        let Some(state) = self.state.as_mut() else { return };
+        state.tabs.push(Tab::new(slot));
+        state.active = state.tabs.len() - 1;
+        self.after_tabs_changed();
     }
 
     fn close_tab(&mut self, event_loop: &ActiveEventLoop, index: usize) {
@@ -252,7 +355,9 @@ impl App {
             return;
         }
         let removed = state.tabs.remove(index);
-        self.git.remove(removed.pane.id);
+        for slot in &removed.slots {
+            self.git.remove(slot.pane.id);
+        }
         if state.tabs.is_empty() {
             event_loop.exit();
             return;
@@ -261,6 +366,112 @@ impl App {
             state.active -= 1;
         }
         self.after_tabs_changed();
+    }
+
+    /// Split the focused pane, starting the same shell in the same directory.
+    /// With no direction, split along the longer side.
+    fn split_pane(&mut self, dir: Option<Dir>) {
+        let Some(state) = self.state.as_ref() else { return };
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let layout = state.renderer.layout();
+        let (geoms, _) = tab_geometry(&layout, tab);
+        let area = geoms.iter().find(|g| g.slot == tab.focus).map_or(layout.content, |g| g.area);
+        let dir = dir.unwrap_or(if area.w >= area.h { Dir::Right } else { Dir::Down });
+        let pane = tab.pane();
+        let target = pane.id;
+        // The profile as configured (not with --exec applied), in the pane's directory.
+        let mut profile = self.profiles.iter().find(|p| p.name == pane.profile.name).cloned().unwrap_or_else(|| pane.profile.clone());
+        let cwd = pane.signals.lock().cwd.clone();
+        if let Some(cwd) = cwd {
+            start_in(&mut profile, &cwd);
+        }
+        let Some(slot) = self.spawn(&profile) else { return };
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get_mut(state.active) else { return };
+        tab.tree.split(target, slot.pane.id, dir);
+        tab.slots.push(slot);
+        tab.focus = tab.slots.len() - 1;
+        tab.zoomed = false;
+        self.relayout();
+        self.after_tabs_changed();
+    }
+
+    /// Close one pane; the last pane closes the tab.
+    fn close_pane(&mut self, event_loop: &ActiveEventLoop, tab_index: usize, slot: usize) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get_mut(tab_index) else { return };
+        if tab.slots.len() <= 1 {
+            self.close_tab(event_loop, tab_index);
+            return;
+        }
+        let Some(id) = tab.slots.get(slot).map(|s| s.pane.id) else { return };
+        let focused_id = tab.pane().id;
+        let next = tab.tree.remove(id);
+        tab.slots.remove(slot);
+        tab.zoomed = false;
+        // Closing the focused pane gives focus to the one that took its space.
+        let keep = if focused_id == id { next } else { Some(focused_id) };
+        tab.focus = keep.and_then(|id| tab.index_of(id)).unwrap_or(0);
+        self.git.remove(id);
+        self.relayout();
+        self.after_tabs_changed();
+    }
+
+    /// Give the keyboard to another pane in the active tab.
+    fn focus_slot(&mut self, slot: usize) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get_mut(state.active) else { return };
+        if slot == tab.focus || slot >= tab.slots.len() {
+            return;
+        }
+        // Focus reporting (CSI I / CSI O) for apps that ask for it.
+        for (i, report) in [(tab.focus, &b"\x1b[O"[..]), (slot, &b"\x1b[I"[..])] {
+            let pane = &tab.slots[i].pane;
+            let wants = pane.term.lock().mode().contains(TermMode::FOCUS_IN_OUT);
+            if wants {
+                pane.write(report);
+            }
+        }
+        tab.focus = slot;
+        let zoomed = tab.zoomed;
+        state.selecting = false;
+        state.link = None;
+        if zoomed {
+            self.relayout();
+        }
+        self.after_tabs_changed();
+    }
+
+    fn move_focus(&mut self, toward: Toward) {
+        let Some(state) = self.state.as_ref() else { return };
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let layout = state.renderer.layout();
+        let (rects, _) = tab.tree.layout(layout.content, pane_gap(&layout));
+        if let Some(slot) = crate::panes::neighbor(&rects, tab.pane().id, toward).and_then(|id| tab.index_of(id)) {
+            self.focus_slot(slot);
+        }
+    }
+
+    fn resize_pane(&mut self, toward: Toward) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get_mut(state.active) else { return };
+        let id = tab.pane().id;
+        if !tab.zoomed && tab.tree.resize(id, toward, 0.05) {
+            self.relayout();
+        }
+    }
+
+    fn toggle_zoom(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get_mut(state.active) else { return };
+        if tab.slots.len() > 1 {
+            tab.zoomed = !tab.zoomed;
+            let zoomed = tab.zoomed;
+            self.relayout();
+            if zoomed {
+                self.toast("Pane zoomed: Ctrl+Shift+Enter to restore");
+            }
+        }
     }
 
     fn select_tab(&mut self, index: usize) {
@@ -275,23 +486,29 @@ impl App {
         let Some(state) = self.state.as_mut() else { return };
         let focused = state.focused;
         for (i, tab) in state.tabs.iter_mut().enumerate() {
-            tab.pane.term.lock().is_focused = focused && i == state.active;
+            for (si, slot) in tab.slots.iter().enumerate() {
+                slot.pane.term.lock().is_focused = focused && i == state.active && si == tab.focus;
+            }
         }
         state.cursor_anim = None;
         if let Some(tab) = state.tabs.get_mut(state.active) {
             tab.activity = false;
-            state.window.set_title(&format!("{} — nterm", tab.pane.display_title()));
+            state.window.set_title(&format!("{} — nterm", tab.pane().display_title()));
         }
-        self.monitor.watch(state.tabs.iter().filter_map(|t| t.pane.pid).collect());
+        self.monitor.watch(state.tabs.iter().flat_map(|t| t.slots.iter().filter_map(|s| s.pane.pid)).collect());
         state.window.request_redraw();
     }
 
-    /// Re-fit every pane to the current layout (after resize, DPI or font changes).
+    /// Re-fit every pane to the current layout (after resize, DPI, font or split changes).
     fn relayout(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
-        let size = Self::grid_size(state);
+        let layout = state.renderer.layout();
+        let (cell_width, cell_height) = (layout.cell_w as u16, layout.cell_h as u16);
         for tab in &mut state.tabs {
-            tab.pane.resize(size);
+            let (geoms, _) = tab_geometry(&layout, tab);
+            for g in geoms {
+                tab.slots[g.slot].pane.resize(GridSize { cols: g.cols, lines: g.lines, cell_width, cell_height });
+            }
         }
         state.window.request_redraw();
     }
@@ -318,12 +535,14 @@ impl App {
 
     fn handle_term_event(&mut self, event_loop: &ActiveEventLoop, id: PaneId, event: TermEvent) {
         let Some(state) = self.state.as_mut() else { return };
-        let Some(index) = state.tabs.iter().position(|t| t.pane.id == id) else { return };
+        let Some((index, si)) = state.tabs.iter().enumerate().find_map(|(i, t)| t.index_of(id).map(|s| (i, s))) else { return };
         let is_active = index == state.active;
         let tab = &mut state.tabs[index];
+        let is_focus = si == tab.focus;
+        let slot = &mut tab.slots[si];
         match event {
             TermEvent::Wakeup => {
-                if !tab.pane.signals.lock().claude.is_empty() {
+                if !slot.pane.signals.lock().claude.is_empty() {
                     state.window.request_redraw();
                 }
                 if is_active {
@@ -334,17 +553,17 @@ impl App {
                 }
             }
             TermEvent::Title(title) => {
-                tab.pane.title = Some(title);
-                if is_active {
-                    state.window.set_title(&format!("{} — nterm", tab.pane.display_title()));
+                slot.pane.title = Some(title);
+                if is_active && is_focus {
+                    state.window.set_title(&format!("{} — nterm", slot.pane.display_title()));
                 }
                 state.window.request_redraw();
             }
             TermEvent::ResetTitle => {
-                tab.pane.title = None;
+                slot.pane.title = None;
                 state.window.request_redraw();
             }
-            TermEvent::PtyWrite(text) => tab.pane.write(text.into_bytes()),
+            TermEvent::PtyWrite(text) => slot.pane.write(text.into_bytes()),
             TermEvent::ClipboardStore(_, text) => {
                 if let Some(cb) = state.clipboard.as_mut() {
                     let _ = cb.set_text(text);
@@ -352,11 +571,11 @@ impl App {
             }
             TermEvent::ClipboardLoad(_, format) => {
                 let text = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()).unwrap_or_default();
-                tab.pane.write(format(&text).into_bytes());
+                slot.pane.write(format(&text).into_bytes());
             }
             TermEvent::ColorRequest(index, format) => {
                 let palette = state.renderer.palette();
-                let color = tab.pane.term.lock().colors()[index].unwrap_or_else(|| {
+                let color = slot.pane.term.lock().colors()[index].unwrap_or_else(|| {
                     let c = match index {
                         256 => palette.foreground,
                         257 => palette.background,
@@ -365,11 +584,11 @@ impl App {
                     };
                     Rgb { r: (c[0] * 255.0) as u8, g: (c[1] * 255.0) as u8, b: (c[2] * 255.0) as u8 }
                 });
-                tab.pane.write(format(color).into_bytes());
+                slot.pane.write(format(color).into_bytes());
             }
             TermEvent::TextAreaSizeRequest(format) => {
-                let size = tab.pane.size();
-                tab.pane.write(
+                let size = slot.pane.size();
+                slot.pane.write(
                     format(alacritty_terminal::event::WindowSize {
                         num_lines: size.lines as u16,
                         num_cols: size.cols as u16,
@@ -385,16 +604,16 @@ impl App {
                 }
             }
             TermEvent::ChildExit(status) => {
-                tab.exit_code = status.code();
+                slot.exit_code = status.code();
             }
             TermEvent::Exit => {
                 // Close quietly on success; keep a failed shell open so its output can be read.
-                match tab.exit_code {
+                match slot.exit_code {
                     Some(code) if code != 0 => {
-                        tab.pane.exited = true;
+                        slot.pane.exited = true;
                         state.window.request_redraw();
                     }
-                    _ => self.close_tab(event_loop, index),
+                    _ => self.close_pane(event_loop, index, si),
                 }
             }
             TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
@@ -403,24 +622,40 @@ impl App {
 
     // --- Input ---
 
-    fn paste(&mut self) {
-        let Some(state) = self.state.as_mut() else { return };
-        let Some(text) = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) else { return };
+    /// Paste the clipboard's text; false if it holds none.
+    fn paste(&mut self) -> bool {
+        let Some(state) = self.state.as_mut() else { return false };
+        let Some(text) = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()).filter(|t| !t.is_empty()) else { return false };
+        // A single line with a trailing newline would run straight away.
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let text = if self.config.clipboard.trim_paste && !trimmed.contains('\n') { trimmed } else { text.as_str() };
         if let Some(tab) = state.tabs.get(state.active) {
-            let mode = *tab.pane.term.lock().mode();
-            tab.pane.scroll(Scroll::Bottom);
-            tab.pane.write(input::paste_bytes(&text, mode));
+            let pane = tab.pane();
+            let mode = *pane.term.lock().mode();
+            pane.scroll(Scroll::Bottom);
+            pane.write(input::paste_bytes(text, mode));
         }
+        true
     }
 
-    /// Copy the selection; returns false if there was nothing selected.
+    /// Copy the selection and clear it; returns false if there was nothing selected.
     fn copy(&mut self) -> bool {
+        let copied = self.copy_selection(true);
+        if copied {
+            self.toast("Copied");
+        }
+        copied
+    }
+
+    fn copy_selection(&mut self, clear: bool) -> bool {
         let Some(state) = self.state.as_mut() else { return false };
         let Some(tab) = state.tabs.get(state.active) else { return false };
         let text = {
-            let mut term = tab.pane.term.lock();
+            let mut term = tab.pane().term.lock();
             let text = term.selection_to_string();
-            term.selection = None;
+            if clear {
+                term.selection = None;
+            }
             text
         };
         match text.filter(|t| !t.is_empty()) {
@@ -444,7 +679,7 @@ impl App {
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
                 state.search = None;
-                tab.pane.scroll(Scroll::Bottom);
+                tab.pane().scroll(Scroll::Bottom);
                 state.window.request_redraw();
                 return;
             }
@@ -459,13 +694,13 @@ impl App {
                         search.flash = Some("copied");
                     }
             }
-            Key::Named(NamedKey::Enter) => search.step(&mut tab.pane.term.lock(), !mods.shift_key()),
+            Key::Named(NamedKey::Enter) => search.step(&mut tab.pane().term.lock(), !mods.shift_key()),
             Key::Named(NamedKey::ArrowUp) if search.history_mode => search.move_selection(-1),
             Key::Named(NamedKey::ArrowDown) if search.history_mode => search.move_selection(1),
             Key::Named(NamedKey::PageUp) if search.history_mode => search.move_selection(-10),
             Key::Named(NamedKey::PageDown) if search.history_mode => search.move_selection(10),
-            Key::Named(NamedKey::ArrowUp) => search.step(&mut tab.pane.term.lock(), true),
-            Key::Named(NamedKey::ArrowDown) => search.step(&mut tab.pane.term.lock(), false),
+            Key::Named(NamedKey::ArrowUp) => search.step(&mut tab.pane().term.lock(), true),
+            Key::Named(NamedKey::ArrowDown) => search.step(&mut tab.pane().term.lock(), false),
             Key::Named(NamedKey::Backspace) => {
                 if mods.control_key() {
                     let trimmed = search.query.trim_end();
@@ -494,7 +729,7 @@ impl App {
             }
         }
         if changed {
-            search.update(&mut tab.pane.term.lock(), &self.proxy);
+            search.update(&mut tab.pane().term.lock(), &self.proxy);
         }
         state.window.request_redraw();
     }
@@ -508,10 +743,10 @@ impl App {
         }
         for (i, t) in state.tabs.iter().enumerate().filter(|&(i, _)| i != state.active) {
             let hint = if i < 9 { format!("Ctrl+Alt+{}", i + 1) } else { String::new() };
-            let claude = t.claude.as_ref().map(|c| format!("  ✳ {}", c.status.label())).unwrap_or_default();
+            let claude = t.claude().map(|c| format!("  ✳ {}", c.status.label())).unwrap_or_default();
             out.push(Command {
-                dot: Some(profile_color(&t.pane.profile)),
-                ..Command::new(format!("Go to tab {}: {}{claude}", i + 1, t.pane.display_title()), hint, Action::GoToTab(i))
+                dot: Some(profile_color(&t.pane().profile)),
+                ..Command::new(format!("Go to tab {}: {}{claude}", i + 1, t.pane().display_title()), hint, Action::GoToTab(i))
             });
         }
         out.extend(crate::commands::actions());
@@ -604,18 +839,25 @@ impl App {
             }
             Action::Agents => state.agents = Some(0),
             Action::OpenGitHub => {
-                let repo = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane.id));
+                let repo = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
                 match repo.as_ref().and_then(repo_url) {
                     Some(url) => open_url(&url),
                     None => self.toast("This tab isn't in a GitHub repo"),
                 }
             }
             Action::Copy => {
-                if self.copy() {
-                    self.toast("Copied");
-                }
+                self.copy();
             }
-            Action::Paste => self.paste(),
+            Action::Paste => {
+                self.paste();
+            }
+            Action::SplitRight => self.split_pane(Some(Dir::Right)),
+            Action::SplitDown => self.split_pane(Some(Dir::Down)),
+            Action::ClosePane => {
+                let (t, f) = (state.active, state.tabs.get(state.active).map_or(0, |t| t.focus));
+                self.close_pane(event_loop, t, f);
+            }
+            Action::ZoomPane => self.toggle_zoom(),
             Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
                 let delta = match action {
                     Action::ZoomIn => 1.0,
@@ -631,7 +873,7 @@ impl App {
             }
             Action::ClearScrollback => {
                 if let Some(tab) = state.tabs.get(state.active) {
-                    let mut term = tab.pane.term.lock();
+                    let mut term = tab.pane().term.lock();
                     term.selection = None;
                     term.grid_mut().clear_history();
                 }
@@ -703,16 +945,16 @@ impl App {
 
         // Agents panel.
         if let Some(selected) = state.agents {
-            let n = state.tabs.iter().filter(|t| t.claude.is_some()).count();
+            let n = agent_slots(&state.tabs).len();
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => state.agents = None,
                 Key::Named(NamedKey::ArrowDown) if n > 0 => state.agents = Some((selected + 1) % n),
                 Key::Named(NamedKey::ArrowUp) if n > 0 => state.agents = Some((selected + n - 1) % n),
                 Key::Named(NamedKey::Enter) => {
                     state.agents = None;
-                    let target = state.tabs.iter().enumerate().filter(|(_, t)| t.claude.is_some()).nth(selected).map(|(i, _)| i);
-                    if let Some(i) = target {
+                    if let Some(&(i, si)) = agent_slots(&state.tabs).get(selected) {
                         self.select_tab(i);
+                        self.focus_slot(si);
                     }
                 }
                 _ if mods.control_key() && mods.shift_key() && input::physical_char(event.physical_key) == Some('a') => {
@@ -781,8 +1023,12 @@ impl App {
                     return;
                 }
                 (Some('w'), _) => {
-                    let i = state.active;
-                    self.close_tab(event_loop, i);
+                    let (t, f) = (state.active, state.tabs.get(state.active).map_or(0, |t| t.focus));
+                    self.close_pane(event_loop, t, f);
+                    return;
+                }
+                (_, Key::Named(NamedKey::Enter)) => {
+                    self.toggle_zoom();
                     return;
                 }
                 (Some('c'), _) => {
@@ -790,7 +1036,7 @@ impl App {
                     return;
                 }
                 (Some('g'), _) => {
-                    let repo = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane.id));
+                    let repo = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
                     if let Some(url) = repo.as_ref().and_then(repo_url) {
                         open_url(&url);
                     }
@@ -836,9 +1082,38 @@ impl App {
                     if self.copy() => {
                         return;
                     }
+                // Ctrl+V pastes text; with no text (an image, say) the app gets the key.
+                (_, Some('v'))
+                    if self.config.clipboard.ctrl_v_paste && self.paste() => {
+                        return;
+                    }
                 _ => {}
             }
         }
+        // Panes: Alt+Shift+D / + / - split, Alt+arrows move between them,
+        // Alt+Shift+arrows resize (Windows Terminal's keys).
+        if alt && !ctrl {
+            let split = self.state.as_ref().and_then(|s| s.tabs.get(s.active)).is_some_and(|t| t.slots.len() > 1);
+            let toward = match &event.logical_key {
+                Key::Named(NamedKey::ArrowLeft) => Some(Toward::Left),
+                Key::Named(NamedKey::ArrowRight) => Some(Toward::Right),
+                Key::Named(NamedKey::ArrowUp) => Some(Toward::Up),
+                Key::Named(NamedKey::ArrowDown) => Some(Toward::Down),
+                _ => None,
+            };
+            if shift {
+                match (key_char, toward) {
+                    (Some('d'), _) => return self.split_pane(None),
+                    (Some('='), _) => return self.split_pane(Some(Dir::Right)),
+                    (Some('-'), _) => return self.split_pane(Some(Dir::Down)),
+                    (_, Some(t)) if split => return self.resize_pane(t),
+                    _ => {}
+                }
+            } else if let Some(t) = toward.filter(|_| split) {
+                return self.move_focus(t);
+            }
+        }
+
         if ctrl && alt && !shift
             && let Some(d) = key_char.and_then(|c| c.to_digit(10))
                 && d >= 1 {
@@ -850,14 +1125,14 @@ impl App {
             match &event.logical_key {
                 Key::Named(NamedKey::PageUp) => {
                     if let Some(t) = state.tabs.get(state.active) {
-                        t.pane.scroll(Scroll::PageUp);
+                        t.pane().scroll(Scroll::PageUp);
                     }
                     state.window.request_redraw();
                     return;
                 }
                 Key::Named(NamedKey::PageDown) => {
                     if let Some(t) = state.tabs.get(state.active) {
-                        t.pane.scroll(Scroll::PageDown);
+                        t.pane().scroll(Scroll::PageDown);
                     }
                     state.window.request_redraw();
                     return;
@@ -876,34 +1151,67 @@ impl App {
         }
 
         let Some(tab) = state.tabs.get(state.active) else { return };
-        if tab.pane.exited {
-            // Any key closes a tab whose shell has exited.
-            let i = state.active;
-            self.close_tab(event_loop, i);
+        if tab.pane().exited {
+            // Any key closes a pane whose shell has exited.
+            let (t, f) = (state.active, tab.focus);
+            self.close_pane(event_loop, t, f);
             return;
         }
-        let mode = *tab.pane.term.lock().mode();
+        let mode = *tab.pane().term.lock().mode();
         if let Some(bytes) = input::encode_key(&event.logical_key, key_char, event.text.as_deref(), mods, mode) {
             {
-                let mut term = tab.pane.term.lock();
+                let mut term = tab.pane().term.lock();
                 term.selection = None;
                 term.scroll_display(Scroll::Bottom);
             }
-            tab.pane.write(bytes);
+            tab.pane().write(bytes);
         }
     }
 
-    fn grid_point(state: &WindowState) -> (Point, Side, usize, usize) {
+    /// The focused pane's geometry in the active tab.
+    fn focused_geom(state: &WindowState) -> Option<PaneGeom> {
+        let tab = state.tabs.get(state.active)?;
+        tab_geometry(&state.renderer.layout(), tab).0.into_iter().find(|g| g.slot == tab.focus)
+    }
+
+    /// The pane under a point, in the active tab.
+    fn geom_at(state: &WindowState, x: f32, y: f32) -> Option<PaneGeom> {
+        let tab = state.tabs.get(state.active)?;
+        tab_geometry(&state.renderer.layout(), tab).0.into_iter().find(|g| g.area.contains(x, y))
+    }
+
+    /// The split divider under a point, if any.
+    fn divider_at(state: &WindowState, x: f32, y: f32) -> Option<Divider> {
+        let tab = state.tabs.get(state.active)?;
         let layout = state.renderer.layout();
-        let (col, line, right) = layout.cell_at(state.mouse.x as f32, state.mouse.y as f32);
-        let offset = state.tabs.get(state.active).map_or(0, |t| t.pane.term.lock().grid().display_offset());
+        let pad = 2.0 * layout.scale;
+        tab_geometry(&layout, tab)
+            .1
+            .into_iter()
+            .find(|d| Rect { x: d.rect.x - pad, y: d.rect.y - pad, w: d.rect.w + 2.0 * pad, h: d.rect.h + 2.0 * pad }.contains(x, y))
+    }
+
+    /// Cell under the mouse in a pane: (column, line, right half of the cell).
+    fn cell_in(state: &WindowState, g: &PaneGeom) -> (usize, usize, bool) {
+        let layout = state.renderer.layout();
+        let cx = ((state.mouse.x as f32 - g.grid.x) / layout.cell_w).max(0.0);
+        let col = (cx.floor() as usize).min(g.cols.saturating_sub(1));
+        let line = (((state.mouse.y as f32 - g.grid.y) / layout.cell_h).max(0.0).floor() as usize).min(g.lines.saturating_sub(1));
+        (col, line, cx.fract() >= 0.5)
+    }
+
+    /// The grid point under the mouse in the focused pane.
+    fn grid_point(state: &WindowState) -> (Point, Side, usize, usize) {
+        let Some(g) = Self::focused_geom(state) else { return (Point::new(Line(0), Column(0)), Side::Left, 0, 0) };
+        let (col, line, right) = Self::cell_in(state, &g);
+        let offset = state.tabs.get(state.active).map_or(0, |t| t.pane().term.lock().grid().display_offset());
         let point = Point::new(Line(line as i32 - offset as i32), Column(col));
         (point, if right { Side::Right } else { Side::Left }, col, line)
     }
 
     fn mouse_mode(state: &WindowState) -> Option<TermMode> {
         let tab = state.tabs.get(state.active)?;
-        let mode = *tab.pane.term.lock().mode();
+        let mode = *tab.pane().term.lock().mode();
         // Shift forces local selection, like xterm.
         (mode.intersects(TermMode::MOUSE_MODE) && !state.modifiers.shift_key()).then_some(mode)
     }
@@ -915,6 +1223,9 @@ impl App {
 
         if pressed && state.intro.take().is_some() {
             state.window.request_redraw();
+            return;
+        }
+        if !pressed && button == MouseButton::Left && state.drag.take().is_some() {
             return;
         }
         if state.commands.is_some() || state.agents.is_some() {
@@ -988,6 +1299,19 @@ impl App {
             return;
         }
 
+        // Split panes: drag a divider, or click a pane to give it the keyboard.
+        if pressed && button == MouseButton::Left
+            && let Some(d) = Self::divider_at(state, x, y) {
+                state.drag = Some(d);
+                return;
+            }
+        if pressed
+            && let Some(g) = Self::geom_at(state, x, y)
+            && state.tabs.get(state.active).is_some_and(|t| t.focus != g.slot) {
+                self.focus_slot(g.slot);
+                return;
+            }
+
         // Ctrl+click opens links, even in apps that take the mouse.
         if pressed && button == MouseButton::Left && state.modifiers.control_key()
             && let Some(link) = state.link.clone() {
@@ -1007,7 +1331,7 @@ impl App {
             };
             if let Some(bytes) = input::mouse_report(b, pressed, false, col, line, state.modifiers, mode)
                 && let Some(tab) = state.tabs.get(state.active) {
-                    tab.pane.write(bytes);
+                    tab.pane().write(bytes);
                 }
             return;
         }
@@ -1028,19 +1352,26 @@ impl App {
                     _ => SelectionType::Simple,
                 };
                 if let Some(tab) = state.tabs.get(state.active) {
-                    tab.pane.term.lock().selection = Some(Selection::new(ty, point, side));
+                    tab.pane().term.lock().selection = Some(Selection::new(ty, point, side));
                 }
                 state.selecting = true;
                 state.window.request_redraw();
             }
-            (MouseButton::Left, false) => state.selecting = false,
+            (MouseButton::Left, false) => {
+                let was = std::mem::replace(&mut state.selecting, false);
+                if was && self.config.clipboard.copy_on_select {
+                    self.copy_selection(false);
+                }
+            }
             // Right click: copy if there's a selection, else paste (Windows console behavior).
             (MouseButton::Right, true) => {
                 if !self.copy() {
                     self.paste();
                 }
             }
-            (MouseButton::Middle, true) => self.paste(),
+            (MouseButton::Middle, true) => {
+                self.paste();
+            }
             _ => {}
         }
     }
@@ -1056,10 +1387,24 @@ impl App {
             state.hover = hover;
             state.window.request_redraw();
         }
+        if let Some(d) = state.drag.clone() {
+            let ratio = match d.dir {
+                Dir::Right => (x - d.span.x) / d.span.w.max(1.0),
+                Dir::Down => (y - d.span.y) / d.span.h.max(1.0),
+            };
+            if let Some(tab) = state.tabs.get_mut(state.active) {
+                tab.tree.set_ratio(&d.path, ratio);
+            }
+            self.relayout();
+            return;
+        }
         Self::update_link(state);
         let resize = if state.selecting { None } else { resize_direction(&state.window, x, y, layout.scale) };
+        let divider = if state.selecting { None } else { Self::divider_at(state, x, y).map(|d| d.dir) };
         let icon = match resize {
             Some(dir) => CursorIcon::from(dir),
+            None if divider == Some(Dir::Right) => CursorIcon::ColResize,
+            None if divider == Some(Dir::Down) => CursorIcon::RowResize,
             None if state.link.is_some() => CursorIcon::Pointer,
             None if matches!(layout.hit(x, y, state.tabs.len()), Hit::Grid) => CursorIcon::Text,
             None => CursorIcon::Default,
@@ -1071,15 +1416,16 @@ impl App {
 
         if state.selecting {
             let (point, side, _, _) = Self::grid_point(state);
+            let grid = Self::focused_geom(state).map_or(layout.grid, |g| g.grid);
             if let Some(tab) = state.tabs.get(state.active) {
-                let mut term = tab.pane.term.lock();
+                let mut term = tab.pane().term.lock();
                 if let Some(sel) = term.selection.as_mut() {
                     sel.update(point, side);
                 }
                 // Dragging past the edges scrolls.
-                if y < layout.grid.y {
+                if y < grid.y {
                     term.scroll_display(Scroll::Delta(1));
-                } else if y > layout.grid.y + layout.grid.h {
+                } else if y > grid.y + grid.h {
                     term.scroll_display(Scroll::Delta(-1));
                 }
             }
@@ -1089,12 +1435,11 @@ impl App {
 
     /// Find the link under the mouse while Ctrl is held.
     fn update_link(state: &mut WindowState) {
-        let layout = state.renderer.layout();
         let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
-        let over_grid = layout.grid.contains(x, y);
+        let over_grid = Self::focused_geom(state).is_some_and(|g| g.grid.contains(x, y));
         let link = if state.modifiers.control_key() && over_grid && !state.selecting {
             let (point, ..) = Self::grid_point(state);
-            state.tabs.get(state.active).and_then(|t| crate::links::link_at(&t.pane.term.lock(), point))
+            state.tabs.get(state.active).and_then(|t| crate::links::link_at(&t.pane().term.lock(), point))
         } else {
             None
         };
@@ -1119,23 +1464,27 @@ impl App {
         if lines == 0 {
             return;
         }
-        let mouse_mode = Self::mouse_mode(state);
-        let (_, _, col, line) = Self::grid_point(state);
+        // Scroll the pane under the mouse, focused or not.
+        let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
+        let Some(g) = Self::geom_at(state, x, y).or_else(|| Self::focused_geom(state)) else { return };
+        let (col, line, _) = Self::cell_in(state, &g);
         let Some(tab) = state.tabs.get(state.active) else { return };
-        let mode = *tab.pane.term.lock().mode();
+        let Some(pane) = tab.slots.get(g.slot).map(|s| &s.pane) else { return };
+        let mode = *pane.term.lock().mode();
+        let mouse_mode = (mode.intersects(TermMode::MOUSE_MODE) && !state.modifiers.shift_key()).then_some(mode);
         if let Some(mode) = mouse_mode {
             let b = if lines > 0 { TermButton::WheelUp } else { TermButton::WheelDown };
             for _ in 0..lines.unsigned_abs() {
                 if let Some(bytes) = input::mouse_report(b, true, false, col, line, state.modifiers, mode) {
-                    tab.pane.write(bytes);
+                    pane.write(bytes);
                 }
             }
         } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
             // Full-screen apps without mouse support get arrow keys.
             let seq: &[u8] = if lines > 0 { b"\x1bOA" } else { b"\x1bOB" };
-            tab.pane.write(seq.repeat(lines.unsigned_abs() as usize));
+            pane.write(seq.repeat(lines.unsigned_abs() as usize));
         } else {
-            tab.pane.scroll(Scroll::Delta(lines));
+            pane.scroll(Scroll::Delta(lines));
             state.window.request_redraw();
         }
     }
@@ -1146,10 +1495,11 @@ impl App {
         let mut status = StatusView::default();
         let snap = self.monitor.snapshot();
         let Some(tab) = state.tabs.get(state.active) else { return status };
-        let pane = &tab.pane;
+        let slot = tab.slot();
+        let pane = &slot.pane;
 
         status.dot = Some(profile_color(&pane.profile));
-        if let Some(session) = tab.claude.as_ref().filter(|s| crate::claude::mark(s).is_some()) {
+        if let Some(session) = slot.claude.as_ref().filter(|s| crate::claude::mark(s).is_some()) {
             let color = if session.status == nterm_claude::Status::WaitingForInput {
                 state.renderer.palette().colors[3]
             } else {
@@ -1169,7 +1519,7 @@ impl App {
         if let Some(fg) = tree.and_then(|t| t.foreground.clone()).filter(|_| status.badge.is_none()) {
             left.push(format!("▶ {fg}"));
         }
-        if let Some(code) = tab.exit_code.filter(|_| pane.exited) {
+        if let Some(code) = slot.exit_code.filter(|_| pane.exited) {
             left.push(format!("exited with code {code}, press any key to close"));
         }
         status.left = left.join("   ");
@@ -1200,7 +1550,8 @@ impl App {
             status.right.push(Segment::Text { text: format!("WSL {}", human_bytes(wsl)), warn: false });
         }
         let size = pane.size();
-        status.right.push(Segment::Text { text: format!("{}×{}", size.cols, size.lines), warn: false });
+        let panes = if tab.slots.len() > 1 { format!("pane {}/{} · ", tab.focus + 1, tab.slots.len()) } else { String::new() };
+        status.right.push(Segment::Text { text: format!("{panes}{}×{}", size.cols, size.lines), warn: false });
         status
     }
 
@@ -1211,13 +1562,18 @@ impl App {
         let now = SystemTime::now();
         let mut attention = false;
         for (i, tab) in state.tabs.iter_mut().enumerate() {
-            let payloads = std::mem::take(&mut tab.pane.signals.lock().claude);
-            let t = crate::claude::apply_payloads(&mut tab.claude, payloads, now);
-            crate::claude::expire(&mut tab.claude, now);
-            let watching = state.focused && i == state.active;
-            if (t.finished || t.needs_input) && !watching {
-                tab.activity = i != state.active;
-                attention = true;
+            let focus = tab.focus;
+            for (si, slot) in tab.slots.iter_mut().enumerate() {
+                let payloads = std::mem::take(&mut slot.pane.signals.lock().claude);
+                let t = crate::claude::apply_payloads(&mut slot.claude, payloads, now);
+                crate::claude::expire(&mut slot.claude, now);
+                let watching = state.focused && i == state.active && si == focus;
+                if (t.finished || t.needs_input) && !watching {
+                    if i != state.active {
+                        tab.activity = true;
+                    }
+                    attention = true;
+                }
             }
         }
         if attention {
@@ -1228,11 +1584,11 @@ impl App {
     /// Point the git watcher at each pane's current directory.
     fn sync_git(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
-        for tab in &mut state.tabs {
-            let cwd = tab.pane.signals.lock().cwd.clone();
-            if cwd.is_some() && cwd != tab.git_cwd {
-                tab.git_cwd = cwd.clone();
-                self.git.set_target(tab.pane.id, cwd.unwrap_or_default(), wsl_distro(&tab.pane.profile));
+        for slot in state.tabs.iter_mut().flat_map(|t| t.slots.iter_mut()) {
+            let cwd = slot.pane.signals.lock().cwd.clone();
+            if cwd.is_some() && cwd != slot.git_cwd {
+                slot.git_cwd = cwd.clone();
+                self.git.set_target(slot.pane.id, cwd.unwrap_or_default(), wsl_distro(&slot.pane.profile));
             }
         }
     }
@@ -1248,17 +1604,17 @@ impl App {
         let commands_list = if self.state.as_ref().is_some_and(|s| s.commands.is_some()) { self.command_list() } else { Vec::new() };
         let Some(state) = self.state.as_mut() else { return };
 
-        let signals: Vec<_> = state.tabs.iter().map(|t| t.pane.signals.lock().progress).collect();
+        let signals: Vec<_> = state.tabs.iter().map(|t| t.pane().signals.lock().progress).collect();
         let tabs: Vec<TabView> = state
             .tabs
             .iter()
             .zip(&signals)
             .map(|(t, p)| TabView {
-                title: t.pane.display_title(),
-                dot: profile_color(&t.pane.profile),
-                claude: t.claude.as_ref().and_then(crate::claude::mark),
+                title: t.pane().display_title(),
+                dot: profile_color(&t.pane().profile),
+                claude: t.claude().and_then(crate::claude::mark),
                 progress: *p,
-                exited: t.pane.exited,
+                exited: t.pane().exited,
                 activity: t.activity,
             })
             .collect();
@@ -1269,18 +1625,17 @@ impl App {
         });
 
         let now = SystemTime::now();
-        let agent_tabs: Vec<usize> = state.tabs.iter().enumerate().filter(|(_, t)| t.claude.is_some()).map(|(i, _)| i).collect();
         let agents = state.agents.map(|selected| AgentsView {
-            sessions: agent_tabs
-                .iter()
-                .filter_map(|&i| {
-                    let t = &state.tabs[i];
-                    crate::claude::agent_view(t.pane.display_title(), t.claude.as_ref()?, now)
+            sessions: agent_slots(&state.tabs)
+                .into_iter()
+                .filter_map(|(i, si)| {
+                    let slot = &state.tabs[i].slots[si];
+                    crate::claude::agent_view(slot.pane.display_title(), slot.claude.as_ref()?, now)
                 })
                 .collect(),
             selected,
         });
-        let claude_working = state.tabs.iter().any(|t| t.claude.as_ref().is_some_and(|c| c.status == nterm_claude::Status::Working));
+        let claude_working = state.tabs.iter().flat_map(|t| &t.slots).any(|s| s.claude.as_ref().is_some_and(|c| c.status == nterm_claude::Status::Working));
 
         let frame_now = Instant::now();
         let dt = (frame_now - state.last_frame).as_secs_f32().min(0.1);
@@ -1293,11 +1648,16 @@ impl App {
         let toast_view = toast.as_ref().map(|(m, t)| (m.as_str(), (t / 0.15).min(1.0).min((2.2 - t) / 0.4)));
 
         let palette_items = state.commands.as_ref().map(|p| (p.query.clone(), p.selected));
-        let term_guard = state.tabs.get(state.active).map(|t| t.pane.term.lock());
+        // Lock every visible pane once; the focused one also drives the cursor and search.
+        let layout = state.renderer.layout();
+        let (geoms, dividers) = state.tabs.get(state.active).map(|t| tab_geometry(&layout, t)).unwrap_or_default();
+        let focus = state.tabs.get(state.active).map_or(0, |t| t.focus);
+        let guards: Vec<_> = geoms.iter().map(|g| state.tabs[state.active].slots[g.slot].pane.term.lock()).collect();
+        let focused_term = geoms.iter().position(|g| g.slot == focus).map(|i| &*guards[i]);
 
         // Cursor: glide toward the real position, blink while typing.
         let mut gliding = false;
-        let cursor_target = term_guard.as_deref().map(|t| {
+        let cursor_target = focused_term.map(|t| {
             let c = t.grid().cursor.point;
             (c.column.0 as f32, (c.line.0 + t.grid().display_offset() as i32) as f32)
         });
@@ -1330,14 +1690,19 @@ impl App {
             let selected = (*selected).min(items.len().saturating_sub(1));
             CommandsView { query, items, selected }
         });
-        let search = state.search.as_mut().map(|s| s.view(term_guard.as_deref()));
+        let search = state.search.as_mut().map(|s| s.view(focused_term));
         let ui = Ui {
             tabs,
             active: state.active,
             hover: state.hover,
             maximized: state.window.is_maximized(),
             focused: state.focused,
-            term: term_guard.as_deref(),
+            panes: geoms
+                .iter()
+                .zip(&guards)
+                .map(|(g, t)| PaneView { term: t, grid: g.grid, lines: g.lines, focused: g.slot == focus })
+                .collect(),
+            dividers: dividers.iter().map(|d| d.rect).collect(),
             cursor: CursorView { visible: true, alpha: cursor_alpha, glide },
             link: state.link.as_ref().map(|l| (l.start, l.end)),
             commands,
@@ -1353,7 +1718,7 @@ impl App {
             log::error!("render: {e:#}");
         }
         drop(ui);
-        drop(term_guard);
+        drop(guards);
 
         // Animations redraw on a timer rather than every vsync: smooth ones at ~60 fps,
         // the rest (caret, spinners, pulsing Claude marks, blinking) slower.
@@ -1367,6 +1732,14 @@ impl App {
             None
         };
     }
+}
+
+/// Every pane running Claude Code, as (tab, slot), in order.
+fn agent_slots(tabs: &[Tab]) -> Vec<(usize, usize)> {
+    tabs.iter()
+        .enumerate()
+        .flat_map(|(i, t)| t.slots.iter().enumerate().filter(|(_, s)| s.claude.is_some()).map(move |(si, _)| (i, si)))
+        .collect()
 }
 
 /// The WSL distro a profile runs in (`wsl.exe -d <name>`).
@@ -1533,6 +1906,7 @@ impl ApplicationHandler<UserEvent> for App {
             modifiers: ModifiersState::empty(),
             mouse: PhysicalPosition::new(0.0, 0.0),
             selecting: false,
+            drag: None,
             last_click: None,
             hover: None,
             cursor_icon: CursorIcon::Default,
@@ -1603,11 +1977,11 @@ impl ApplicationHandler<UserEvent> for App {
                         state.window.request_user_attention(None);
                     }
                     if let Some(tab) = state.tabs.get(state.active) {
-                        let mut term = tab.pane.term.lock();
+                        let mut term = tab.pane().term.lock();
                         term.is_focused = focused;
                         // Focus reporting (CSI I / CSI O) for apps that ask for it.
                         if term.mode().contains(TermMode::FOCUS_IN_OUT) {
-                            tab.pane.write(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
+                            tab.pane().write(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
                         }
                     }
                     state.window.request_redraw();
@@ -1623,7 +1997,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Ime(Ime::Commit(text)) => {
                 if let Some(state) = self.state.as_ref()
                     && let Some(tab) = state.tabs.get(state.active) {
-                        tab.pane.write(text.into_bytes());
+                        tab.pane().write(text.into_bytes());
                     }
             }
             WindowEvent::CursorMoved { position, .. } => self.handle_mouse_move(position),

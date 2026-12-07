@@ -58,8 +58,10 @@ pub struct Layout {
     pub cell_h: f32,
     pub tab_bar: Rect,
     pub status: Rect,
-    /// The cell grid in pixels.
+    /// The cell grid in pixels, for a single pane filling the window.
     pub grid: Rect,
+    /// The space panes are laid out in (the grid before snapping to cells).
+    pub content: Rect,
     pub cols: usize,
     pub lines: usize,
 }
@@ -91,6 +93,7 @@ impl Layout {
             tab_bar: Rect { x: 0.0, y: 0.0, w: width, h: tab_h },
             status: Rect { x: 0.0, y: height - status_h, w: width, h: status_h },
             grid: Rect { x: padding, y: tab_h + padding, w: cols as f32 * m.width, h: lines as f32 * m.height },
+            content: Rect { x: padding, y: tab_h + padding, w: avail_w, h: avail_h },
             cols,
             lines,
         }
@@ -161,6 +164,13 @@ impl Layout {
     }
 
     /// Cell under a pixel position, clamped to the grid; `true` for the right half of the cell.
+    /// The whole-cell grid that fits in `r`: its pixel rect, columns and lines.
+    pub fn fit(&self, r: Rect) -> (Rect, usize, usize) {
+        let cols = (r.w / self.cell_w).floor().max(2.0) as usize;
+        let lines = (r.h / self.cell_h).floor().max(1.0) as usize;
+        (Rect { x: r.x.round(), y: r.y.round(), w: cols as f32 * self.cell_w, h: lines as f32 * self.cell_h }, cols, lines)
+    }
+
     pub fn cell_at(&self, x: f32, y: f32) -> (usize, usize, bool) {
         let cx = ((x - self.grid.x) / self.cell_w).max(0.0);
         let col = (cx.floor() as usize).min(self.cols.saturating_sub(1));
@@ -301,11 +311,23 @@ impl Default for CursorView {
     }
 }
 
+/// One terminal in the active tab.
+pub struct PaneView<'a, T: EventListener> {
+    pub term: &'a Term<T>,
+    /// Where its cells go, from [`Layout::fit`].
+    pub grid: Rect,
+    pub lines: usize,
+    /// Has the keyboard (the cursor, link and search belong to this one).
+    pub focused: bool,
+}
+
 pub struct Ui<'a, T: EventListener> {
     pub tabs: Vec<TabView<'a>>,
     pub active: usize,
     pub hover: Option<Hit>,
-    pub term: Option<&'a Term<T>>,
+    pub panes: Vec<PaneView<'a, T>>,
+    /// Gaps between split panes; a line is drawn down the middle of each.
+    pub dividers: Vec<Rect>,
     pub cursor: CursorView,
     /// A hyperlink under the mouse (Ctrl held), in grid coordinates, inclusive.
     pub link: Option<(Point, Point)>,
@@ -326,8 +348,8 @@ pub struct Ui<'a, T: EventListener> {
 
 impl<T: EventListener> Ui<'_, T> {
     pub fn background(&self, palette: &Palette) -> Rgba {
-        match self.term {
-            Some(t) => palette.resolve(Color::Named(NamedColor::Background), t.colors()),
+        match self.panes.iter().find(|p| p.focused).or(self.panes.first()) {
+            Some(p) => palette.resolve(Color::Named(NamedColor::Background), p.term.colors()),
             None => palette.background,
         }
     }
@@ -439,8 +461,29 @@ fn text_y(r: Rect, cell_h: f32) -> f32 {
 }
 
 pub(crate) fn paint<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, ui: &Ui<'_, T>) {
-    if let Some(term) = ui.term {
-        paint_grid(layers, cache, palette, layout, term, ui.cursor, ui.focused, ui.link, ui.search.as_ref());
+    let split = ui.panes.len() > 1;
+    for pane in &ui.panes {
+        let (cursor, link, search) = if pane.focused {
+            (ui.cursor, ui.link, ui.search.as_ref())
+        } else {
+            (CursorView { glide: None, alpha: 1.0, ..ui.cursor }, None, None)
+        };
+        let area = GridArea { origin: pane.grid, lines: pane.lines };
+        paint_grid(layers, cache, palette, layout, area, pane.term, cursor, ui.focused && pane.focused, link, search);
+        // The panes you aren't typing in recede a little.
+        if split && !pane.focused {
+            let bg = palette.resolve(Color::Named(NamedColor::Background), pane.term.colors());
+            rect(&mut layers.chrome_bg, pane.grid, with_alpha(bg, 0.32));
+        }
+    }
+    let line = layout.scale.round().max(1.0);
+    for d in &ui.dividers {
+        let r = if d.w < d.h {
+            Rect { x: (d.x + d.w / 2.0 - line / 2.0).round(), w: line, ..*d }
+        } else {
+            Rect { y: (d.y + d.h / 2.0 - line / 2.0).round(), h: line, ..*d }
+        };
+        rect(&mut layers.chrome_bg, r, mix(palette.background, palette.foreground, 0.16));
     }
     paint_title_bar(layers, cache, palette, layout, ui);
     if layout.status.h > 0.0 {
@@ -466,12 +509,20 @@ pub(crate) fn paint<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCach
     }
 }
 
+/// Where a pane's cells are drawn.
+#[derive(Clone, Copy)]
+struct GridArea {
+    origin: Rect,
+    lines: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_grid<T: EventListener>(
     layers: &mut Layers,
     cache: &mut GlyphCache,
     palette: &Palette,
     layout: &Layout,
+    area: GridArea,
     term: &Term<T>,
     cursor_view: CursorView,
     focused: bool,
@@ -508,7 +559,7 @@ fn paint_grid<T: EventListener>(
 
     for indexed in content.display_iter {
         let line = indexed.point.line.0 + offset;
-        if line < 0 || line as usize >= layout.lines {
+        if line < 0 || line as usize >= area.lines {
             continue;
         }
         let col = indexed.point.column.0;
@@ -516,8 +567,8 @@ fn paint_grid<T: EventListener>(
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
-        let x = layout.grid.x + col as f32 * cw;
-        let y = layout.grid.y + line as f32 * ch;
+        let x = area.origin.x + col as f32 * cw;
+        let y = area.origin.y + line as f32 * ch;
         let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2.0 } else { 1.0 };
 
         let mut fg = palette.resolve(cell.fg, colors);
@@ -571,10 +622,10 @@ fn paint_grid<T: EventListener>(
         }
     }
 
-    if cursor_visible && cursor_line >= 0 && (cursor_line as usize) < layout.lines {
+    if cursor_visible && cursor_line >= 0 && (cursor_line as usize) < area.lines {
         let (gx, gy) = gliding.unwrap_or((cursor_col as f32, cursor_line as f32));
-        let x = layout.grid.x + gx * cw;
-        let y = layout.grid.y + gy * ch;
+        let x = area.origin.x + gx * cw;
+        let y = area.origin.y + gy * ch;
         let t = (cw / 8.0).round().max(2.0);
         let cursor_color = with_alpha(cursor_color, cursor_view.alpha);
         if shape == CursorShape::Block && !block_cursor {

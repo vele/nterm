@@ -16,6 +16,9 @@ so you can search back through days of output.
   directory each tab is in, including repos inside WSL.
 - **History you can search.** Ctrl+Shift+F searches the scrollback; press Tab to search
   every line any tab printed over the last two weeks, with timestamps and context.
+- **Split panes.** Alt+Shift+D splits the current pane, starting the same shell in the same
+  directory; Alt+arrows move between panes, and dividers drag. Run Claude in one pane and
+  your tests in another.
 - **Command palette.** Ctrl+Shift+P: every action, profile and open tab, fuzzy-matched.
 - **Windows-native, WSL-first.** ConPTY, DX12, frameless window with tabs in the title
   bar. WSL distros, PowerShell, Git Bash and cmd are detected automatically.
@@ -27,7 +30,7 @@ so you can search back through days of output.
 | | |
 |---|---|
 | ![Claude Code sessions panel](docs/agents.png) | ![Command palette](docs/palette.png) |
-| ![History search across days](docs/history.png) | ![Intro](docs/intro-still.png) |
+| ![History search across days](docs/history.png) | ![Split panes](docs/panes.png) |
 
 These screenshots are rendered offscreen by `nterm --render-demo docs/`, from scripted
 scenes rather than a real session.
@@ -72,20 +75,33 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Ctrl+Shift+T | New tab (default profile) |
 | Ctrl+Shift+P | Command palette: actions, profiles, tabs |
 | The ⌄ button | Profile menu: PowerShell, cmd, Git Bash, every WSL distro |
-| Ctrl+Shift+W, or middle-click a tab | Close tab |
+| Ctrl+Shift+W | Close the pane (the tab, if it's the last one) |
+| Middle-click a tab, or its × | Close the tab |
+| Alt+Shift+D | Split the pane along its longer side |
+| Alt+Shift+= / Alt+Shift+- | Split right / split down |
+| Alt+←↑→↓, or click a pane | Move between panes |
+| Alt+Shift+←↑→↓, or drag a divider | Resize panes |
+| Ctrl+Shift+Enter | Zoom the pane to the full tab, and back |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+Alt+1…9 | Go to tab N |
 | Ctrl+Shift+F | Search the scrollback; **Tab** switches to all history on disk |
 | Ctrl+Shift+A | Claude Code sessions and their subagents, in every tab |
 | Ctrl+Shift+G | Open the current branch's PR (or the repo) on GitHub |
-| Ctrl+C with a selection, Ctrl+Shift+C | Copy |
-| Ctrl+Shift+V, Shift+Insert, right-click | Paste (right-click copies if something is selected) |
+| Drag, double-click (word), triple-click (line), Alt+drag (block) | Select |
+| Ctrl+C with a selection, Ctrl+Shift+C | Copy (without a selection, Ctrl+C interrupts as usual) |
+| Ctrl+V, Ctrl+Shift+V, Shift+Insert, middle-click | Paste |
+| Right-click | Copy if something is selected, otherwise paste |
 | Ctrl+click | Open a link |
 | Shift+PageUp / PageDown, mouse wheel | Scroll |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Zoom |
 | F11 | Full screen |
 
 Shortcuts go by key position, so they work the same on Cyrillic and other layouts.
+
+Ctrl+V pastes only when the clipboard holds text; otherwise the key reaches the program,
+so Claude Code can still paste images. Pasting a single line doesn't press Enter for you,
+even if the copied text ended with a newline. Set `copy_on_select = true` under
+`[clipboard]` to copy as soon as you finish selecting, as Hyper can.
 
 ### Search and history
 

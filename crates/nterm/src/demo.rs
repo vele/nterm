@@ -11,7 +11,7 @@ use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use anyhow::{Context, Result};
 use nterm_config::Config;
-use nterm_render::{
+use nterm_render::{PaneView, 
     AgentSessionView, AgentsView, CLAUDE_COLOR, ClaudeMark, CommandsView, CursorView, HistoryRow, INTRO_SECONDS, Renderer, Rgba,
     SearchView, Segment, StatusView, TabView, Ui,
 };
@@ -108,7 +108,8 @@ fn ui<'a>(r: &Renderer, scene: Scene<'a>) -> Ui<'a, VoidListener> {
         tabs: tabs(scene.claude),
         active: 0,
         hover: None,
-        term: Some(scene.term),
+        panes: vec![PaneView { term: scene.term, grid: r.layout().grid, lines: r.layout().lines, focused: true }],
+        dividers: Vec::new(),
         cursor: CursorView::default(),
         link: scene.link,
         commands: scene.commands,
@@ -123,6 +124,45 @@ fn ui<'a>(r: &Renderer, scene: Scene<'a>) -> Ui<'a, VoidListener> {
         time: scene.time,
     }
 }
+
+const SPLIT_CLAUDE: &str = "\
+\x1b[38;2;143;180;255m~/src/nterm\x1b[0m \x1b[38;2;196;155;245mmain\x1b[0m \x1b[38;2;139;209;124m❯\x1b[0m claude \"add split panes\"
+
+\x1b[38;2;217;119;87m●\x1b[0m Each tab becomes a tree of panes. I'll add the
+  layout tree first, then teach the renderer to draw
+  several grids.
+
+\x1b[38;2;217;119;87m●\x1b[0m \x1b[1mWrite\x1b[0m(crates/nterm/src/panes.rs)
+  \x1b[2m⎿\x1b[0m  Wrote \x1b[32m262 lines\x1b[0m
+
+\x1b[38;2;217;119;87m●\x1b[0m \x1b[1mUpdate\x1b[0m(crates/nterm-render/src/view.rs)
+  \x1b[2m⎿\x1b[0m  Updated with \x1b[32m41 additions\x1b[0m and \x1b[31m9 removals\x1b[0m
+
+\x1b[38;2;217;119;87m●\x1b[0m \x1b[1mBash\x1b[0m(cargo test -p nterm panes)
+  \x1b[2m⎿\x1b[0m  test result: \x1b[32mok\x1b[0m. 2 passed; 0 failed
+
+\x1b[38;2;217;119;87m✳\x1b[0m \x1b[38;2;217;119;87mWiring Alt+Shift+D…\x1b[0m \x1b[2m(esc to interrupt)\x1b[0m
+";
+
+const SPLIT_TESTS: &str = "\
+\x1b[38;2;143;180;255m~/src/nterm\x1b[0m \x1b[38;2;139;209;124m❯\x1b[0m cargo watch -x 'test -q'
+\x1b[2m[Running 'cargo test -q']\x1b[0m
+   \x1b[1;32mCompiling\x1b[0m nterm v0.2.0 (crates/nterm)
+    \x1b[1;32mFinished\x1b[0m test profile in 6.41s
+running 29 tests
+.............................
+test result: \x1b[32mok\x1b[0m. 29 passed; 0 failed; finished in 0.02s
+\x1b[2m[Finished running. Exit status: 0]\x1b[0m
+";
+
+const SPLIT_GIT: &str = "\
+\x1b[38;2;143;180;255m~/src/nterm\x1b[0m \x1b[38;2;139;209;124m❯\x1b[0m git log --oneline -5
+\x1b[33m5f136a3\x1b[0m Hook script test: tolerate a closed stdin
+\x1b[33m996265f\x1b[0m CI: use macos-latest
+\x1b[33m5c0f6b3\x1b[0m 0.2.0: icon, smaller font, macOS/Linux builds
+\x1b[33m97fbdfc\x1b[0m Claude hooks: keep the user's status line
+\x1b[33m7e0fd68\x1b[0m nterm: a GPU terminal for Windows
+\x1b[38;2;143;180;255m~/src/nterm\x1b[0m \x1b[38;2;139;209;124m❯\x1b[0m ";
 
 pub fn run(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -210,6 +250,28 @@ pub fn run(dir: &Path) -> Result<()> {
     save(dir, "history.png", &r.render_to_rgba(&scene)?)?;
     drop(scene);
 
+    // Split panes: Claude on the left, tests and git on the right.
+    {
+        use crate::panes::{Dir, Node};
+        let mut tree = Node::Leaf(1);
+        tree.split(1, 2, Dir::Right);
+        tree.split(2, 3, Dir::Down);
+        tree.set_ratio(&[], 0.56);
+        let (rects, dividers) = tree.layout(layout.content, crate::panes::gap(layout.cell_w));
+        let texts = [SPLIT_CLAUDE, SPLIT_TESTS, SPLIT_GIT];
+        let terms: Vec<_> = rects
+            .iter()
+            .map(|&(id, r)| {
+                let (grid, cols, lines) = layout.fit(crate::panes::padded(r, layout.content, layout.cell_w));
+                (term_with(texts[id as usize - 1], cols, lines), grid, lines, id == 1)
+            })
+            .collect();
+        let mut scene = ui(&r, base(0.3));
+        scene.panes = terms.iter().map(|(t, grid, lines, focused)| PaneView { term: t, grid: *grid, lines: *lines, focused: *focused }).collect();
+        scene.dividers = dividers.iter().map(|d| d.rect).collect();
+        save(dir, "panes.png", &r.render_to_rgba(&scene)?)?;
+    }
+
     // The intro as an animated PNG, at a smaller size to keep the file light.
     let (aw, ah) = (960, 600);
     let mut small = pollster::block_on(Renderer::headless(aw, ah, 1.0, &config))?;
@@ -231,7 +293,7 @@ pub fn run(dir: &Path) -> Result<()> {
     }
     let still = ui(&r, Scene { intro: Some(1.6), ..base(1.6) });
     save(dir, "intro-still.png", &r.render_to_rgba(&still)?)?;
-    println!("wrote hero.png, agents.png, palette.png, history.png, intro.png, intro-still.png to {}", dir.display());
+    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, intro.png, intro-still.png to {}", dir.display());
     Ok(())
 }
 

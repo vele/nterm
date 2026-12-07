@@ -22,6 +22,7 @@ pub struct Config {
     pub theme: Theme,
     pub window: WindowConfig,
     pub cursor: CursorConfig,
+    pub clipboard: ClipboardConfig,
     /// Lines of scrollback history per pane.
     pub scrollback: usize,
     /// Name of the profile opened in new tabs. Defaults to the first detected profile.
@@ -56,6 +57,7 @@ impl Default for Config {
             theme: Theme::default(),
             window: WindowConfig::default(),
             cursor: CursorConfig::default(),
+            clipboard: ClipboardConfig::default(),
             scrollback: 10_000,
             default_profile: None,
             detect_profiles: true,
@@ -102,6 +104,24 @@ pub struct WindowConfig {
 impl Default for WindowConfig {
     fn default() -> Self {
         Self { width: 1280, height: 800, padding: 12.0, intro: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ClipboardConfig {
+    /// Copy as soon as you finish selecting with the mouse.
+    pub copy_on_select: bool,
+    /// Ctrl+V pastes (when the clipboard holds text; otherwise the key goes to the app,
+    /// so tools like Claude Code can still paste images). Ctrl+Shift+V always pastes.
+    pub ctrl_v_paste: bool,
+    /// Drop the trailing newline from a single-line paste, so it doesn't run right away.
+    pub trim_paste: bool,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self { copy_on_select: false, ctrl_v_paste: true, trim_paste: true }
     }
 }
 
@@ -292,6 +312,11 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 [cursor]
 # blink = true
 # smooth = true     # glide between positions
+
+[clipboard]
+# copy_on_select = false
+# ctrl_v_paste = true   # Ctrl+V pastes text; Ctrl+Shift+V always does
+# trim_paste = true     # a single pasted line doesn't run until you press Enter
 
 [status_bar]
 # enabled = true
