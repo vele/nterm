@@ -418,8 +418,8 @@ pub fn run(dir: &Path) -> Result<()> {
             ("Paste", "Ctrl+V", true),
             ("Select all", "", true),
             ("Search…", "Ctrl+Shift+F", true),
-            ("Split right", "Alt+Shift+=", true),
-            ("Split down", "Alt+Shift+-", true),
+            ("Split right", "Ctrl+Shift+D", true),
+            ("Split down", "Ctrl+Shift+E", true),
             ("Close tab", "Ctrl+Shift+W", true),
             ("Clear scrollback", "", true),
         ];

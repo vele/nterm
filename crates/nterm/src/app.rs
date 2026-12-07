@@ -654,6 +654,22 @@ impl App {
         }
     }
 
+    /// Trade places with the next pane (reading order); the keyboard stays with
+    /// the pane that moved.
+    fn swap_panes(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get_mut(state.active) else { return };
+        let order = tab.tree.leaves();
+        if order.len() < 2 {
+            self.toast("Only one pane: Ctrl+Shift+D or Ctrl+Shift+E splits it");
+            return;
+        }
+        let id = tab.pane().id;
+        let i = order.iter().position(|&p| p == id).unwrap_or(0);
+        tab.tree.swap(id, order[(i + 1) % order.len()]);
+        self.relayout();
+    }
+
     fn resize_pane(&mut self, toward: Toward) {
         let Some(state) = self.state.as_mut() else { return };
         let Some(tab) = state.tabs.get_mut(state.active) else { return };
@@ -1860,7 +1876,7 @@ impl App {
         let Some(state) = self.state.as_mut() else { return };
         let Some(tab) = state.tabs.get_mut(state.active) else { return };
         if tab.slots.len() < 2 && !tab.broadcast {
-            self.toast("Broadcast types into every pane of a tab: split it first (Alt+Shift+D)");
+            self.toast("Broadcast types into every pane of a tab: split it first (Ctrl+Shift+D)");
             return;
         }
         tab.broadcast = !tab.broadcast;
@@ -1989,6 +2005,7 @@ impl App {
             }
             Action::SplitRight => self.split_pane(Some(Dir::Right)),
             Action::SplitDown => self.split_pane(Some(Dir::Down)),
+            Action::SwapPanes => self.swap_panes(),
             Action::ClosePane => {
                 let (t, f) = (state.active, state.tabs.get(state.active).map_or(0, |t| t.focus));
                 self.close_pane(event_loop, t, f);
@@ -2298,10 +2315,10 @@ impl App {
                     self.toggle_zoom();
                     return;
                 }
-                (Some('d'), _) => {
-                    self.duplicate_tab();
-                    return;
-                }
+                // Hyper's pane keys: D splits right, E splits down, W closes, S swaps.
+                (Some('d'), _) => return self.split_pane(Some(Dir::Right)),
+                (Some('e'), _) => return self.split_pane(Some(Dir::Down)),
+                (Some('s'), _) => return self.swap_panes(),
                 (Some('n'), _) => {
                     self.ask_agent_task();
                     return;
@@ -2391,7 +2408,7 @@ impl App {
                 _ => {}
             }
         }
-        // Panes: Alt+Shift+D / + / - split, Alt+arrows move between them,
+        // Panes: Ctrl+Shift+D / E (Hyper) or Alt+Shift+D / + / - split, Alt+arrows move between them,
         // Alt+Shift+arrows resize (Windows Terminal's keys).
         if alt && !ctrl {
             let split = self.state.as_ref().and_then(|s| s.tabs.get(s.active)).is_some_and(|t| t.slots.len() > 1);
@@ -2991,8 +3008,13 @@ impl App {
             ("Copy mode".into(), "Ctrl+Shift+M".into(), Some(Action::CopyMode)),
             ("Copy last command's output".into(), String::new(), marked.then_some(Action::CopyLastOutput)),
             ("Search…".into(), "Ctrl+Shift+F".into(), Some(Action::Search)),
-            ("Split right".into(), "Alt+Shift+=".into(), Some(Action::SplitRight)),
-            ("Split down".into(), "Alt+Shift+-".into(), Some(Action::SplitDown)),
+            ("Split right".into(), "Ctrl+Shift+D".into(), Some(Action::SplitRight)),
+            ("Split down".into(), "Ctrl+Shift+E".into(), Some(Action::SplitDown)),
+        ]);
+        if split {
+            items.push(("Swap with the next pane".into(), "Ctrl+Shift+S".into(), Some(Action::SwapPanes)));
+        }
+        items.extend([
             (if state.tabs.get(state.active).is_some_and(|t| t.slot().read_only) { "Make pane writable" } else { "Make pane read-only" }.into(), String::new(), Some(Action::ToggleReadOnly)),
             (if split { "Close pane" } else { "Close tab" }.into(), "Ctrl+Shift+W".into(), Some(Action::ClosePane)),
             ("Save output to a file".into(), String::new(), Some(Action::SaveScrollback)),
@@ -3012,8 +3034,8 @@ impl App {
         let items: Vec<(String, String, Option<Action>)> = vec![
             ("Rename tab".into(), "double-click".into(), Some(Action::RenameTab)),
             ("Color…".into(), String::new(), Some(Action::PickTabColor)),
-            ("Duplicate tab".into(), "Ctrl+Shift+D".into(), Some(Action::DuplicateTab)),
-            ("Split right".into(), "Alt+Shift+=".into(), Some(Action::SplitRight)),
+            ("Duplicate tab".into(), String::new(), Some(Action::DuplicateTab)),
+            ("Split right".into(), "Ctrl+Shift+D".into(), Some(Action::SplitRight)),
             ("Move pane to a new tab".into(), String::new(), split.then_some(Action::PaneToTab)),
             ("Broadcast to all panes".into(), "Ctrl+Shift+B".into(), split.then_some(Action::ToggleBroadcast)),
             ("Close tabs to the right".into(), String::new(), (state.active + 1 < n).then_some(Action::CloseTabsRight)),

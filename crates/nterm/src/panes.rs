@@ -98,20 +98,32 @@ impl Node {
         }
     }
 
-    #[cfg(test)]
+    /// The panes in reading order: left to right, top to bottom.
     pub fn leaves(&self) -> Vec<PaneId> {
         let mut out = Vec::new();
         self.collect(&mut out);
         out
     }
 
-    #[cfg(test)]
     fn collect(&self, out: &mut Vec<PaneId>) {
         match self {
             Node::Leaf(id) => out.push(*id),
             Node::Split { a, b, .. } => {
                 a.collect(out);
                 b.collect(out);
+            }
+        }
+    }
+
+    /// Trade the places of two panes; the splits stay as they are.
+    pub fn swap(&mut self, x: PaneId, y: PaneId) {
+        match self {
+            Node::Leaf(id) if *id == x => *id = y,
+            Node::Leaf(id) if *id == y => *id = x,
+            Node::Leaf(_) => {}
+            Node::Split { a, b, .. } => {
+                a.swap(x, y);
+                b.swap(x, y);
             }
         }
     }
@@ -234,6 +246,9 @@ mod tests {
         assert!(t.split(1, 2, Dir::Right));
         assert!(t.split(2, 3, Dir::Down));
         assert_eq!(t.leaves(), [1, 2, 3]);
+        t.swap(1, 3);
+        assert_eq!(t.leaves(), [3, 2, 1]);
+        t.swap(1, 3);
         let (panes, dividers) = t.layout(AREA, 10.0);
         assert_eq!(panes[0], (1, Rect { x: 0.0, y: 0.0, w: 495.0, h: 600.0 }));
         assert_eq!(panes[1].1, Rect { x: 505.0, y: 0.0, w: 495.0, h: 295.0 });

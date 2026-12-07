@@ -21,8 +21,9 @@ so you can search back through days of output.
   directory each tab is in, including repos inside WSL.
 - **History you can search.** Ctrl+Shift+F searches the scrollback; press Tab to search
   every line any tab printed over the last two weeks, with timestamps and context.
-- **Split panes.** Alt+Shift+D splits the current pane, starting the same shell in the same
-  directory; Alt+arrows move between panes, and dividers drag. Run Claude in one pane and
+- **Split panes.** Ctrl+Shift+D splits right and Ctrl+Shift+E splits down, as in Hyper,
+  starting the same shell in the same directory; Ctrl+Shift+S swaps panes, Ctrl+Shift+W
+  closes one, Alt+arrows move between them, and dividers drag. Run Claude in one pane and
   your tests in another.
 - **Command palette.** Ctrl+Shift+P: every action, profile and open tab, fuzzy-matched.
 - **Themes, and a theme builder.** Nine built in, from nterm's own to Catppuccin, Dracula,
@@ -110,10 +111,11 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | The ⌄ button | Profile menu: PowerShell, cmd, Git Bash, every WSL distro |
 | Ctrl+Shift+W | Close the pane (the tab, if it's the last one) |
 | Middle-click a tab, or its × | Close the tab |
-| Ctrl+Shift+D | Duplicate the tab (same shell, same directory) |
 | Double-click a tab | Rename it (an empty name goes back to the program's title) |
 | Right-click a tab | Rename, color, duplicate, move the pane to a new tab, broadcast, close others / to the right, reopen a closed tab |
 | Drag a tab | Reorder tabs |
+| Ctrl+Shift+D / Ctrl+Shift+E | Split right / split down (Hyper's keys) |
+| Ctrl+Shift+S | Swap the pane with the next one |
 | Alt+Shift+D | Split the pane along its longer side |
 | Alt+Shift+= / Alt+Shift+- | Split right / split down |
 | Alt+←↑→↓, or click a pane | Move between panes |
