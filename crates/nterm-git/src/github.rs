@@ -199,6 +199,11 @@ impl GitHubClient {
         self.token.as_deref()
     }
 
+    /// GET an API path (`/repos/...`) as JSON.
+    pub(crate) fn get<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, ApiError> {
+        self.get_json(path)
+    }
+
     fn get_json<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, ApiError> {
         if let Some(until) = self.backoff_until {
             if Instant::now() < until {

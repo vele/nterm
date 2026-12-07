@@ -340,6 +340,8 @@ pub struct PaneView<'a, T: EventListener> {
 pub struct TooltipView {
     /// The hovered text's cell box, which the tooltip sits just above (or below).
     pub anchor: Rect,
+    /// A headline above the text (a GitHub PR's title, say), drawn bold.
+    pub title: Option<String>,
     pub text: String,
     pub hint: String,
 }
@@ -1296,9 +1298,11 @@ fn paint_tooltip(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette,
     let max_w = (layout.width - 24.0 * s).max(100.0);
     let tw = text_width(cache, &tip.text);
     let hw = text_width(cache, &tip.hint);
-    let w = (tw.max(hw) + 2.0 * pad).min(max_w).round();
+    let titlew = tip.title.as_deref().map_or(0.0, |t| text_width(cache, t) * 1.05);
+    let w = (tw.max(hw).max(titlew) + 2.0 * pad).min(max_w).round();
     let line = layout.cell_h;
-    let h = (line * if tip.hint.is_empty() { 1.0 } else { 2.0 } + 2.0 * (6.0 * s)).round();
+    let rows = 1 + usize::from(!tip.hint.is_empty()) + usize::from(tip.title.is_some());
+    let h = (line * rows as f32 + 2.0 * (6.0 * s)).round();
     // Above the link if it fits, otherwise below it.
     let above = tip.anchor.y - gap - h;
     let y = if above >= layout.tab_bar.h { above } else { tip.anchor.y + tip.anchor.h + gap };
@@ -1308,8 +1312,13 @@ fn paint_tooltip(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette,
     glow(&mut layers.overlay_bg, r.inset(-10.0 * s, -10.0 * s), [0.0, 0.0, 0.0, 0.30], 10.0 * s);
     rrect(&mut layers.overlay_bg, r.inset(-1.0, -1.0), mix(panel, fg, 0.16), radius + 1.0);
     rrect(&mut layers.overlay_bg, r, panel, radius);
-    let top = r.y + (6.0 * s).round();
-    text(&mut layers.overlay_fg, cache, r.x + pad, top, &tip.text, fg, false, r.w - 2.0 * pad);
+    let mut top = r.y + (6.0 * s).round();
+    if let Some(title) = &tip.title {
+        text(&mut layers.overlay_fg, cache, r.x + pad, top, title, fg, true, r.w - 2.0 * pad);
+        top += line;
+    }
+    let text_color = if tip.title.is_some() { mix(panel, palette.accent, 0.85) } else { fg };
+    text(&mut layers.overlay_fg, cache, r.x + pad, top, &tip.text, text_color, false, r.w - 2.0 * pad);
     if !tip.hint.is_empty() {
         text(&mut layers.overlay_fg, cache, r.x + pad, top + line, &tip.hint, mix(panel, fg, 0.5), false, r.w - 2.0 * pad);
     }

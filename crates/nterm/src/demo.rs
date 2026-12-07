@@ -270,8 +270,9 @@ pub fn run(dir: &Path) -> Result<()> {
             let anchor = nterm_render::Rect { x: l.grid.x + start.column.0 as f32 * l.cell_w, y: l.grid.y + start.line.0 as f32 * l.cell_h, w: l.cell_w, h: l.cell_h };
             scene.tooltip = Some(nterm_render::TooltipView {
                 anchor,
+                title: Some("#42 Ctrl+click links and a command palette".into()),
                 text: "https://github.com/vele/nterm/pull/42".into(),
-                hint: "Ctrl+click to open · right-click for more".into(),
+                hint: "Open pull request by vele · +412 −37 · ✓ checks pass · Ctrl+click to open".into(),
             });
         }
         let items = [
@@ -287,8 +288,8 @@ pub fn run(dir: &Path) -> Result<()> {
             ("Clear scrollback", "", true),
         ];
         scene.context_menu = Some(nterm_render::ContextMenuView {
-            x: l.grid.x + 70.0 * l.cell_w,
-            y: l.grid.y + 12.0 * l.cell_h,
+            x: l.grid.x + 96.0 * l.cell_w,
+            y: l.grid.y + 3.0 * l.cell_h,
             items: items.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), *c)).collect(),
             selected: Some(1),
         });

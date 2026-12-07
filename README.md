@@ -33,8 +33,9 @@ so you can search back through days of output.
   the WSL VM; `OSC 9;4` progress bars on tabs.
 - **Links that go somewhere.** URLs, `OSC 8` hyperlinks and file paths in the output
   (`src/app.rs:120:5`, as compilers and Claude print them) are links: rest the mouse on one
-  to see where it goes, Ctrl+click to open it (files open in VS Code at that line, WSL
-  files included), or right-click to copy it.
+  to see where it goes (GitHub PRs, issues and repos show their title, state and CI),
+  Ctrl+click to open it (files open in VS Code at that line, WSL files included), or
+  right-click to copy it.
 - A cursor that glides and blinks, true color,
   ligature-free JetBrains Mono bundled, and shortcuts that work on any keyboard layout.
 
@@ -42,8 +43,7 @@ so you can search back through days of output.
 |---|---|
 | ![Claude Code sessions panel](docs/agents.png) | ![Command palette](docs/palette.png) |
 | ![History search across days](docs/history.png) | ![Split panes](docs/panes.png) |
-
-![The built-in themes](docs/themes.png)
+| ![Link preview and the right-click menu](docs/links.png) | ![The built-in themes](docs/themes.png) |
 
 These screenshots are rendered offscreen by `nterm --render-demo docs/`, from scripted
 scenes rather than a real session.

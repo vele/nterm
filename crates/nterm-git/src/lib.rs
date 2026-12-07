@@ -15,6 +15,7 @@ mod config;
 mod github;
 mod remote;
 mod repo;
+mod unfurl;
 mod watcher;
 mod wsl;
 
@@ -23,6 +24,7 @@ use std::path::PathBuf;
 
 pub use remote::parse_github_url;
 pub use repo::{LocalRepo, read_local};
+pub use unfurl::{GitHubLink, LinkInfo, Unfurler, parse_link};
 pub use watcher::GitWatcher;
 pub use wsl::host_path;
 

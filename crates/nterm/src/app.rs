@@ -340,6 +340,8 @@ pub struct App {
     state: Option<WindowState>,
     monitor: Monitor,
     git: GitWatcher,
+    /// GitHub link previews.
+    unfurl: nterm_git::Unfurler,
     next_pane: PaneId,
     start: Instant,
     /// This window saves the session (no other nterm window was already doing it).
@@ -371,6 +373,11 @@ impl App {
             let _ = git_proxy.send_event(UserEvent::Git);
         });
 
+        let unfurl_proxy = proxy.clone();
+        let unfurl = nterm_git::Unfurler::new(move || {
+            let _ = unfurl_proxy.send_event(UserEvent::Git);
+        });
+
         // Poll the config file for changes once a second.
         let tick = proxy.clone();
         std::thread::Builder::new()
@@ -391,6 +398,7 @@ impl App {
             state: None,
             monitor,
             git,
+            unfurl,
             next_pane: 1,
             start: Instant::now(),
             owns_session: false,
@@ -2303,6 +2311,8 @@ impl App {
         const TIP_DELAY: Duration = Duration::from_millis(450);
         let overlay = state.commands.is_some() || state.menu.is_some() || state.agents.is_some() || state.context.is_some() || search.is_some();
         let tip_wait = state.link.as_ref().filter(|_| self.config.links.preview && !overlay && !state.selecting).map(|_| TIP_DELAY.saturating_sub(state.link_since.elapsed()));
+        // Start fetching a GitHub link's preview as soon as it's hovered.
+        let preview = state.link.as_ref().filter(|l| l.file.is_none() && tip_wait.is_some()).and_then(|l| self.unfurl.get(&l.url));
         let tooltip = state.link.as_ref().filter(|_| tip_wait == Some(Duration::ZERO)).and_then(|l| {
             let g = geoms.iter().find(|g| g.slot == focus)?;
             let offset = focused_term?.grid().display_offset() as i32;
@@ -2312,9 +2322,12 @@ impl App {
             let (text, hint) = match &l.file {
                 Some(t) if t.dir => (t.shell_path.clone(), format!("Ctrl+click to open the folder{menu}")),
                 Some(_) => (l.url.clone(), format!("Ctrl+click to open in {}{menu}", editor_name(&self.config.links.editor))),
-                None => (middle_truncate(&l.url, 100), format!("Ctrl+click to open{menu}")),
+                None => match &preview {
+                    Some(info) => (middle_truncate(&l.url, 100), format!("{} · Ctrl+click to open", info.detail)),
+                    None => (middle_truncate(&l.url, 100), format!("Ctrl+click to open{menu}")),
+                },
             };
-            Some(TooltipView { anchor, text, hint })
+            Some(TooltipView { anchor, title: preview.as_ref().map(|i| i.title.clone()), text, hint })
         });
         let ui = Ui {
             tabs,
