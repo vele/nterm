@@ -21,16 +21,18 @@ pub enum Tab {
     Agents,
     Git,
     Ci,
+    A32,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Agents, Tab::Git, Tab::Ci];
+    pub const ALL: [Tab; 4] = [Tab::Agents, Tab::Git, Tab::Ci, Tab::A32];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Agents => "Agents",
             Tab::Git => "Git",
             Tab::Ci => "CI",
+            Tab::A32 => "a32",
         }
     }
 
@@ -60,6 +62,11 @@ pub enum Do {
     /// Re-run a workflow run (only its failed jobs, or all).
     Rerun { repo: GitHubRepo, id: u64, failed_only: bool },
     CancelRun { repo: GitHubRepo, id: u64 },
+    /// start, stop, restart or wake an agent-32 instance.
+    A32 { id: String, verb: &'static str, name: String, jobs: usize },
+    /// Open a tab running `a32 shell` / `a32 chat` on the instance.
+    A32Shell(String),
+    A32Chat(String),
 }
 
 pub struct SidePanel {
@@ -501,6 +508,108 @@ pub fn ci(p: &Palette, actions: &Actions, now: SystemTime) -> Content {
     };
     c.line(0, vec![s(footer, muted)], Some(Do::Refresh));
     c
+}
+
+/// agent-32 instances: state, load, what runs on them.
+pub fn a32(p: &Palette, fleet: &crate::a32::Fleet, now: SystemTime) -> Content {
+    let fg = p.foreground;
+    let muted = mix(p.chrome, fg, 0.5);
+    let (green, red, yellow) = (p.colors[2], p.colors[1], p.colors[3]);
+    let mut c = Content::default();
+    let dash = (!fleet.base.is_empty()).then(|| Do::OpenUrl(fleet.base.clone()));
+    c.push(SideItem::Section(fleet.workspace.as_deref().map_or_else(|| "AGENT-32".to_string(), |w| format!("AGENT-32 · {}", w.to_uppercase()))), dash.clone());
+    let mut money = Vec::new();
+    if let Some(b) = &fleet.balance {
+        money.push(format!("balance {b}"));
+    }
+    if let Some(sp) = &fleet.spend {
+        money.push(format!("spending {sp}"));
+    }
+    if !money.is_empty() {
+        c.line(0, vec![s(money.join(" · "), muted)], dash.clone());
+    }
+    if let Some(n) = &fleet.note {
+        c.line(0, vec![s(n.clone(), p.accent)], None);
+    }
+    if let Some(e) = &fleet.error {
+        for l in e.lines().take(3) {
+            c.line(0, vec![s(l.to_string(), yellow)], Some(Do::Refresh));
+        }
+    }
+    if fleet.instances.is_empty() && fleet.error.is_none() {
+        c.line(0, vec![s(if fleet.fetched_at.is_none() { "Asking agent-32…" } else { "No instances." }, muted)], None);
+    }
+    for i in &fleet.instances {
+        c.push(SideItem::Gap, None);
+        let (g, color) = match i.status.as_str() {
+            _ if i.suspended => ("●", red),
+            "running" => ("●", green),
+            "asleep" | "stopped" => ("○", muted),
+            "error" | "failed" => ("●", red),
+            _ => ("●", yellow),
+        };
+        let mut status = i.status.clone();
+        if !i.message.is_empty() {
+            status.push_str(&format!(" ({})", i.message));
+        }
+        if i.suspended {
+            status.push_str(" · suspended");
+        }
+        c.line(0, vec![b(format!("{g} "), color), b(i.name.clone(), fg), s(format!("  {} · {status}", i.plan), muted)], None);
+        if let Some((used, limit)) = i.cpu.filter(|(_, l)| *l > 0.0) {
+            let v = (used / limit) as f32;
+            c.push(SideItem::Bar { label: "CPU".into(), value: v, text: format!("{used:.1} of {limit:.0} cores"), color: load_color(p, v) }, None);
+        }
+        if let Some((used, limit)) = i.memory.filter(|(_, l)| *l > 0.0) {
+            let v = (used / limit) as f32;
+            let gb = |b: f64| b / 1_073_741_824.0;
+            c.push(SideItem::Bar { label: "Memory".into(), value: v, text: format!("{:.1} of {:.0} GB", gb(used), gb(limit)), color: load_color(p, v) }, None);
+        }
+        let (agents, execs): (Vec<_>, Vec<_>) = i.jobs.iter().partition(|j| j.kind != "exec");
+        for j in agents.iter().take(6) {
+            let took = j.started_at.map(|t| format!(" · {}", since(now, t))).unwrap_or_default();
+            let model = j.model.as_ref().map(|m| format!(" · {m}")).unwrap_or_default();
+            c.line(2, vec![s("✳ ", CLAUDE_COLOR), b(format!("{}  ", j.kind), fg), s(j.what.clone(), fg), s(format!("{model}{took}"), muted)], None);
+        }
+        for j in execs.iter().take(2) {
+            let took = j.started_at.map(|t| format!(" · {}", since(now, t))).unwrap_or_default();
+            c.line(2, vec![s("▸ ", muted), s(j.what.clone(), muted), s(took, muted)], None);
+        }
+        if execs.len() > 2 {
+            c.line(2, vec![s(format!("+{} more commands", execs.len() - 2), muted)], None);
+        }
+        if i.running() && i.jobs.is_empty() {
+            let idle = i.last_active.map(|t| format!(" · active {} ago", since(now, t))).unwrap_or_default();
+            c.line(2, vec![s(format!("idle{idle}"), muted)], None);
+        }
+        let verb = |v: &'static str| Some(Do::A32 { id: i.id.clone(), verb: v, name: i.name.clone(), jobs: i.jobs.len() });
+        let mut bs = vec![("Shell", Some(Do::A32Shell(i.id.clone()))), ("Chat", Some(Do::A32Chat(i.id.clone())))];
+        match i.status.as_str() {
+            "running" => bs.extend([("Restart", verb("restart")), ("Stop", verb("stop"))]),
+            "asleep" => bs.push(("Wake", verb("wake"))),
+            "stopped" => bs.push(("Start", verb("start"))),
+            _ => {}
+        }
+        c.buttons(bs);
+    }
+    c.push(SideItem::Gap, None);
+    let footer = match (fleet.busy, fleet.fetched_at) {
+        (true, _) => "Asking agent-32…".to_string(),
+        (false, Some(at)) => format!("checked {} ago · click to refresh", since(now, at)),
+        (false, None) => "click to refresh".into(),
+    };
+    c.line(0, vec![s(footer, muted)], Some(Do::Refresh));
+    c
+}
+
+fn load_color(p: &Palette, v: f32) -> Rgba {
+    if v >= 0.9 {
+        p.colors[1]
+    } else if v >= 0.7 {
+        p.colors[3]
+    } else {
+        p.accent
+    }
 }
 
 /// A path with the home directory as ~.

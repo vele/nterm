@@ -1,6 +1,7 @@
 // No console window behind the terminal in release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod a32;
 mod app;
 mod claude;
 mod commands;

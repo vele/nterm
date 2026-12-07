@@ -457,6 +457,9 @@ pub struct App {
     hotkey: String,
     /// Claude plan usage, polled in the background.
     usage: crate::usage::UsageWatcher,
+    a32: crate::a32::A32Watcher,
+    /// A Stop or Restart that needs a second click: (instance id, verb, when).
+    a32_confirm: Option<(String, &'static str, Instant)>,
     actions: nterm_git::actions::ActionsWatcher,
     /// The git panel's data for the focused pane's repository.
     git_panel: std::sync::Arc<std::sync::Mutex<GitPanel>>,
@@ -494,6 +497,11 @@ impl App {
             let _ = usage_proxy.send_event(UserEvent::Git);
         });
 
+        let a32_proxy = proxy.clone();
+        let a32 = crate::a32::A32Watcher::new(profiles.iter().filter_map(wsl_distro).collect(), config.panels.a32_url.clone(), move || {
+            let _ = a32_proxy.send_event(UserEvent::Git);
+        });
+
         let actions_proxy = proxy.clone();
         let actions = nterm_git::actions::ActionsWatcher::new(move || {
             let _ = actions_proxy.send_event(UserEvent::Git);
@@ -528,6 +536,8 @@ impl App {
             hotkey: String::new(),
             usage,
             actions,
+            a32,
+            a32_confirm: None,
             git_panel: Default::default(),
         }
     }
@@ -1583,12 +1593,42 @@ impl App {
                     self.actions.set_repos(self.ci_repos());
                     self.actions.set_active(true);
                 }
+                SideTab::A32 => self.a32.set_active(true),
             }
         }
         self.relayout();
         if let Some(state) = self.state.as_ref() {
             state.window.request_redraw();
         }
+    }
+
+    /// A tab running `a32 shell|chat <id>`, in WSL when there is one. The API key
+    /// reaches it as environment, never typed.
+    fn open_a32(&mut self, id: &str, what: &str) {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return;
+        }
+        let login = match self.a32.login() {
+            Ok(l) => l,
+            Err(e) => return self.toast(e),
+        };
+        let default = self.config.default_profile_index(&self.profiles);
+        let i = if self.profiles.get(default).is_some_and(|p| p.kind == ProfileKind::Wsl) {
+            default
+        } else {
+            self.profiles.iter().position(|p| p.kind == ProfileKind::Wsl).unwrap_or(default)
+        };
+        let Some(mut profile) = self.profiles.get(i).cloned() else { return };
+        profile.env.insert("A32_URL".into(), login.url);
+        profile.env.insert("A32_API_KEY".into(), login.key);
+        let Some(mut slot) = self.spawn(&profile) else { return };
+        slot.pending = Some((format!("a32 {what} {id}\r"), Instant::now()));
+        let Some(state) = self.state.as_mut() else { return };
+        let mut tab = Tab::new(slot);
+        tab.name = Some(format!("a32 {what} {id}"));
+        state.tabs.push(tab);
+        state.active = state.tabs.len() - 1;
+        self.after_tabs_changed();
     }
 
     /// GitHub repositories for the CI tab: the focused pane's, the other panes',
@@ -1676,6 +1716,7 @@ impl App {
                 crate::sidepanel::agents(palette, &self.usage.get(), &rows, SystemTime::now())
             }
             SideTab::Ci => crate::sidepanel::ci(palette, &self.actions.get(), SystemTime::now()),
+            SideTab::A32 => crate::sidepanel::a32(palette, &self.a32.get(), SystemTime::now()),
             SideTab::Git => {
                 let g = self.git_panel.lock().ok()?;
                 // The pane's repo status (PR, checks) only describes the pane's own folder.
@@ -1734,6 +1775,7 @@ impl App {
                 match tab {
                     Some(SideTab::Git) => self.refresh_git_panel(true),
                     Some(SideTab::Ci) => self.actions.refresh(),
+                    Some(SideTab::A32) => self.a32.refresh(),
                     _ => self.usage.refresh(),
                 }
                 self.toast("Refreshing…");
@@ -1771,6 +1813,19 @@ impl App {
                 self.actions.cancel(repo, id);
                 self.toast("Cancelling…");
             }
+            SideDo::A32 { id, verb, name, jobs } => {
+                // Stopping or restarting kills what runs there: ask for a second click.
+                let confirmed = self.a32_confirm.take().is_some_and(|(i, v, at)| i == id && v == verb && at.elapsed() < Duration::from_secs(4));
+                if matches!(verb, "stop" | "restart") && jobs > 0 && !confirmed {
+                    self.a32_confirm = Some((id, verb, Instant::now()));
+                    self.toast(format!("{name} has {jobs} running job{}: click {} again to {verb} it", if jobs == 1 { "" } else { "s" }, capitalize(verb)));
+                    return;
+                }
+                self.a32.lifecycle(id, verb);
+                self.toast(format!("{}: {name}…", capitalize(verb)));
+            }
+            SideDo::A32Shell(id) => self.open_a32(&id, "shell"),
+            SideDo::A32Chat(id) => self.open_a32(&id, "chat"),
             SideDo::Unpin => {
                 if let Ok(mut g) = self.git_panel.lock() {
                     g.pinned = None;
@@ -3664,6 +3719,7 @@ impl App {
             self.actions.set_repos(self.ci_repos());
         }
         self.actions.set_active(side_tab == Some(SideTab::Ci));
+        self.a32.set_active(side_tab == Some(SideTab::A32));
         let side_view = self.side_content().and_then(|c| {
             let side = self.state.as_ref()?.side.as_ref()?;
             let max = c.items.len().saturating_sub(1);
@@ -4039,6 +4095,11 @@ fn pane_dir(slot: &Slot, default_distro: Option<&str>) -> Option<(String, Option
         d => d,
     };
     Some((cwd, distro))
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 pub fn wsl_distro(p: &Profile) -> Option<String> {

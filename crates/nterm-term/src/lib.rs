@@ -98,8 +98,11 @@ impl Pane {
         env.insert("COLORTERM".into(), "truecolor".into());
         // Windows env vars don't reach WSL unless listed in WSLENV; nterm's Claude Code hook
         // looks at TERM_PROGRAM to know it's running inside nterm.
+        // The profile's own variables go through too (secrets for one tab, say).
         let mut wslenv = std::env::var("WSLENV").unwrap_or_default();
-        for var in ["TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "NTERM_CLAUDE"] {
+        let mut pass: Vec<&str> = vec!["TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "NTERM_CLAUDE"];
+        pass.extend(profile.env.keys().map(String::as_str).filter(|k| *k != "WSLENV"));
+        for var in pass {
             if !wslenv.split(':').any(|v| v.split('/').next() == Some(var)) {
                 if !wslenv.is_empty() {
                     wslenv.push(':');

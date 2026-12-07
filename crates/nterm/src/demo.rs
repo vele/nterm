@@ -482,6 +482,46 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     let content = crate::sidepanel::ci(&p, &actions, now);
     ui.side_panel = Some(side(content.items, 2));
     save(dir, "cipanel.png", &r.render_to_rgba(&ui)?)?;
+
+    use crate::a32::{Fleet, Instance, Job as A32Job};
+    let agent = |dir: &str, mins: u64| A32Job { id: String::new(), kind: "claude".into(), what: dir.into(), cwd: String::new(), model: Some("opus-5-5".into()), started_at: Some(ago(mins * 60)) };
+    let inst = |name: &str, plan: &str, status: &str, cpu, mem, jobs| Instance {
+        id: format!("i-{name}"),
+        name: name.into(),
+        plan: plan.into(),
+        status: status.into(),
+        message: String::new(),
+        suspended: false,
+        hourly_uc: 0.0,
+        last_active: Some(ago(3 * 3600)),
+        url: String::new(),
+        cpu,
+        memory: mem,
+        jobs,
+    };
+    let fleet = Fleet {
+        instances: vec![
+            inst(
+                "build-box",
+                "max-40gb",
+                "running",
+                Some((8.8, 16.0)),
+                Some((5.1e9, 17.2e9)),
+                vec![agent("api_142", 12), agent("web_88", 4), A32Job { id: String::new(), kind: "exec".into(), what: "cargo test --workspace".into(), cwd: String::new(), model: None, started_at: Some(ago(40)) }],
+            ),
+            inst("review", "pro-40gb", "running", Some((14.6, 16.0)), Some((12.9e9, 17.2e9)), vec![agent("api_139", 31)]),
+            inst("scratch", "pro-40gb", "asleep", None, None, Vec::new()),
+        ],
+        workspace: Some("Personal".into()),
+        balance: Some("€18.40".into()),
+        spend: Some("€0.086/h".into()),
+        fetched_at: Some(ago(3)),
+        base: "https://app.a32.es".into(),
+        ..Fleet::default()
+    };
+    let content = crate::sidepanel::a32(&p, &fleet, now);
+    ui.side_panel = Some(side(content.items, 3));
+    save(dir, "a32panel.png", &r.render_to_rgba(&ui)?)?;
     drop(ui);
     r.set_side_panel(0);
     Ok(())

@@ -45,6 +45,8 @@ pub struct Config {
 pub struct PanelsConfig {
     /// GitHub repositories the CI tab always shows ("owner/repo"), besides those open in panes.
     pub ci_repos: Vec<String>,
+    /// agent-32's control plane; "" = A32_URL, else https://app.a32.es.
+    pub a32_url: String,
 }
 
 /// Desktop notifications (Windows toasts, notify-send, macOS Notification Center).
@@ -472,6 +474,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 
 [panels]
 # ci_repos = ["owner/repo"]   # the CI tab always shows these, besides the repos open in panes
+# a32_url = ""                # agent-32 control plane (default: A32_URL, else https://app.a32.es)
 
 [history]
 # enabled = true    # keep a searchable text log of every pane (Ctrl+Shift+F, then Tab)

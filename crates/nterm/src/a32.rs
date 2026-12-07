@@ -1,0 +1,350 @@
+//! agent-32 instances for the side panel: status, CPU and memory, the jobs
+//! and agents running on each, and the workspace's balance.
+//!
+//! The API key is `A32_API_KEY` (with `A32_URL`) from nterm's environment, else
+//! from the a32 CLI's env file (`~/.config/a32/env`, also in WSL homes). Only
+//! passive endpoints are polled (`/usage`, `/jobs`): watching never wakes an
+//! instance or keeps it awake.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use nterm_git::actions::parse_time;
+use serde_json::Value;
+
+const DEFAULT_URL: &str = "https://app.a32.es";
+const EVERY: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instance {
+    pub id: String,
+    pub name: String,
+    pub plan: String,
+    /// running, stopped, starting, … ("asleep" when sleeping).
+    pub status: String,
+    pub message: String,
+    pub suspended: bool,
+    /// Micro-cents per hour.
+    pub hourly_uc: f64,
+    pub last_active: Option<SystemTime>,
+    pub url: String,
+    /// Cores used / available.
+    pub cpu: Option<(f64, f64)>,
+    /// Bytes used / limit.
+    pub memory: Option<(f64, f64)>,
+    pub jobs: Vec<Job>,
+}
+
+impl Instance {
+    pub fn running(&self) -> bool {
+        self.status == "running"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Job {
+    pub id: String,
+    /// "claude", "codex", or "exec".
+    pub kind: String,
+    /// The command; for an agent, the folder it works in (the prompt goes in on stdin).
+    pub what: String,
+    pub cwd: String,
+    /// An agent's --model.
+    pub model: Option<String>,
+    pub started_at: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Fleet {
+    pub instances: Vec<Instance>,
+    pub workspace: Option<String>,
+    /// Formatted, e.g. "€12.40"; None when billing is off or free.
+    pub balance: Option<String>,
+    pub spend: Option<String>,
+    pub error: Option<String>,
+    pub fetched_at: Option<SystemTime>,
+    pub busy: bool,
+    pub note: Option<String>,
+    /// The control plane's URL, for links.
+    pub base: String,
+}
+
+/// The API's address and key.
+#[derive(Clone)]
+pub struct Login {
+    pub url: String,
+    pub key: String,
+}
+
+enum Msg {
+    Refresh,
+    Lifecycle { id: String, verb: &'static str },
+}
+
+pub struct A32Watcher {
+    shared: Arc<Mutex<(Fleet, bool)>>,
+    tx: Sender<Msg>,
+    distros: Vec<String>,
+    url: String,
+}
+
+impl A32Watcher {
+    /// `url` overrides the control plane's address ("" = A32_URL or the default).
+    pub fn new(distros: Vec<String>, url: String, notify: impl Fn() + Send + 'static) -> Self {
+        let shared = Arc::new(Mutex::new((Fleet::default(), false)));
+        let (tx, rx) = channel();
+        let (s, d, u) = (shared.clone(), distros.clone(), url.clone());
+        std::thread::Builder::new().name("agent-32".into()).spawn(move || poll(&s, &rx, &d, &u, notify)).ok();
+        Self { shared, tx, distros, url }
+    }
+
+    pub fn get(&self) -> Fleet {
+        self.shared.lock().map(|s| s.0.clone()).unwrap_or_default()
+    }
+
+    /// Poll only while the panel shows.
+    pub fn set_active(&self, active: bool) {
+        let Ok(mut s) = self.shared.lock() else { return };
+        if s.1 != active {
+            s.1 = active;
+            if active {
+                let _ = self.tx.send(Msg::Refresh);
+            }
+        }
+    }
+
+    pub fn refresh(&self) {
+        let _ = self.tx.send(Msg::Refresh);
+    }
+
+    /// start, stop, restart or wake.
+    pub fn lifecycle(&self, id: String, verb: &'static str) {
+        let _ = self.tx.send(Msg::Lifecycle { id, verb });
+    }
+
+    pub fn login(&self) -> Result<Login, String> {
+        login(&self.distros, &self.url)
+    }
+}
+
+fn poll(shared: &Mutex<(Fleet, bool)>, rx: &Receiver<Msg>, distros: &[String], url: &str, notify: impl Fn()) {
+    let mut wait = EVERY;
+    loop {
+        let msg = match rx.recv_timeout(wait) {
+            Ok(m) => Some(m),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        if !shared.lock().is_ok_and(|s| s.1) && !matches!(msg, Some(Msg::Lifecycle { .. })) {
+            wait = Duration::from_secs(3600);
+            continue;
+        }
+        wait = EVERY;
+        if let Ok(mut s) = shared.lock() {
+            s.0.busy = true;
+        }
+        notify();
+        let login = login(distros, url);
+        if let (Some(Msg::Lifecycle { id, verb }), Ok(l)) = (&msg, &login) {
+            let note = match nterm_git::http::request("POST", &format!("{}/v1/instances/{id}/{verb}", l.url), &[("Authorization", &format!("Bearer {}", l.key))], None) {
+                Ok((200..=299, _)) => format!("{verb}: {id}"),
+                Ok((s, body)) => format!("{verb} failed: {}", error_text(s, &body)),
+                Err(e) => format!("{verb} failed: {e}"),
+            };
+            if let Ok(mut s) = shared.lock() {
+                s.0.note = Some(note);
+            }
+            notify();
+        }
+        let fetched = login.and_then(|l| fetch(&l));
+        if let Ok(mut s) = shared.lock() {
+            let note = s.0.note.take();
+            match fetched {
+                Ok(f) => s.0 = Fleet { note, ..f },
+                Err(e) => {
+                    s.0.error = Some(e);
+                    s.0.busy = false;
+                    s.0.note = note;
+                }
+            }
+        }
+        notify();
+    }
+}
+
+fn error_text(status: u16, body: &Value) -> String {
+    body["error"].as_str().map_or_else(|| format!("HTTP {status}"), str::to_string)
+}
+
+fn fetch(l: &Login) -> Result<Fleet, String> {
+    let auth = format!("Bearer {}", l.key);
+    let get = |path: &str| -> Result<Value, String> {
+        match nterm_git::http::request("GET", &format!("{}{path}", l.url), &[("Authorization", &auth)], None)? {
+            (200..=299, v) => Ok(v),
+            (401, _) => Err("agent-32 refused the API key (401)".into()),
+            (s, v) => Err(format!("agent-32: {}", error_text(s, &v))),
+        }
+    };
+    let list = get("/v1/instances")?;
+    let mut fleet = Fleet { base: l.url.clone(), fetched_at: Some(SystemTime::now()), ..Fleet::default() };
+    if let Ok(b) = get("/v1/billing") {
+        fleet.workspace = b["workspace_name"].as_str().map(str::to_string);
+        let currency = b["currency"].as_str().unwrap_or("eur");
+        if b["billing_enabled"].as_bool() == Some(true) && b["free"].as_bool() != Some(true) {
+            fleet.balance = b["balance_uc"].as_f64().map(|v| money(v, 2, currency));
+            fleet.spend = b["burn_hourly_uc"].as_f64().filter(|v| *v > 0.0).map(|v| format!("{}/h", money(v, 3, currency)));
+        }
+    }
+    for i in list["instances"].as_array().into_iter().flatten() {
+        let s = |k: &str| i[k].as_str().unwrap_or_default().to_string();
+        let mut inst = Instance {
+            id: s("id"),
+            name: s("name"),
+            plan: s("plan"),
+            status: if i["sleeping"].as_bool() == Some(true) { "asleep".into() } else { s("status") },
+            message: s("status_message"),
+            suspended: i["suspended"].as_bool() == Some(true),
+            hourly_uc: i["hourly_uc"].as_f64().unwrap_or(0.0),
+            last_active: i["last_active_at"].as_str().and_then(parse_time),
+            url: s("url"),
+            cpu: None,
+            memory: None,
+            jobs: Vec::new(),
+        };
+        if inst.running() {
+            let id = inst.id.clone();
+            if let Ok(u) = get(&format!("/v1/instances/{id}/usage")) {
+                inst.cpu = u["cpu"]["cores"].as_f64().zip(u["cpu"]["limit_cores"].as_f64());
+                inst.memory = u["memory"]["used_bytes"].as_f64().zip(u["memory"]["limit_bytes"].as_f64());
+            }
+            if let Ok(j) = get(&format!("/v1/instances/{id}/jobs?limit=40")) {
+                inst.jobs = j["jobs"].as_array().into_iter().flatten().filter(|j| j["status"] == "running").map(job).collect();
+            }
+        }
+        fleet.instances.push(inst);
+    }
+    Ok(fleet)
+}
+
+fn job(j: &Value) -> Job {
+    let argv: Vec<&str> = j["command"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let kind = j["agent"].as_str().filter(|a| !a.is_empty()).unwrap_or("exec").to_string();
+    let cwd = j["cwd"].as_str().unwrap_or_default().to_string();
+    let model = argv.iter().position(|a| *a == "--model" || *a == "-m").and_then(|i| argv.get(i + 1)).map(|m| m.trim_start_matches("claude-").to_string());
+    let what = if kind == "exec" {
+        // A shell command is what bash -c runs.
+        match argv.as_slice() {
+            [.., flag, cmd] if flag.starts_with('-') && flag.ends_with('c') => cmd.to_string(),
+            all => all.join(" "),
+        }
+    } else {
+        cwd.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string()
+    };
+    let what = what.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string();
+    Job { id: j["id"].as_str().unwrap_or_default().to_string(), kind, what, cwd, model, started_at: j["started_at"].as_str().and_then(parse_time) }
+}
+
+fn money(uc: f64, digits: usize, currency: &str) -> String {
+    let v = uc / 100_000_000.0;
+    let sym = match currency {
+        "eur" => "€",
+        "usd" => "$",
+        "gbp" => "£",
+        _ => "",
+    };
+    if sym.is_empty() { format!("{v:.digits$} {}", currency.to_uppercase()) } else { format!("{sym}{v:.digits$}") }
+}
+
+/// The API key and URL: nterm's environment, else the a32 CLI's env file.
+fn login(distros: &[String], url: &str) -> Result<Login, String> {
+    let mut key = std::env::var("A32_API_KEY").ok().filter(|k| !k.trim().is_empty());
+    let mut env_url = std::env::var("A32_URL").ok().filter(|k| !k.trim().is_empty());
+    if key.is_none() {
+        for path in env_files(distros) {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let vars = parse_env(&text);
+            if let Some(k) = vars.iter().find(|(k, _)| k == "A32_API_KEY") {
+                key = Some(k.1.clone());
+                env_url = env_url.or_else(|| vars.iter().find(|(k, _)| k == "A32_URL").map(|v| v.1.clone()));
+                break;
+            }
+        }
+    }
+    let key = key.ok_or("No agent-32 API key: set A32_API_KEY, or put it in ~/.config/a32/env")?;
+    let url = Some(url.to_string()).filter(|u| !u.is_empty()).or(env_url).unwrap_or_else(|| DEFAULT_URL.into());
+    Ok(Login { url: url.trim_end_matches('/').to_string(), key: key.trim().to_string() })
+}
+
+fn env_files(distros: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = dirs::config_dir() {
+        out.push(dir.join("a32").join("env"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        out.push(home.join(".config").join("a32").join("env"));
+    }
+    if cfg!(windows) {
+        for d in distros {
+            let root = PathBuf::from(format!(r"\\wsl.localhost\{d}"));
+            for home in std::fs::read_dir(root.join("home")).into_iter().flatten().flatten() {
+                out.push(home.path().join(".config").join("a32").join("env"));
+            }
+        }
+    }
+    out
+}
+
+/// `KEY=value` lines, with `export` and quotes allowed.
+pub fn parse_env(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let l = l.strip_prefix("export ").unwrap_or(l);
+            let (k, v) = l.split_once('=')?;
+            if k.is_empty() || k.starts_with('#') {
+                return None;
+            }
+            let v = v.trim();
+            let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(v);
+            Some((k.trim().to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// cargo test -p nterm live_a32 -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_a32() {
+        let f = fetch(&login(&[], "").unwrap()).unwrap();
+        println!("workspace {:?} balance {:?}", f.workspace, f.balance);
+        for i in &f.instances {
+            println!("{} {} {} cpu {:?} jobs {}", i.name, i.plan, i.status, i.cpu, i.jobs.len());
+            for j in i.jobs.iter().filter(|j| j.kind != "exec").take(3) {
+                println!("   {} {:.60} in {}", j.kind, j.what, j.cwd);
+            }
+        }
+    }
+
+    #[test]
+    fn env_files_parse() {
+        let v = parse_env("# a32\nexport A32_URL=\"https://x\"\nA32_API_KEY='a32_k'\n\nBAD\n");
+        assert_eq!(v, [("A32_URL".to_string(), "https://x".to_string()), ("A32_API_KEY".to_string(), "a32_k".to_string())]);
+    }
+
+    #[test]
+    fn jobs_say_what_they_run() {
+        let agent = serde_json::json!({"id":"j1","agent":"claude","command":["claude","-p","--model","claude-opus-5-5","--autocompact","200000"],"cwd":"/home/agent/src/go-risk_2277","status":"running"});
+        assert_eq!(job(&agent).what, "go-risk_2277");
+        assert_eq!(job(&agent).model.as_deref(), Some("opus-5-5"));
+        assert_eq!(job(&agent).kind, "claude");
+        let exec = serde_json::json!({"id":"j2","kind":"exec","command":["bash","-lc","make test"],"status":"running"});
+        assert_eq!((job(&exec).kind.as_str(), job(&exec).what.as_str()), ("exec", "make test"));
+        assert_eq!(money(512_345_678.0, 2, "eur"), "€5.12");
+    }
+}
