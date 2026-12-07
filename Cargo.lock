@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "nterm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-claude"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-git"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "log",
  "rustls",
@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-sysmon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "log",
  "parking_lot 0.13.0",
@@ -1457,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-term"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
