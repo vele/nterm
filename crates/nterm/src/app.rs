@@ -1094,6 +1094,15 @@ impl App {
     fn relayout(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
         let layout = state.renderer.layout();
+        // A minimized window reports a tiny size on Windows. Passing that on makes
+        // every program (Claude Code included) reflow its output a few columns wide,
+        // and that text stays narrow in the scrollback. Keep the old size instead;
+        // restoring the window sends the real one.
+        let tiny = layout.width < 240.0 * layout.scale || layout.height < 120.0 * layout.scale;
+        if state.window.is_minimized() == Some(true) || tiny {
+            log::debug!("not resizing panes to {}x{} (minimized or tiny)", layout.width, layout.height);
+            return;
+        }
         let (cell_width, cell_height) = (layout.cell_w as u16, layout.cell_h as u16);
         for tab in &mut state.tabs {
             let (geoms, _) = tab_geometry(&layout, tab);

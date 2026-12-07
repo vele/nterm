@@ -10,6 +10,6 @@ alacritty_terminal = "0.26.0"
 anyhow = "1.0.105"
 dirs = "7.0.0"
 log = "0.4.35"
-nterm-config = { version = "0.9.1", path = "../nterm-config" }
+nterm-config = { version = "0.9.2", path = "../nterm-config" }
 parking_lot = "0.13.0"
 polling = "3"
