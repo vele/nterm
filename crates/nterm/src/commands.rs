@@ -67,6 +67,8 @@ pub enum Action {
     ToggleReadOnly,
     /// Type this command and press Enter.
     RunCommand(String),
+    /// The visual theme builder and switcher.
+    ThemeBuilder,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +121,7 @@ pub fn actions() -> Vec<Command> {
         Command::new("Copy last command's output", "", CopyLastOutput),
         Command::new("Copy shell integration for bash (paste at the end of ~/.bashrc)", "", CopyText(crate::marks::BASH.into())),
         Command::new("Copy shell integration for zsh (paste at the end of ~/.zshrc)", "", CopyText(crate::marks::ZSH.into())),
+        Command::new("Theme builder: switch themes, edit colors, save your own", "Ctrl+Shift+,", ThemeBuilder),
         Command::new("Zoom in", "Ctrl+=", ZoomIn),
         Command::new("Zoom out", "Ctrl+-", ZoomOut),
         Command::new("Reset zoom", "Ctrl+0", ZoomReset),

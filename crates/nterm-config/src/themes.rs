@@ -1,7 +1,12 @@
-//! Built-in color themes. `[theme] name = "..."` picks one; any color set next to it
-//! overrides that color.
+//! Color themes: the built-in ones, and your own (made in the theme builder) as
+//! `themes/<name>.toml` next to config.toml. `[theme] name = "..."` picks one; for a
+//! built-in theme, any color set next to it overrides that color.
 
-use crate::Theme;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+
+use crate::{Config, Theme};
 
 /// Every built-in theme, in the order the palette lists them.
 pub const NAMES: &[&str] = &[
@@ -90,6 +95,72 @@ pub fn builtin(name: &str) -> Option<Theme> {
     })
 }
 
+/// Where your own themes live.
+pub fn dir() -> PathBuf {
+    Config::path().parent().map(|p| p.join("themes")).unwrap_or_else(|| PathBuf::from("themes"))
+}
+
+/// A theme name as a file name: lowercase letters, digits and dashes.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// Your own themes, by name, sorted.
+pub fn custom_names() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            (p.extension()? == "toml").then(|| p.file_stem()?.to_str().map(str::to_string))?
+        })
+        .filter(|n| !NAMES.contains(&n.as_str()))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Built-in themes, then yours.
+pub fn all_names() -> Vec<String> {
+    NAMES.iter().map(|s| s.to_string()).chain(custom_names()).collect()
+}
+
+/// One of your themes, read from its file (missing colors come from nterm's theme).
+pub fn custom(name: &str) -> Option<Theme> {
+    let text = std::fs::read_to_string(dir().join(format!("{}.toml", slug(name)))).ok()?;
+    toml::from_str(&text).ok()
+}
+
+pub fn is_builtin(name: &str) -> bool {
+    builtin(name).is_some()
+}
+
+/// A built-in theme or one of yours.
+pub fn load(name: &str) -> Option<Theme> {
+    builtin(name).or_else(|| custom(name))
+}
+
+/// Save a theme of your own; returns its name as saved.
+pub fn save_custom(name: &str, theme: &Theme) -> Result<String> {
+    let name = slug(name);
+    anyhow::ensure!(!name.is_empty(), "the theme needs a name");
+    anyhow::ensure!(!NAMES.contains(&name.as_str()), "{name} is a built-in theme; pick another name");
+    let path = dir().join(format!("{name}.toml"));
+    std::fs::create_dir_all(dir()).ok();
+    let body = toml::to_string(theme).context("encoding the theme")?;
+    std::fs::write(&path, format!("# nterm theme \"{name}\", made in the theme builder (Ctrl+Shift+,)\n{body}")).with_context(|| format!("writing {}", path.display()))?;
+    Ok(name)
+}
+
 /// Set `[theme] name` in a config file's text, keeping everything else (comments
 /// included) as it was.
 pub fn set_name_in(config: &str, name: &str) -> String {
@@ -150,6 +221,15 @@ mod tests {
         }
         assert!(builtin("Tokyo Night").is_some());
         assert!(builtin("nope").is_none());
+    }
+
+    #[test]
+    fn theme_files_round_trip() {
+        let t = builtin("dracula").unwrap();
+        let text = toml::to_string(&t).unwrap();
+        assert_eq!(toml::from_str::<Theme>(&text).unwrap(), t);
+        assert_eq!(slug(" My Cool_Theme! "), "my-cool-theme");
+        assert_eq!(slug("!!"), "");
     }
 
     #[test]

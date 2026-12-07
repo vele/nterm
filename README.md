@@ -25,8 +25,10 @@ so you can search back through days of output.
   directory; Alt+arrows move between panes, and dividers drag. Run Claude in one pane and
   your tests in another.
 - **Command palette.** Ctrl+Shift+P: every action, profile and open tab, fuzzy-matched.
-- **Themes.** Nine built in, from nterm's own to Catppuccin, Dracula, Gruvbox, Nord and
-  Solarized Light. Type "theme" in the palette and each one previews as you move to it.
+- **Themes, and a theme builder.** Nine built in, from nterm's own to Catppuccin, Dracula,
+  Gruvbox, Nord and Solarized Light. Ctrl+Shift+, opens the theme builder: step through
+  the themes and the whole window previews each one, then change any of its 22 colors
+  with hue, saturation and lightness sliders (or a hex value) and save it as your own.
 - **Windows-native, WSL-first.** ConPTY, DX12, frameless window with tabs in the title
   bar. WSL distros, PowerShell, Git Bash and cmd are detected automatically.
 - **Live resources.** CPU and memory for each tab's process tree, the whole system and
@@ -60,6 +62,7 @@ so you can search back through days of output.
 | ![History search across days](docs/history.png) | ![Split panes](docs/panes.png) |
 | ![Link preview and the right-click menu](docs/links.png) | ![The built-in themes](docs/themes.png) |
 | ![Quick select labels](docs/quickselect.png) | ![Command header, marked scrollbar and copy mode](docs/scrollback.png) |
+| ![The theme builder](docs/themebuilder.png) | |
 
 These screenshots are rendered offscreen by `nterm --render-demo docs/`, from scripted
 scenes rather than a real session.
@@ -103,6 +106,7 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 |---|---|
 | Ctrl+Shift+T | New tab (default profile) |
 | Ctrl+Shift+P | Command palette: actions, profiles, tabs |
+| Ctrl+Shift+, | Theme builder: switch themes, edit colors, save your own |
 | The ⌄ button | Profile menu: PowerShell, cmd, Git Bash, every WSL distro |
 | Ctrl+Shift+W | Close the pane (the tab, if it's the last one) |
 | Middle-click a tab, or its × | Close the tab |
@@ -247,6 +251,8 @@ Changes apply as soon as you save. You can set fonts (JetBrains Mono is bundled,
 default; Ctrl+= / Ctrl+- zoom), the
 theme, padding, the status bar, history retention, the cursor (`blink`, `smooth`), the
 startup animation (`window.intro = false` turns it off), and extra `[[profiles]]`.
+Themes you save in the theme builder go to `themes/<name>.toml` next to `config.toml`;
+`[theme] name = "<name>"` picks one.
 
 ## Layout
 

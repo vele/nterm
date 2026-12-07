@@ -181,6 +181,48 @@ impl Layout {
 
     /// Menu panel and its rows.
     /// A right-click menu's frame and rows, opening at (x, y) and kept inside the window.
+    /// The theme builder panel, docked right so the terminal stays visible as a live
+    /// preview. Theme rows get the space left over (as many of `themes` as fit).
+    pub fn theme_builder_rects(&self, themes: usize) -> ThemeBuilderRects {
+        let s = self.scale;
+        let ch = self.cell_h;
+        let margin = (12.0 * s).round();
+        let w = (520.0 * s).min(self.content.w * 0.55).round();
+        let panel = Rect { x: self.content.x + self.content.w - w - margin, y: self.content.y + margin, w, h: self.content.h - 2.0 * margin };
+        let pad = (16.0 * s).round();
+        let inner_w = w - 2.0 * pad;
+        let x = panel.x + pad;
+        let label_h = (ch * 1.5).round();
+        let row_h = (ch * 1.55).round();
+        let gap = (6.0 * s).round();
+        let chip = ((inner_w - 7.0 * gap) / 8.0).floor().min(42.0 * s);
+        let slider_h = (ch * 1.7).round();
+        let fixed = (ch * 2.2).round() + label_h * 2.0 + 3.0 * (chip + gap) + (ch * 1.6).round() + 3.0 * slider_h + gap + ch * 4.6 + gap + (ch * 2.6).round();
+        let fit = (((panel.h - fixed) / row_h).floor().max(3.0) as usize).min(themes).min(12);
+        let mut y = panel.y + (ch * 2.2).round();
+        let title = Rect { x, y: panel.y, w: inner_w, h: (ch * 2.2).round() };
+        y += label_h;
+        let theme_label = Rect { x, y: y - label_h, w: inner_w, h: label_h };
+        let theme_rows: Vec<Rect> = (0..fit).map(|i| Rect { x, y: y + row_h * i as f32, w: inner_w, h: row_h }).collect();
+        y += row_h * fit as f32 + label_h;
+        let colors_label = Rect { x, y: y - label_h, w: inner_w, h: label_h };
+        let mut chips = Vec::new();
+        // Interface colors (6), then the 8 normal and 8 bright ANSI colors.
+        for (row, n) in [6usize, 8, 8].into_iter().enumerate() {
+            for i in 0..n {
+                chips.push(Rect { x: x + (chip + gap) * i as f32, y: y + (chip + gap) * row as f32, w: chip, h: chip });
+            }
+        }
+        y += 3.0 * (chip + gap);
+        let info = Rect { x, y, w: inner_w, h: (ch * 1.6).round() };
+        y += info.h;
+        let sliders = [0, 1, 2].map(|i| Rect { x, y: y + slider_h * i as f32, w: inner_w, h: slider_h });
+        y += 3.0 * slider_h + gap;
+        let preview = Rect { x, y, w: inner_w, h: (ch * 4.6).round() };
+        let footer = Rect { x, y: panel.y + panel.h - (ch * 2.6).round(), w: inner_w, h: (ch * 2.6).round() };
+        ThemeBuilderRects { panel, title, theme_label, theme_rows, colors_label, chips, info, sliders, preview, footer }
+    }
+
     pub fn context_menu_rects(&self, x: f32, y: f32, n: usize) -> (Rect, Vec<Rect>) {
         let s = self.scale;
         let row_h = (self.cell_h * 1.75).round();
@@ -391,6 +433,63 @@ impl ScrollbarView {
     }
 }
 
+/// Where the theme builder's parts go (see [`Layout::theme_builder_rects`]).
+#[derive(Debug, Clone)]
+pub struct ThemeBuilderRects {
+    pub panel: Rect,
+    pub title: Rect,
+    pub theme_label: Rect,
+    /// The visible theme rows.
+    pub theme_rows: Vec<Rect>,
+    pub colors_label: Rect,
+    /// 22 color chips: 6 interface colors, 8 ANSI, 8 bright ANSI.
+    pub chips: Vec<Rect>,
+    pub info: Rect,
+    /// Hue, saturation, lightness.
+    pub sliders: [Rect; 3],
+    pub preview: Rect,
+    pub footer: Rect,
+}
+
+/// A theme in the builder's list.
+#[derive(Debug, Clone)]
+pub struct ThemeCard {
+    pub name: String,
+    /// Background, foreground, accent, then a few ANSI colors.
+    pub swatch: Vec<Rgba>,
+    /// The theme the config uses.
+    pub current: bool,
+    pub custom: bool,
+}
+
+/// The visual theme builder and switcher.
+#[derive(Debug, Clone)]
+pub struct ThemeBuilderView {
+    /// What's being edited, and whether it differs from what was loaded.
+    pub name: String,
+    pub dirty: bool,
+    /// The visible rows of the theme list, and which of them is selected.
+    pub themes: Vec<ThemeCard>,
+    pub selected_theme: Option<usize>,
+    /// 0: themes list, 1: color chips, 2: sliders.
+    pub focus: u8,
+    /// The 22 colors being edited.
+    pub chips: Vec<Rgba>,
+    pub selected_chip: usize,
+    pub chip_label: String,
+    pub chip_hex: String,
+    /// Which slider has the keyboard.
+    pub channel: usize,
+    /// Hue, saturation, lightness, 0–1.
+    pub values: [f32; 3],
+    pub value_text: [String; 3],
+    /// Colors along each slider.
+    pub stops: [Vec<Rgba>; 3],
+    /// A line being typed: (label, text), for a hex color or the name to save as.
+    pub input: Option<(String, String)>,
+    pub hints: String,
+}
+
 /// A hover preview: where a link goes, near the mouse.
 pub struct TooltipView {
     /// The hovered text's cell box, which the tooltip sits just above (or below).
@@ -429,6 +528,7 @@ pub struct Ui<'a, T: EventListener> {
     pub menu: Option<MenuView<'a>>,
     pub search: Option<SearchView<'a>>,
     pub agents: Option<AgentsView>,
+    pub theme_builder: Option<ThemeBuilderView>,
     pub tooltip: Option<TooltipView>,
     pub context_menu: Option<ContextMenuView>,
     pub maximized: bool,
@@ -598,6 +698,9 @@ pub(crate) fn paint<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCach
     }
     if let Some(agents) = &ui.agents {
         paint_agents(layers, cache, palette, layout, agents, ui.time);
+    }
+    if let Some(tb) = &ui.theme_builder {
+        paint_theme_builder(layers, cache, palette, layout, tb, ui.time);
     }
     if let Some(commands) = &ui.commands {
         paint_commands(layers, cache, palette, layout, commands, ui.time);
@@ -1507,6 +1610,143 @@ fn paint_pane_extras<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCac
     if pane.broadcast {
         let r = g.inset(-5.0 * s, -5.0 * s);
         outline(&mut layers.chrome_bg, r, with_alpha(palette.colors[3], 0.8), (1.5 * s).round().max(1.0));
+    }
+}
+
+fn paint_theme_builder(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, tb: &ThemeBuilderView, time: f32) {
+    let s = layout.scale;
+    let r = layout.theme_builder_rects(tb.themes.len());
+    let fg = palette.foreground;
+    let panel = mix(palette.chrome, fg, 0.06);
+    let muted = mix(panel, fg, 0.5);
+    let faint = mix(panel, fg, 0.3);
+    let accent = palette.accent;
+    let ch = layout.cell_h;
+    let radius = (12.0 * s).round();
+    let out_bg = &mut layers.overlay_bg;
+    glow(out_bg, r.panel.inset(-14.0 * s, -14.0 * s), [0.0, 0.0, 0.0, 0.4], 14.0 * s);
+    rrect(out_bg, r.panel.inset(-1.0, -1.0), mix(panel, fg, 0.14), radius + 1.0);
+    rrect(out_bg, r.panel, panel, radius);
+
+    // Title: the theme's name, with a dot while it has unsaved changes.
+    let ty = text_y(r.title, ch);
+    let tw = text(&mut layers.overlay_fg, cache, r.title.x, ty, "Theme builder", fg, true, r.title.w);
+    let name = if tb.dirty { format!("{} ● edited", tb.name) } else { tb.name.clone() };
+    text(&mut layers.overlay_fg, cache, r.title.x + tw + layout.cell_w * 2.0, ty, &name, if tb.dirty { palette.colors[3] } else { muted }, false, r.title.w - tw - layout.cell_w * 2.0);
+
+    let section = |layers: &mut Layers, cache: &mut GlyphCache, rr: Rect, label: &str, focused: bool| {
+        let c = if focused { accent } else { faint };
+        text(&mut layers.overlay_fg, cache, rr.x, rr.y + rr.h - ch - (2.0 * s).round(), label, c, true, rr.w);
+    };
+    section(layers, cache, r.theme_label, "THEMES", tb.focus == 0);
+    for (i, (card, row)) in tb.themes.iter().zip(&r.theme_rows).enumerate() {
+        let selected = tb.selected_theme == Some(i);
+        if selected {
+            let c = if tb.focus == 0 { mix(panel, accent, 0.22) } else { mix(panel, fg, 0.08) };
+            rrect(&mut layers.overlay_bg, *row, c, (7.0 * s).round());
+        }
+        // A tiny terminal: the theme's background with its colors on it.
+        let sw = Rect { x: row.x + (6.0 * s).round(), y: row.y + (4.0 * s).round(), w: (row.h - 8.0 * s) * 3.2, h: row.h - (8.0 * s).round() };
+        if let Some(bg) = card.swatch.first() {
+            rrect(&mut layers.overlay_bg, sw, *bg, (4.0 * s).round());
+        }
+        let dots = card.swatch.len().saturating_sub(1).max(1) as f32;
+        let dw = ((sw.w - 8.0 * s) / dots).floor();
+        for (k, c) in card.swatch.iter().skip(1).enumerate() {
+            let d = Rect { x: sw.x + 4.0 * s + dw * k as f32, y: sw.y + sw.h * 0.3, w: (dw - 2.0 * s).max(2.0), h: sw.h * 0.4 };
+            rrect(&mut layers.overlay_bg, d, *c, (2.0 * s).round());
+        }
+        let tx = sw.x + sw.w + (10.0 * s).round();
+        let color = if selected { fg } else { mix(panel, fg, 0.8) };
+        let label = if card.custom { format!("{}  ·  yours", card.name) } else { card.name.clone() };
+        let w = text(&mut layers.overlay_fg, cache, tx, text_y(*row, ch), &label, color, selected, row.x + row.w - tx);
+        if card.current {
+            text(&mut layers.overlay_fg, cache, tx + w + layout.cell_w, text_y(*row, ch), "✓ in use", palette.colors[2], false, row.x + row.w - tx - w);
+        }
+    }
+
+    section(layers, cache, r.colors_label, "COLORS", tb.focus == 1);
+    for (i, (c, chip)) in tb.chips.iter().zip(&r.chips).enumerate() {
+        let selected = i == tb.selected_chip;
+        if selected {
+            let ring = if tb.focus >= 1 { accent } else { mix(panel, fg, 0.5) };
+            rrect(&mut layers.overlay_bg, chip.inset(-3.0 * s, -3.0 * s), ring, (9.0 * s).round());
+            rrect(&mut layers.overlay_bg, chip.inset(-s, -s), panel, (8.0 * s).round());
+        }
+        rrect(&mut layers.overlay_bg, *chip, mix(panel, fg, 0.18), (7.0 * s).round());
+        rrect(&mut layers.overlay_bg, chip.inset(1.0, 1.0), *c, (7.0 * s).round());
+    }
+    // The selected color's name and value, or the line being typed.
+    let iy = text_y(r.info, ch);
+    match &tb.input {
+        Some((label, typed)) => {
+            let lw = text(&mut layers.overlay_fg, cache, r.info.x, iy, label, muted, false, r.info.w);
+            let tw = text(&mut layers.overlay_fg, cache, r.info.x + lw + layout.cell_w, iy, typed, fg, true, r.info.w - lw);
+            if (time * 2.0).fract() < 0.6 {
+                rect(&mut layers.overlay_fg, Rect { x: r.info.x + lw + layout.cell_w + tw + 1.0, y: iy, w: (2.0 * s).round(), h: ch }, accent);
+            }
+        }
+        None => {
+            let lw = text(&mut layers.overlay_fg, cache, r.info.x, iy, &tb.chip_label, fg, true, r.info.w);
+            text(&mut layers.overlay_fg, cache, r.info.x + lw + layout.cell_w * 2.0, iy, &tb.chip_hex, muted, false, r.info.w - lw);
+        }
+    }
+
+    // Hue / saturation / lightness sliders, drawn as gradients.
+    for (k, (sl, label)) in r.sliders.iter().zip(["Hue", "Saturation", "Lightness"]).enumerate() {
+        let active = tb.focus == 2 && tb.channel == k;
+        let ly = text_y(*sl, ch);
+        let label_w = layout.cell_w * 11.0;
+        text(&mut layers.overlay_fg, cache, sl.x, ly, label, if active { accent } else { muted }, active, label_w);
+        let vw = layout.cell_w * 5.0;
+        text(&mut layers.overlay_fg, cache, sl.x + sl.w - vw, ly, &tb.value_text[k], if active { fg } else { muted }, false, vw);
+        let bar = Rect { x: sl.x + label_w, y: (sl.y + sl.h / 2.0 - 5.0 * s).round(), w: sl.w - label_w - vw - layout.cell_w * 1.5, h: (10.0 * s).round() };
+        let stops = &tb.stops[k];
+        if !stops.is_empty() {
+            let seg = bar.w / stops.len() as f32;
+            for (j, c) in stops.iter().enumerate() {
+                rect(&mut layers.overlay_bg, Rect { x: bar.x + seg * j as f32, y: bar.y, w: seg + 1.0, h: bar.h }, *c);
+            }
+        }
+        outline(&mut layers.overlay_bg, bar, mix(panel, fg, 0.2), 1.0);
+        let tx = bar.x + bar.w * tb.values[k].clamp(0.0, 1.0);
+        let knob = Rect { x: (tx - 5.0 * s).round(), y: bar.y - (4.0 * s).round(), w: (10.0 * s).round(), h: bar.h + (8.0 * s).round() };
+        rrect(&mut layers.overlay_fg, knob.inset(-1.5 * s, -1.5 * s), if active { accent } else { [0.0, 0.0, 0.0, 0.6] }, (5.0 * s).round());
+        rrect(&mut layers.overlay_fg, knob, [1.0, 1.0, 1.0, 1.0], (4.0 * s).round());
+    }
+
+    // A small sample in the theme being edited.
+    let c = |i: usize| tb.chips.get(i).copied().unwrap_or(fg);
+    let (bg, tfg, cursor, sel, _bar, acc) = (c(0), c(1), c(2), c(3), c(4), c(5));
+    let ansi = |i: usize| c(6 + i);
+    rrect(&mut layers.overlay_bg, r.preview, bg, (8.0 * s).round());
+    let px = r.preview.x + (10.0 * s).round();
+    let mut py = r.preview.y + (6.0 * s).round();
+    let cw = layout.cell_w;
+    let line = |layers: &mut Layers, cache: &mut GlyphCache, y: f32, parts: &[(&str, Rgba, bool)]| {
+        let mut x = px;
+        for (t, color, bold) in parts {
+            x += text(&mut layers.overlay_fg, cache, x, y, t, *color, *bold, r.preview.x + r.preview.w - x);
+        }
+        x
+    };
+    line(layers, cache, py, &[("~/src/app ", ansi(4), false), ("main ", ansi(5), false), ("❯ ", ansi(2), true), ("cargo test", tfg, false)]);
+    py += ch;
+    line(layers, cache, py, &[("warning", ansi(3), true), (": unused variable ", tfg, false), ("`tab`", ansi(6), false)]);
+    py += ch;
+    line(layers, cache, py, &[("error[E0425]", ansi(1), true), (": cannot find ", tfg, false), ("slot", ansi(9), false)]);
+    py += ch;
+    let x = line(layers, cache, py, &[("test result: ", tfg, false), ("ok", ansi(2), false), (". 104 passed ", tfg, false)]);
+    rect(&mut layers.overlay_bg, Rect { x, y: py, w: cw * 8.0, h: ch }, sel);
+    text(&mut layers.overlay_fg, cache, x, py, "selected", tfg, false, cw * 8.0);
+    rect(&mut layers.overlay_fg, Rect { x: x + cw * 9.0, y: py, w: cw, h: ch }, cursor);
+    let tag = Rect { x: r.preview.x + r.preview.w - cw * 9.0, y: r.preview.y + (6.0 * s).round(), w: cw * 8.0, h: ch };
+    rrect(&mut layers.overlay_bg, tag, mix(bg, acc, 0.3), (4.0 * s).round());
+    text(&mut layers.overlay_fg, cache, tag.x + cw, tag.y, "accent", acc, false, tag.w);
+
+    // Keys for whatever has focus.
+    for (i, l) in tb.hints.lines().enumerate() {
+        text(&mut layers.overlay_fg, cache, r.footer.x, r.footer.y + ch * 0.2 + ch * i as f32, l, faint, false, r.footer.w);
     }
 }
 

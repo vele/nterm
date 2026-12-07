@@ -25,6 +25,7 @@ use crate::input::{self, MouseButton as TermButton};
 use crate::commands::{Action, Command};
 use crate::copymode::{CopyMode, Motion};
 use crate::quickselect::{Mode as QuickMode, Pick, QuickSelect};
+use crate::themebuilder::{Focus as TbFocus, Input as TbInput, ThemeBuilder};
 use crate::links::{FileTarget, Link};
 use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
@@ -418,6 +419,9 @@ struct WindowState {
     closed: Vec<(usize, SavedTab)>,
     /// The last bell, for the visual flash.
     bell: Option<(PaneId, Instant)>,
+    theme_builder: Option<ThemeBuilder>,
+    /// Esc was pressed once with unsaved theme changes.
+    theme_discard_warned: bool,
 }
 
 pub struct App {
@@ -1398,9 +1402,10 @@ impl App {
             });
         }
         out.extend(crate::commands::actions());
-        for name in nterm_config::themes::NAMES {
+        for name in nterm_config::themes::all_names() {
+            let name = name.as_str();
             let current = self.config.theme.name.eq_ignore_ascii_case(name);
-            let accent = nterm_config::themes::builtin(name).map(|t| Palette::from_theme(&t).accent);
+            let accent = nterm_config::themes::load(name).map(|t| Palette::from_theme(&t).accent);
             out.push(Command { dot: accent, ..Command::new(format!("Theme: {name}"), if current { "current" } else { "" }, Action::SetTheme(name.to_string())) });
         }
         out
@@ -1457,6 +1462,219 @@ impl App {
                 }
             }
         }
+        state.window.request_redraw();
+    }
+
+    fn open_theme_builder(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        let name = self.config.theme.name.clone();
+        let mut tb = ThemeBuilder::new(&name, self.config.theme.resolve());
+        let visible = state.renderer.layout().theme_builder_rects(tb.names.len()).theme_rows.len();
+        tb.keep_visible(visible);
+        state.theme_builder = Some(tb);
+        state.theme_discard_warned = false;
+        state.commands = None;
+        state.window.request_redraw();
+    }
+
+    /// Close the builder, going back to the configured theme.
+    fn close_theme_builder(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        state.theme_builder = None;
+        state.renderer.set_theme(&self.config.theme.resolve());
+        state.window.request_redraw();
+    }
+
+    /// Save the builder's theme under `name`, and use it.
+    fn save_built_theme(&mut self, name: &str) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tb) = state.theme_builder.as_mut() else { return };
+        match nterm_config::themes::save_custom(name, &tb.theme) {
+            Ok(saved) => {
+                tb.names = nterm_config::themes::all_names();
+                tb.selected = tb.names.iter().position(|n| *n == saved).unwrap_or(0);
+                tb.base = saved.clone();
+                tb.original = tb.theme.clone();
+                tb.input = None;
+                self.config.theme.name = saved.clone();
+                if let Err(e) = Config::save_theme_name(&saved) {
+                    log::warn!("could not save the theme choice: {e:#}");
+                }
+                self.toast(format!("Saved theme {saved} and switched to it"));
+            }
+            Err(e) => self.toast(format!("Couldn't save: {e}")),
+        }
+    }
+
+    fn handle_theme_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
+        let Some(state) = self.state.as_mut() else { return };
+        let mods = state.modifiers;
+        let visible = state.theme_builder.as_ref().map_or(0, |tb| state.renderer.layout().theme_builder_rects(tb.names.len()).theme_rows.len());
+        let Some(tb) = state.theme_builder.as_mut() else { return };
+        let key = &event.logical_key;
+        let text = event.text.as_deref().filter(|t| !t.chars().any(char::is_control)).filter(|_| !mods.control_key());
+        let phys = input::physical_char(event.physical_key);
+        state.window.request_redraw();
+
+        // Typing a hex value or a name.
+        if let Some(input) = tb.input.as_mut() {
+            let buf = match input {
+                TbInput::Hex(t) | TbInput::Name(t) => t,
+            };
+            match key {
+                Key::Named(NamedKey::Escape) => tb.input = None,
+                Key::Named(NamedKey::Backspace) => {
+                    buf.pop();
+                }
+                Key::Named(NamedKey::Enter) => match tb.input.take() {
+                    Some(TbInput::Hex(t)) => {
+                        if !tb.set_hex(&t) {
+                            self.toast("That's not a color: use #rrggbb");
+                        }
+                    }
+                    Some(TbInput::Name(n)) => self.save_built_theme(&n),
+                    None => {}
+                },
+                _ if mods.control_key() && phys == Some('v') => {
+                    if let Some(t) = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+                        buf.push_str(t.lines().next().unwrap_or_default().trim());
+                    }
+                }
+                _ => {
+                    if let Some(t) = text {
+                        buf.push_str(t);
+                    }
+                }
+            }
+            return;
+        }
+
+        if mods.control_key() && phys == Some('s') {
+            tb.input = Some(TbInput::Name(tb.suggested_name()));
+            return;
+        }
+        if let Key::Named(NamedKey::Escape) = key {
+            if tb.dirty() && !state.theme_discard_warned {
+                state.theme_discard_warned = true;
+                self.toast("Unsaved changes: Esc again to discard them, Ctrl+S to save");
+                return;
+            }
+            self.close_theme_builder();
+            return;
+        }
+        if mods.control_key() && mods.shift_key() && phys == Some(',') {
+            self.close_theme_builder();
+            return;
+        }
+        if let Key::Named(NamedKey::Tab) = key {
+            tb.focus = match (tb.focus, mods.shift_key()) {
+                (TbFocus::Themes, false) | (TbFocus::Sliders, true) => TbFocus::Colors,
+                (TbFocus::Colors, false) | (TbFocus::Themes, true) => TbFocus::Sliders,
+                (TbFocus::Sliders, false) | (TbFocus::Colors, true) => TbFocus::Themes,
+            };
+            return;
+        }
+        if text == Some("#") && tb.focus != TbFocus::Themes {
+            tb.input = Some(TbInput::Hex("#".into()));
+            return;
+        }
+        let step = if mods.shift_key() { 10.0 } else { 1.0 };
+        match tb.focus {
+            TbFocus::Themes => match key {
+                Key::Named(NamedKey::ArrowUp) => tb.move_theme(-1, visible, &self.config.theme),
+                Key::Named(NamedKey::ArrowDown) => tb.move_theme(1, visible, &self.config.theme),
+                Key::Named(NamedKey::PageUp) => tb.move_theme(-(visible as isize), visible, &self.config.theme),
+                Key::Named(NamedKey::PageDown) => tb.move_theme(visible as isize, visible, &self.config.theme),
+                Key::Named(NamedKey::Enter) => {
+                    if tb.dirty() {
+                        tb.input = Some(TbInput::Name(tb.suggested_name()));
+                    } else {
+                        let name = tb.base.clone();
+                        self.close_theme_builder();
+                        self.run_action(event_loop, Action::SetTheme(name));
+                        return;
+                    }
+                }
+                _ => {}
+            },
+            TbFocus::Colors => match key {
+                Key::Named(NamedKey::ArrowLeft) => tb.move_slot(-1, 0),
+                Key::Named(NamedKey::ArrowRight) => tb.move_slot(1, 0),
+                Key::Named(NamedKey::ArrowUp) => tb.move_slot(0, -1),
+                Key::Named(NamedKey::ArrowDown) => tb.move_slot(0, 1),
+                Key::Named(NamedKey::Backspace | NamedKey::Delete) => tb.reset_slot(),
+                Key::Named(NamedKey::Enter) => tb.focus = TbFocus::Sliders,
+                _ => {}
+            },
+            TbFocus::Sliders => match key {
+                Key::Named(NamedKey::ArrowUp) => tb.channel = tb.channel.saturating_sub(1),
+                Key::Named(NamedKey::ArrowDown) => tb.channel = (tb.channel + 1).min(2),
+                Key::Named(NamedKey::ArrowLeft) => tb.adjust(tb.channel, -step * if tb.channel == 0 { 2.0 } else { 1.0 }),
+                Key::Named(NamedKey::ArrowRight) => tb.adjust(tb.channel, step * if tb.channel == 0 { 2.0 } else { 1.0 }),
+                Key::Named(NamedKey::Backspace | NamedKey::Delete) => tb.reset_slot(),
+                Key::Named(NamedKey::Enter) => tb.focus = TbFocus::Colors,
+                _ => {}
+            },
+        }
+        state.theme_discard_warned = false;
+    }
+
+    /// Clicks in the theme builder; true if the click was in its panel.
+    fn theme_builder_click(&mut self, event_loop: &ActiveEventLoop, pressed: bool) -> bool {
+        let Some(state) = self.state.as_mut() else { return false };
+        let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
+        let layout = state.renderer.layout();
+        let Some(tb) = state.theme_builder.as_mut() else { return false };
+        if !pressed {
+            return tb.dragging.take().is_some();
+        }
+        let r = layout.theme_builder_rects(tb.names.len());
+        if !r.panel.contains(x, y) {
+            return false;
+        }
+        state.window.request_redraw();
+        if let Some(i) = r.theme_rows.iter().position(|row| row.contains(x, y)) {
+            let index = tb.scroll + i;
+            let double = state.last_tab_click.is_some_and(|(t, j)| j == usize::MAX - index && t.elapsed() < Duration::from_millis(400));
+            state.last_tab_click = Some((Instant::now(), usize::MAX - index));
+            tb.focus = TbFocus::Themes;
+            if index != tb.selected {
+                tb.selected = index;
+                tb.load_selected(&self.config.theme);
+            } else if double && !tb.dirty() {
+                let name = tb.base.clone();
+                self.close_theme_builder();
+                self.run_action(event_loop, Action::SetTheme(name));
+            }
+            return true;
+        }
+        if let Some(i) = r.chips.iter().position(|c| c.contains(x, y)) {
+            tb.select_slot(i);
+            tb.focus = TbFocus::Colors;
+            return true;
+        }
+        if let Some(k) = r.sliders.iter().position(|sl| sl.contains(x, y)) {
+            tb.focus = TbFocus::Sliders;
+            tb.channel = k;
+            tb.dragging = Some(k);
+            Self::drag_theme_slider(state, x);
+        }
+        true
+    }
+
+    /// Set the dragged slider from the mouse's x.
+    fn drag_theme_slider(state: &mut WindowState, x: f32) {
+        let layout = state.renderer.layout();
+        let Some(tb) = state.theme_builder.as_mut() else { return };
+        let Some(k) = tb.dragging else { return };
+        let r = layout.theme_builder_rects(tb.names.len());
+        let sl = r.sliders[k];
+        // Matches the bar painted between the label and the value.
+        let label_w = layout.cell_w * 11.0;
+        let vw = layout.cell_w * 5.0;
+        let bar_x = sl.x + label_w;
+        let bar_w = sl.w - label_w - vw - layout.cell_w * 1.5;
+        tb.set_channel(k, (x - bar_x) / bar_w.max(1.0));
         state.window.request_redraw();
     }
 
@@ -1871,6 +2089,7 @@ impl App {
             Action::ToggleBroadcast => self.toggle_broadcast(),
             Action::RecentCommands => self.show_recent(),
             Action::SaveScrollback => self.save_scrollback(),
+            Action::ThemeBuilder => self.open_theme_builder(),
             Action::PickTabColor => {
                 state.commands = Some(PaletteState { prompt: Some(Prompt::TabColor), ..PaletteState::default() });
             }
@@ -1961,6 +2180,14 @@ impl App {
             if let Some(s) = self.state.as_ref() {
                 s.window.request_redraw();
             }
+            return;
+        }
+        if state.theme_builder.is_some() && state.commands.is_none() {
+            self.handle_theme_key(event_loop, &event);
+            return;
+        }
+        if ctrl && shift && input::physical_char(event.physical_key) == Some(',') {
+            self.open_theme_builder();
             return;
         }
         // Command palette has the keyboard while open.
@@ -2337,6 +2564,11 @@ impl App {
             self.context_menu_click(event_loop, pressed);
             return;
         }
+        // Outside the theme builder's panel, the terminal works as usual.
+        if state.theme_builder.is_some() && state.commands.is_none() && button == MouseButton::Left && self.theme_builder_click(event_loop, pressed) {
+            return;
+        }
+        let Some(state) = self.state.as_mut() else { return };
         if state.commands.is_some() || state.agents.is_some() {
             if pressed {
                 state.commands = None;
@@ -2585,6 +2817,10 @@ impl App {
             Self::scroll_to(state, slot, y);
             return;
         }
+        if state.theme_builder.as_ref().is_some_and(|tb| tb.dragging.is_some()) {
+            Self::drag_theme_slider(state, x);
+            return;
+        }
         if let Some(d) = state.drag.clone() {
             let ratio = match d.dir {
                 Dir::Right => (x - d.span.x) / d.span.w.max(1.0),
@@ -2830,8 +3066,19 @@ impl App {
             self.relayout();
             return;
         }
-        // Scroll the pane under the mouse, focused or not.
         let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
+        // Over the theme builder, the wheel scrolls its theme list.
+        let layout = state.renderer.layout();
+        if let Some(tb) = state.theme_builder.as_mut() {
+            let r = layout.theme_builder_rects(tb.names.len());
+            if r.panel.contains(x, y) {
+                let max = tb.names.len().saturating_sub(r.theme_rows.len());
+                tb.scroll = (tb.scroll as i32 - lines.signum()).clamp(0, max as i32) as usize;
+                state.window.request_redraw();
+                return;
+            }
+        }
+        // Scroll the pane under the mouse, focused or not.
         let Some(g) = Self::geom_at(state, x, y).or_else(|| Self::focused_geom(state)) else { return };
         let (col, line, _) = Self::cell_in(state, &g);
         let Some(tab) = state.tabs.get(state.active) else { return };
@@ -3011,7 +3258,11 @@ impl App {
                 _ => None,
             }
         });
-        if preview != state.theme_preview {
+        if let Some(tb) = state.theme_builder.as_ref() {
+            // The builder's theme draws everything while it's open.
+            state.renderer.set_theme(&tb.theme);
+            state.theme_preview = Some(String::new());
+        } else if preview != state.theme_preview {
             let theme = preview.as_deref().map_or_else(|| self.config.theme.resolve(), |n| self.config.theme.resolve_as(n));
             state.renderer.set_theme(&theme);
             state.theme_preview = preview;
@@ -3187,6 +3438,10 @@ impl App {
             menu,
             search,
             agents,
+            theme_builder: state.theme_builder.as_ref().map(|tb| {
+                let visible = layout.theme_builder_rects(tb.names.len()).theme_rows.len();
+                tb.view(visible, &self.config.theme.name)
+            }),
             time,
         };
         if let Err(e) = state.renderer.render(&ui) {
@@ -3203,7 +3458,7 @@ impl App {
         }
         state.next_frame = if intro.is_some() || gliding || toast.is_some() || scrollbar_fading || flashing {
             Some(Duration::from_millis(16))
-        } else if blinking || state.search.is_some() || state.commands.is_some() {
+        } else if blinking || state.search.is_some() || state.commands.is_some() || state.theme_builder.as_ref().is_some_and(|t| t.input.is_some()) {
             Some(Duration::from_millis(33))
         } else if claude_working || signals.iter().any(|p| matches!(p, Some(Progress::Indeterminate))) {
             Some(Duration::from_millis(40))
@@ -3605,6 +3860,8 @@ impl ApplicationHandler<UserEvent> for App {
             scroll_drag: None,
             closed: Vec::new(),
             bell: None,
+            theme_builder: None,
+            theme_discard_warned: false,
         });
         self.register_hotkey();
         if let Some(session) = restore {

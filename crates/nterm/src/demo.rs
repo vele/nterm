@@ -119,6 +119,7 @@ fn ui<'a>(r: &Renderer, scene: Scene<'a>) -> Ui<'a, VoidListener> {
         menu: None,
         search: scene.search,
         agents: scene.agents,
+        theme_builder: None,
         tooltip: None,
         context_menu: None,
         maximized: false,
@@ -227,6 +228,7 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
         menu: None,
         search: None,
         agents: None,
+        theme_builder: None,
         tooltip: None,
         context_menu: None,
         maximized: false,
@@ -292,6 +294,23 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
     let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks, hints: Vec::new(), copy_cursor, header, scrollbar, broadcast: false, flash: 0.0 };
     let ui = frame(&term, pane, base_status("COPY MODE  arrows/hjkl w b e · v select · V lines · y copy · Esc"));
     save(dir, "scrollback.png", &r.render_to_rgba(&ui)?)?;
+    drop(ui);
+
+    // The theme builder, tuning midnight's accent; the terminal behind it previews live.
+    let term = term_with(QUICK, l.cols, l.lines);
+    let mut tb = crate::themebuilder::ThemeBuilder::new("midnight", nterm_config::themes::builtin("midnight").unwrap_or_default());
+    tb.focus = crate::themebuilder::Focus::Sliders;
+    tb.select_slot(5);
+    tb.adjust(0, 70.0);
+    let visible = l.theme_builder_rects(tb.names.len()).theme_rows.len();
+    tb.keep_visible(visible);
+    r.set_theme(&tb.theme);
+    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 };
+    let mut ui = frame(&term, pane, base_status("THEME"));
+    ui.status.badge = None;
+    ui.theme_builder = Some(tb.view(visible, "nterm"));
+    save(dir, "themebuilder.png", &r.render_to_rgba(&ui)?)?;
+    r.set_theme(&nterm_config::Theme::default());
     Ok(())
 }
 
@@ -334,6 +353,7 @@ fn render_themes(dir: &Path) -> Result<()> {
             menu: None,
             search: None,
             agents: None,
+            theme_builder: None,
             tooltip: None,
             context_menu: None,
             maximized: false,
@@ -528,7 +548,7 @@ pub fn run(dir: &Path) -> Result<()> {
     let still = ui(&r, Scene { intro: Some(1.6), ..base(1.6) });
     save(dir, "intro-still.png", &r.render_to_rgba(&still)?)?;
     render_themes(dir)?;
-    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, links.png, quickselect.png, scrollback.png, themes.png, intro.png, intro-still.png to {}", dir.display());
+    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, links.png, quickselect.png, scrollback.png, themebuilder.png, themes.png, intro.png, intro-still.png to {}", dir.display());
     Ok(())
 }
 

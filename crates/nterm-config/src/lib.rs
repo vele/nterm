@@ -215,11 +215,11 @@ impl Default for StatusBarConfig {
     }
 }
 
-/// `[theme]`: a built-in theme by name, with any of its colors overridden.
+/// `[theme]`: a theme by name; a built-in one can have any of its colors overridden.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ThemeConfig {
-    /// One of [`themes::NAMES`].
+    /// One of [`themes::NAMES`], or a theme saved in `themes/`.
     pub name: String,
     pub foreground: Option<String>,
     pub background: Option<String>,
@@ -242,8 +242,13 @@ impl ThemeConfig {
         self.resolve_as(&self.name)
     }
 
-    /// The colors for another built-in theme, keeping this config's overrides.
+    /// The colors for another theme: a built-in one with this config's overrides, or
+    /// one of yours as it was saved.
     pub fn resolve_as(&self, name: &str) -> Theme {
+        if !themes::is_builtin(name)
+            && let Some(t) = themes::custom(name) {
+                return t;
+            }
         let mut t = themes::builtin(name).unwrap_or_default();
         let set = |dst: &mut String, src: &Option<String>| {
             if let Some(s) = src.as_ref().filter(|s| Rgb::parse(s).is_some()) {
@@ -464,7 +469,8 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 
 [theme]
 # name = "nterm"   # or midnight, ember, tokyo-night, catppuccin-mocha, dracula, gruvbox-dark, nord, solarized-light
-#                  # (Ctrl+Shift+P, "Theme" previews them). Colors below override the theme's.
+#                  # or one you saved in the theme builder (Ctrl+Shift+,), kept in themes/ next
+#                  # to this file. Colors below override a built-in theme's.
 # foreground = "#c8d0e8"
 # background = "#14161f"
 # chrome     = "#0d0f15"   # title bar and status bar
