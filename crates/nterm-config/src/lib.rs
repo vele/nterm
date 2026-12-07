@@ -108,10 +108,11 @@ pub struct FontConfig {
 impl Default for FontConfig {
     fn default() -> Self {
         Self {
-            // JetBrains Mono ships inside nterm, so the first entry always resolves.
-            family: vec!["JetBrains Mono".into(), "Cascadia Mono".into(), "Consolas".into()],
+            // Consolas, as Hyper draws it on Windows; JetBrains Mono ships inside nterm,
+            // so the list always resolves.
+            family: vec!["Consolas".into(), "JetBrains Mono".into(), "Cascadia Mono".into()],
             size: 9.0,
-            line_height: 1.3,
+            line_height: 1.2,
         }
     }
 }
@@ -138,7 +139,7 @@ pub struct WindowConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1280, height: 800, padding: 12.0, intro: true, restore_session: true, restore_claude: true, global_hotkey: "Win+`".into(), visual_bell: true }
+        Self { width: 1280, height: 800, padding: 12.0, intro: false, restore_session: true, restore_claude: true, global_hotkey: "Win+`".into(), visual_bell: true }
     }
 }
 
@@ -186,7 +187,8 @@ impl Default for LinksConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Both off by default: a plain, steady cursor like Hyper's.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CursorConfig {
     /// Blink while you type; goes solid after a few seconds idle.
@@ -195,11 +197,6 @@ pub struct CursorConfig {
     pub smooth: bool,
 }
 
-impl Default for CursorConfig {
-    fn default() -> Self {
-        Self { blink: true, smooth: true }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -423,23 +420,23 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # detect_profiles = true          # PowerShell, cmd, Git Bash and every WSL distro
 
 [font]
-# family = ["JetBrains Mono", "Cascadia Mono", "Consolas"]   # JetBrains Mono is built in
+# family = ["Consolas", "JetBrains Mono", "Cascadia Mono"]   # JetBrains Mono is built in
 # size = 9.0       # points; Ctrl+= / Ctrl+- zoom
-# line_height = 1.3
+# line_height = 1.2
 
 [window]
 # width = 1280
 # height = 800
 # padding = 12.0
-# intro = true      # logo animation at startup (any key skips it)
+# intro = false     # logo animation at startup (any key skips it)
 # restore_session = true   # reopen the last window's tabs, splits and directories
 # restore_claude = true    # ...and resume the Claude Code sessions running in them
 # global_hotkey = "Win+`"  # show / hide nterm from anywhere (Windows); "" turns it off
 # visual_bell = true       # flash the pane on the bell
 
 [cursor]
-# blink = true
-# smooth = true     # glide between positions
+# blink = false
+# smooth = false    # glide between positions
 
 [clipboard]
 # copy_on_select = false
@@ -468,7 +465,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # programs = true         # programs may notify (OSC 777;notify, OSC 9)
 
 [theme]
-# name = "nterm"   # or midnight, ember, tokyo-night, catppuccin-mocha, dracula, gruvbox-dark, nord, solarized-light
+# name = "nterm"   # or hyper, midnight, ember, tokyo-night, catppuccin-mocha, dracula, gruvbox-dark, nord, solarized-light
 #                  # or one you saved in the theme builder (Ctrl+Shift+,), kept in themes/ next
 #                  # to this file. Colors below override a built-in theme's.
 # foreground = "#c8d0e8"

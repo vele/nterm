@@ -82,6 +82,10 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     if (in.mode > 0.5) {
         return t * in.color.a;
     }
-    let a = t.a * in.color.a;
+    // Text: blending in sRGB space thins light-on-dark glyphs, so lift their coverage
+    // the way DirectWrite and Chromium do (gamma ~1.8 for white, none for black text).
+    let lum = dot(in.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let cov = pow(t.a, mix(1.0, 0.6, lum));
+    let a = cov * in.color.a;
     return vec4<f32>(in.color.rgb * a, a);
 }

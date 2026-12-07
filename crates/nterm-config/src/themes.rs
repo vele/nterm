@@ -11,6 +11,7 @@ use crate::{Config, Theme};
 /// Every built-in theme, in the order the palette lists them.
 pub const NAMES: &[&str] = &[
     "nterm",
+    "hyper",
     "midnight",
     "ember",
     "tokyo-night",
@@ -33,6 +34,15 @@ pub fn builtin(name: &str) -> Option<Theme> {
     };
     Some(match name.to_ascii_lowercase().replace([' ', '_'], "-").as_str() {
         "nterm" | "default" => Theme::default(),
+        // Hyper's stock colors: black, white text, the pink cursor and selection
+        // (rgba(248,28,229) at 0.8 and 0.3 over black).
+        "hyper" => t(
+            "#ffffff", "#000000", "#000000", "#f81ce5", "#4a0845", "#f81ce5",
+            [
+                "#000000", "#c51e14", "#1dc121", "#c7c329", "#0a2fc4", "#c839c5", "#20c5c6", "#c7c7c7",
+                "#686868", "#fd6f6b", "#67f86f", "#fffa72", "#6a76fb", "#fd7cfc", "#68fdfe", "#ffffff",
+            ],
+        ),
         // A deeper, cooler nterm with a cyan accent.
         "midnight" => t(
             "#cdd6f0", "#0b0e17", "#07090f", "#5ee1ff", "#1c2a44", "#5ee1ff",

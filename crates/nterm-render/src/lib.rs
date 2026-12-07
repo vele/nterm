@@ -103,6 +103,8 @@ impl Renderer {
             })
             .await
             .context("creating GPU device")?;
+        device.set_device_lost_callback(|reason, msg| log::error!("GPU device lost ({reason:?}): {msg}"));
+        device.on_uncaptured_error(std::sync::Arc::new(|e| log::error!("GPU error: {e}")));
 
         // Terminal colors are sRGB values; blend them as-is like other terminals do.
         let (surface, format) = match surface {
@@ -115,7 +117,13 @@ impl Renderer {
                     surface_config.format = *fmt;
                 }
                 surface_config.present_mode = wgpu::PresentMode::AutoVsync;
-                surface_config.desired_maximum_frame_latency = 1;
+                // Opaque: when the window loses focus Windows composites it instead of
+                // showing it directly, and then a non-opaque swapchain can come out black.
+                if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+                    surface_config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+                }
+                surface_config.desired_maximum_frame_latency = 2;
+                log::info!("surface: {:?} {:?} {:?}", surface_config.format, surface_config.present_mode, surface_config.alpha_mode);
                 surface.configure(&device, &surface_config);
                 let format = surface_config.format;
                 (Some((surface, surface_config)), format)
@@ -336,8 +344,16 @@ impl Renderer {
         )
     }
 
-    /// Draw `ui` to the window.
-    pub fn render<T: alacritty_terminal::event::EventListener>(&mut self, ui: &Ui<'_, T>) -> Result<()> {
+    /// Rebuild the swapchain, e.g. when the window gains or loses focus.
+    pub fn reconfigure(&mut self) {
+        if let Some((surface, config)) = &self.surface {
+            surface.configure(&self.device, config);
+        }
+    }
+
+    /// Draw `ui` to the window. Ok(false): the frame was skipped (the window is
+    /// hidden or the swapchain was rebuilt); draw again shortly.
+    pub fn render<T: alacritty_terminal::event::EventListener>(&mut self, ui: &Ui<'_, T>) -> Result<bool> {
         let Some((surface, config)) = &self.surface else {
             return Err(anyhow!("headless renderer: use render_to_rgba"));
         };
@@ -347,10 +363,14 @@ impl Renderer {
                 surface.configure(&self.device, config);
                 f
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                log::debug!("frame skipped: window occluded or GPU busy");
+                return Ok(false);
+            }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                log::info!("swapchain outdated or lost; rebuilding it");
                 surface.configure(&self.device, config);
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Validation => return Err(anyhow!("surface validation error")),
         };
@@ -358,7 +378,7 @@ impl Renderer {
         let encoder = self.draw(ui, &view);
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
-        Ok(())
+        Ok(true)
     }
 
     /// Draw `ui` offscreen and return the pixels as tightly packed RGBA rows.

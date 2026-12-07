@@ -26,7 +26,7 @@ so you can search back through days of output.
   closes one, Alt+arrows move between them, and dividers drag. Run Claude in one pane and
   your tests in another.
 - **Command palette.** Ctrl+Shift+P: every action, profile and open tab, fuzzy-matched.
-- **Themes, and a theme builder.** Nine built in, from nterm's own to Catppuccin, Dracula,
+- **Themes, and a theme builder.** Ten built in, from nterm's own and Hyper's to Catppuccin, Dracula,
   Gruvbox, Nord and Solarized Light. Ctrl+Shift+, opens the theme builder: step through
   the themes and the whole window previews each one, then change any of its 22 colors
   with hue, saturation and lightness sliders (or a hex value) and save it as your own.
@@ -107,6 +107,7 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 |---|---|
 | Ctrl+Shift+T | New tab (default profile) |
 | Ctrl+Shift+P | Command palette: actions, profiles, tabs |
+| Shift+Insert / Ctrl+Insert | Paste / copy. A screenshot on the clipboard is saved as a PNG and its path pasted, so Claude Code attaches it |
 | Ctrl+Shift+, | Theme builder: switch themes, edit colors, save your own |
 | The ⌄ button | Profile menu: PowerShell, cmd, Git Bash, every WSL distro |
 | Ctrl+Shift+W | Close the pane (the tab, if it's the last one) |
@@ -249,8 +250,8 @@ does it (your own prompt, oh-my-posh included, still shows).
 ## Config
 
 `%APPDATA%\nterm\config.toml`, created on first run with every option commented out.
-Changes apply as soon as you save. You can set fonts (JetBrains Mono is bundled, 9 pt by
-default; Ctrl+= / Ctrl+- zoom), the
+Changes apply as soon as you save. You can set fonts (Consolas at 9 pt by default, as
+in Hyper; JetBrains Mono is bundled as the fallback; Ctrl+= / Ctrl+- zoom), the
 theme, padding, the status bar, history retention, the cursor (`blink`, `smooth`), the
 startup animation (`window.intro = false` turns it off), and extra `[[profiles]]`.
 Themes you save in the theme builder go to `themes/<name>.toml` next to `config.toml`;

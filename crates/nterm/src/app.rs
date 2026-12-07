@@ -18,7 +18,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, UserAttentionType, Window, WindowId};
 
 use crate::input::{self, MouseButton as TermButton};
@@ -1211,10 +1211,12 @@ impl App {
 
     // --- Input ---
 
-    /// Paste the clipboard's text; false if it holds none.
+    /// Paste the clipboard's text, or a screenshot as a file; false if it holds neither.
     fn paste(&mut self) -> bool {
         let Some(state) = self.state.as_mut() else { return false };
-        let Some(text) = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()).filter(|t| !t.is_empty()) else { return false };
+        let Some(text) = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()).filter(|t| !t.is_empty()) else {
+            return self.paste_image();
+        };
         // A single line with a trailing newline would run straight away.
         let trimmed = text.trim_end_matches(['\r', '\n']);
         let text = if self.config.clipboard.trim_paste && !trimmed.contains('\n') { trimmed.to_string() } else { text };
@@ -1226,6 +1228,34 @@ impl App {
             return true;
         }
         self.paste_text(&text);
+        true
+    }
+
+    /// A screenshot on the clipboard: save it as a PNG and paste its path, the way
+    /// the pane's shell spells it. Claude Code attaches a pasted image path as an image.
+    fn paste_image(&mut self) -> bool {
+        let Some(state) = self.state.as_mut() else { return false };
+        let Some(img) = state.clipboard.as_mut().and_then(|cb| cb.get_image().ok()) else { return false };
+        let Some(kind) = state.tabs.get(state.active).map(|t| t.pane().profile.kind) else { return false };
+        let dir = std::env::temp_dir().join("nterm-paste");
+        let name = format!("screenshot-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        let path = dir.join(&name);
+        let saved = std::fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|()| {
+            let file = std::fs::File::create(&path)?;
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.width as u32, img.height as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()?.write_image_data(&img.bytes)?;
+            Ok(())
+        });
+        if let Err(e) = saved {
+            log::warn!("saving the pasted image: {e:#}");
+            self.toast(format!("Couldn't save the screenshot: {e}"));
+            return true;
+        }
+        let text = format!("{} ", input::dropped_path(kind, &path.to_string_lossy()));
+        self.paste_text(&text);
+        self.toast(format!("Pasted the screenshot as {name} ({}×{})", img.width, img.height));
         true
     }
 
@@ -2445,6 +2475,18 @@ impl App {
                     self.select_tab(d as usize - 1);
                     return;
                 }
+        // Shift+Insert pastes and Ctrl+Insert copies (CUA keys), matched on the physical
+        // key so NumLock and layouts don't matter.
+        if event.physical_key == PhysicalKey::Code(KeyCode::Insert) || event.logical_key == Key::Named(NamedKey::Insert) {
+            if shift && !ctrl && !alt {
+                self.paste();
+                return;
+            }
+            if ctrl && !shift && !alt {
+                self.copy();
+                return;
+            }
+        }
         let Some(state) = self.state.as_mut() else { return };
         if shift && !ctrl {
             match &event.logical_key {
@@ -2460,10 +2502,6 @@ impl App {
                         t.pane().scroll(Scroll::PageDown);
                     }
                     state.window.request_redraw();
-                    return;
-                }
-                Key::Named(NamedKey::Insert) => {
-                    self.paste();
                     return;
                 }
                 _ => {}
@@ -2982,7 +3020,7 @@ impl App {
     fn open_context_menu(&mut self, x: f32, y: f32) {
         let Some(state) = self.state.as_mut() else { return };
         let has_selection = state.tabs.get(state.active).is_some_and(|t| t.pane().term.lock().selection.as_ref().is_some_and(|s| !s.is_empty()));
-        let has_text = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()).is_some_and(|t| !t.is_empty());
+        let has_text = state.clipboard.as_mut().is_some_and(|cb| cb.get_text().is_ok_and(|t| !t.is_empty()) || cb.get_image().is_ok());
         let file_paths = self.config.links.file_paths;
         let link = Self::link_under_mouse(state, file_paths);
         let mut items: Vec<(String, String, Option<Action>)> = Vec::new();
@@ -3503,9 +3541,13 @@ impl App {
             }),
             time,
         };
-        if let Err(e) = state.renderer.render(&ui) {
-            log::error!("render: {e:#}");
-        }
+        let presented = match state.renderer.render(&ui) {
+            Ok(p) => p,
+            Err(e) => {
+                log::error!("render: {e:#}");
+                false
+            }
+        };
         drop(ui);
         drop(guards);
 
@@ -3524,6 +3566,11 @@ impl App {
         } else {
             None
         };
+        // A skipped frame would leave stale (or black) pixels: try again soon.
+        if !presented {
+            let retry = Duration::from_millis(100);
+            state.next_frame = Some(state.next_frame.map_or(retry, |n| n.min(retry)));
+        }
         // Come back when the link preview is due.
         if let Some(wait) = tip_wait.filter(|w| !w.is_zero()) {
             let wait = wait + Duration::from_millis(5);
@@ -3988,7 +4035,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 if let Some(state) = self.state.as_mut() {
+                    log::debug!("focus: {focused}");
                     state.focused = focused;
+                    // Windows switches between showing the swapchain directly and
+                    // compositing it on focus changes; a fresh swapchain avoids black frames.
+                    state.renderer.reconfigure();
                     if focused {
                         state.window.request_user_attention(None);
                     }
