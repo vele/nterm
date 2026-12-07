@@ -1930,8 +1930,9 @@ impl App {
             return false;
         };
         let mods = state.modifiers;
+        let paste = mods.control_key() && input::physical_char(event.physical_key) == Some('v');
         // Ctrl+Shift shortcuts (panels, tabs, splits) still work while typing.
-        if mods.control_key() && mods.shift_key() {
+        if mods.control_key() && mods.shift_key() && !paste {
             return false;
         }
         let draft = self.tg_drafts.entry(key).or_default();
@@ -2839,7 +2840,70 @@ impl App {
         }
     }
 
+    /// On macOS, Cmd+key and Cmd+Shift+key do what Ctrl+Shift+key does (Cmd+Shift+P
+    /// opens the palette, Cmd+C/V copy and paste, Cmd+T/W/D tabs and splits), plus
+    /// the Mac's own Cmd+1–9, Cmd+=/−/0, Cmd+K and Cmd+Shift+[ / ]. A Cmd key nterm
+    /// doesn't use never reaches the shell.
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) {
+        let cmd = cfg!(target_os = "macos") && self.state.as_ref().is_some_and(|s| s.modifiers.super_key());
+        if !cmd || event.state != ElementState::Pressed {
+            return self.handle_key_inner(event_loop, event, cmd);
+        }
+        if self.mac_shortcut(event_loop, &event) {
+            return;
+        }
+        let Some(state) = self.state.as_mut() else { return };
+        let saved = state.modifiers;
+        state.modifiers = cmd_as_ctrl_shift(saved);
+        self.handle_key_inner(event_loop, event, true);
+        if let Some(state) = self.state.as_mut() {
+            state.modifiers = saved;
+        }
+    }
+
+    /// The Mac's own Cmd shortcuts; true if `event` was one.
+    fn mac_shortcut(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
+        let Some(state) = self.state.as_mut() else { return false };
+        // Typing in a prompt or the chat box: those handle Cmd+V and friends.
+        if state.commands.is_some() || state.side.as_ref().is_some_and(|s| s.typing) {
+            return false;
+        }
+        let shift = state.modifiers.shift_key();
+        let n = state.tabs.len().max(1);
+        match (input::physical_char(event.physical_key), shift) {
+            (Some(d @ '1'..='9'), false) => {
+                let i = d as usize - '1' as usize;
+                if i < state.tabs.len() {
+                    self.select_tab(i);
+                }
+            }
+            (Some('=' | '+'), _) => {
+                state.renderer.zoom(1.0, self.config.font.size);
+                self.relayout();
+            }
+            (Some('-'), false) => {
+                state.renderer.zoom(-1.0, self.config.font.size);
+                self.relayout();
+            }
+            (Some('0'), false) => {
+                state.renderer.zoom(0.0, self.config.font.size);
+                self.relayout();
+            }
+            (Some('['), true) => {
+                let i = (state.active + n - 1) % n;
+                self.select_tab(i);
+            }
+            (Some(']'), true) => {
+                let i = (state.active + 1) % n;
+                self.select_tab(i);
+            }
+            (Some('k'), false) => self.run_action(event_loop, Action::ClearScrollback),
+            _ => return false,
+        }
+        true
+    }
+
+    fn handle_key_inner(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent, cmd: bool) {
         if event.state != ElementState::Pressed {
             self.key_release(&event);
             return;
@@ -3175,6 +3239,10 @@ impl App {
             }
             return;
         }
+        // Cmd combinations are nterm's, never the shell's.
+        if cmd {
+            return;
+        }
         let mode = *tab.pane().term.lock().mode();
         let kind = if event.repeat { input::KeyKind::Repeat } else { input::KeyKind::Press };
         if let Some(bytes) = input::encode_key_event(&event.logical_key, key_char, event.text.as_deref(), mods, mode, kind) {
@@ -3199,6 +3267,9 @@ impl App {
     /// Key releases, for programs that asked for them (kitty keyboard protocol).
     fn key_release(&mut self, event: &KeyEvent) {
         let Some(state) = self.state.as_ref() else { return };
+        if cfg!(target_os = "macos") && state.modifiers.super_key() {
+            return;
+        }
         let busy = state.commands.is_some() || state.search.is_some() || state.menu.is_some() || state.agents.is_some() || state.context.is_some() || state.quick.is_some() || state.copy_mode.is_some();
         let Some(tab) = state.tabs.get(state.active).filter(|_| !busy) else { return };
         let mode = *tab.pane().term.lock().mode();
@@ -4415,6 +4486,18 @@ fn posix_paths(p: &Profile) -> bool {
 /// Where a pane is working and in which WSL distro: Claude Code's directory while
 /// it runs there (it knows its distro even inside a PowerShell tab), else the
 /// shell's. A Linux path with no known distro belongs to the default one.
+/// macOS: Cmd counts as Ctrl too, so Cmd+click opens links and Cmd+wheel zooms.
+/// Elsewhere the modifiers are as they are.
+fn cmd_as_ctrl(m: ModifiersState) -> ModifiersState {
+    if cfg!(target_os = "macos") && m.super_key() { m | ModifiersState::CONTROL } else { m }
+}
+
+/// The modifiers a Cmd key is handled with: Ctrl+Shift, so Cmd+X and Cmd+Shift+X
+/// both do what Ctrl+Shift+X does.
+fn cmd_as_ctrl_shift(m: ModifiersState) -> ModifiersState {
+    m | ModifiersState::CONTROL | ModifiersState::SHIFT
+}
+
 fn pane_dir(slot: &Slot, default_distro: Option<&str>) -> Option<(String, Option<String>)> {
     let claude = slot.claude.as_ref().filter(|c| c.status != nterm_claude::Status::Ended);
     let (cwd, distro) = match claude.and_then(|c| Some((c.cwd.clone()?, c.wsl_distro.clone()))) {
@@ -4824,7 +4907,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 if let Some(state) = self.state.as_mut() {
-                    state.modifiers = mods.state();
+                    state.modifiers = cmd_as_ctrl(mods.state());
                     Self::update_link(state, self.config.links.file_paths);
                 }
             }

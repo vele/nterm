@@ -201,7 +201,7 @@ pub fn run_installer(uninstall: bool, distros: &[String]) -> String {
     for dir in dirs.iter().filter(|d| d.exists) {
         any = true;
         let place = match &dir.location {
-            nterm_claude::install::ClaudeDirLocation::Windows => "Windows".to_string(),
+            nterm_claude::install::ClaudeDirLocation::Local => if cfg!(windows) { "Windows" } else { "This computer" }.to_string(),
             nterm_claude::install::ClaudeDirLocation::Wsl { distro, user } => format!("WSL {distro} ({user})"),
         };
         if uninstall {
@@ -218,7 +218,7 @@ pub fn run_installer(uninstall: bool, distros: &[String]) -> String {
         }
         // Claude Code on Windows may have no `sh`: use nterm itself as the hook there.
         let native_hook = match dir.location {
-            nterm_claude::install::ClaudeDirLocation::Windows if cfg!(windows) => std::env::current_exe().ok(),
+            nterm_claude::install::ClaudeDirLocation::Local if cfg!(windows) => std::env::current_exe().ok(),
             _ => None,
         };
         let options = nterm_claude::install::InstallOptions { native_hook, ..Default::default() };
@@ -254,7 +254,8 @@ pub fn run_installer(uninstall: bool, distros: &[String]) -> String {
         }
     }
     if !any {
-        out.push_str("No Claude Code config found (looked for %USERPROFILE%\\.claude and ~/.claude in each WSL distro).\n");
+        let looked = if cfg!(windows) { "%USERPROFILE%\\.claude and ~/.claude in each WSL distro" } else { "~/.claude, or $CLAUDE_CONFIG_DIR" };
+        out.push_str(&format!("No Claude Code config found (looked for {looked}). Run claude once first.\n"));
     }
     out
 }

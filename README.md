@@ -136,6 +136,11 @@ nterm -p PowerShell -p Ubuntu   # two tabs
 nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 ```
 
+On macOS, Cmd works for all of these: Cmd+key and Cmd+Shift+key do what Ctrl+Shift+key
+does (Cmd+Shift+P or Cmd+P for the palette, Cmd+C / Cmd+V, Cmd+T, Cmd+W, Cmd+D), Cmd+click
+opens links, and the Mac's own Cmd+1–9, Cmd+= / Cmd+− / Cmd+0, Cmd+K (clear) and
+Cmd+Shift+[ / ] switch tabs, zoom and clear. Ctrl stays the terminal's Ctrl.
+
 | Keys | Action |
 |---|---|
 | Ctrl+Shift+T | New tab (default profile) |
@@ -239,8 +244,9 @@ recorded in their final state.
 ### Claude Code
 
 Run `nterm --install-claude-hooks` once (or pick "Install Claude Code hooks" in the
-command palette). It adds a small hook to `~/.claude/settings.json`, on Windows and in
-each WSL distro, backing the file up first and keeping your own hooks. If you already
+command palette). It adds a small hook to `~/.claude/settings.json` (or
+`$CLAUDE_CONFIG_DIR`) on macOS, Linux and Windows, and in each WSL distro, backing the
+file up first and keeping your own hooks. If you already
 have a status line, nterm's runs in front of it and then shows yours unchanged (that's
 where cost and context % come from). `--uninstall-claude-hooks` puts everything back.
 

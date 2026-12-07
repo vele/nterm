@@ -578,8 +578,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Where a candidate Claude Code settings directory lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeDirLocation {
-    /// `%USERPROFILE%\.claude`, for Claude Code on Windows.
-    Windows,
+    /// This machine's own: `~/.claude` (`%USERPROFILE%\.claude` on Windows), or
+    /// `$CLAUDE_CONFIG_DIR`.
+    Local,
     /// A user's `~/.claude` inside a WSL distro.
     Wsl { distro: String, user: String },
 }
@@ -593,14 +594,23 @@ pub struct ClaudeDir {
     pub exists: bool,
 }
 
-/// The Claude Code settings directories on a Windows host:
-/// `%USERPROFILE%\.claude` (always listed, with `exists` telling whether it's
-/// there) and, for each WSL distro named, every
+/// The Claude Code settings directories: this machine's own (always listed,
+/// with `exists` telling whether it's there): `$CLAUDE_CONFIG_DIR`, else
+/// `~/.claude` (`%USERPROFILE%\.claude` on Windows, `$HOME/.claude` on macOS
+/// and Linux); and on a Windows host, for each WSL distro named, every
 /// `\\wsl.localhost\<distro>\home\<user>\.claude` (and `\root\.claude`) that
 /// exists. Listing a distro's files starts it if it isn't running.
 pub fn candidate_claude_dirs(distros: &[&str]) -> Vec<ClaudeDir> {
-    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    candidate_claude_dirs_in(profile.as_deref(), distros, wsl_distro_root)
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    let mut dirs = candidate_claude_dirs_in(home.as_deref(), distros, wsl_distro_root);
+    // Claude Code's own setting for where its config lives.
+    if let Some(own) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)
+        && let Some(local) = dirs.iter_mut().find(|d| d.location == ClaudeDirLocation::Local)
+    {
+        local.exists = own.is_dir();
+        local.path = own;
+    }
+    dirs
 }
 
 /// [`candidate_claude_dirs`] with the profile directory and the way to reach
@@ -616,7 +626,7 @@ pub fn candidate_claude_dirs_in(
         dirs.push(ClaudeDir {
             exists: path.is_dir(),
             path,
-            location: ClaudeDirLocation::Windows,
+            location: ClaudeDirLocation::Local,
         });
     }
     for &distro in distros {
@@ -892,7 +902,7 @@ mod tests {
         let dirs =
             candidate_claude_dirs_in(Some(&profile), &["Ubuntu", "Missing"], |d| tmp.0.join(d));
         assert_eq!(dirs.len(), 3);
-        assert_eq!(dirs[0].location, ClaudeDirLocation::Windows);
+        assert_eq!(dirs[0].location, ClaudeDirLocation::Local);
         assert!(!dirs[0].exists);
         assert_eq!(dirs[1].path, ubuntu.join("home/someone/.claude"));
         assert_eq!(
