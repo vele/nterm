@@ -3,12 +3,16 @@
 //! [`ActionsWatcher`] polls the repositories it's given on one background
 //! thread, and only while the panel is showing: every 15 seconds while
 //! something runs, every minute otherwise. Deployment states that can't change
-//! any more are remembered, so a quiet repository costs two requests a minute.
+//! any more are remembered, and unchanged lists come back as free 304s.
+//!
+//! Besides the repositories it's given, it can list every repository the
+//! token sees that was pushed to lately ([`ActionsWatcher::set_discover`]) and
+//! show those that have workflow runs or deployments.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -19,6 +23,12 @@ const BUSY_EVERY: Duration = Duration::from_secs(15);
 const QUIET_EVERY: Duration = Duration::from_secs(60);
 const RUNS: usize = 8;
 const DEPLOYMENTS: usize = 4;
+/// How often to list the token's repositories again.
+const DISCOVER_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Repositories pushed to longer ago than this aren't listed.
+const DISCOVER_WITHIN: Duration = Duration::from_secs(30 * 24 * 3600);
+/// At most this many listed repositories, most recently pushed first.
+const DISCOVER_MAX: usize = 15;
 
 /// One workflow run.
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +114,8 @@ pub struct RepoActions {
     pub deployments: Vec<Deployment>,
     pub error: Option<String>,
     pub fetched_at: Option<SystemTime>,
+    /// Found by listing the token's repositories, not open in a pane or configured.
+    pub discovered: bool,
 }
 
 impl RepoActions {
@@ -115,11 +127,37 @@ impl RepoActions {
 #[derive(Default)]
 struct State {
     repos: Vec<GitHubRepo>,
+    /// List the token's repositories too.
+    discover: bool,
+    /// What that listing found, minus `repos`.
+    discovered: Vec<GitHubRepo>,
+    /// Why listing failed.
+    discover_error: Option<String>,
     active: bool,
     data: Vec<RepoActions>,
     busy: bool,
     /// The outcome of the last re-run or cancel.
     note: Option<String>,
+}
+
+impl State {
+    /// Every repository to poll, in the order the panel shows them.
+    fn order(&self) -> Vec<GitHubRepo> {
+        let mut out = self.repos.clone();
+        if self.discover {
+            out.extend(self.discovered.iter().filter(|r| !self.repos.contains(r)).cloned());
+        }
+        out
+    }
+
+    fn reorder(&mut self) {
+        let order = self.order();
+        self.data.retain(|d| order.contains(&d.repo));
+        self.data.sort_by_key(|d| order.iter().position(|r| *r == d.repo));
+        for d in &mut self.data {
+            d.discovered = !self.repos.contains(&d.repo);
+        }
+    }
 }
 
 enum Msg {
@@ -138,6 +176,10 @@ pub struct Snapshot {
     pub repos: Vec<RepoActions>,
     pub busy: bool,
     pub note: Option<String>,
+    /// Listing the token's repositories is on.
+    pub discover: bool,
+    /// Why listing them failed.
+    pub discover_error: Option<String>,
 }
 
 impl ActionsWatcher {
@@ -153,9 +195,20 @@ impl ActionsWatcher {
     pub fn set_repos(&self, repos: Vec<GitHubRepo>) {
         let Ok(mut s) = self.state.lock() else { return };
         if s.repos != repos {
-            s.data.retain(|d| repos.contains(&d.repo));
-            s.data.sort_by_key(|d| repos.iter().position(|r| *r == d.repo));
             s.repos = repos;
+            s.reorder();
+            if s.active {
+                let _ = self.tx.send(Msg::Refresh);
+            }
+        }
+    }
+
+    /// Also show the token's recently pushed repositories that use Actions.
+    pub fn set_discover(&self, discover: bool) {
+        let Ok(mut s) = self.state.lock() else { return };
+        if s.discover != discover {
+            s.discover = discover;
+            s.reorder();
             if s.active {
                 let _ = self.tx.send(Msg::Refresh);
             }
@@ -187,8 +240,14 @@ impl ActionsWatcher {
 
     pub fn get(&self) -> Snapshot {
         match self.state.lock() {
-            Ok(s) => Snapshot { repos: s.data.clone(), busy: s.busy, note: s.note.clone() },
-            Err(_) => Snapshot { repos: Vec::new(), busy: false, note: None },
+            Ok(s) => Snapshot {
+                repos: s.data.clone(),
+                busy: s.busy,
+                note: s.note.clone(),
+                discover: s.discover,
+                discover_error: s.discover_error.clone().filter(|_| s.discover),
+            },
+            Err(_) => Snapshot { repos: Vec::new(), busy: false, note: None, discover: false, discover_error: None },
         }
     }
 }
@@ -197,6 +256,7 @@ fn poll(state: &Mutex<State>, rx: &Receiver<Msg>, notify: impl Fn()) {
     let mut client = GitHubClient::new();
     let mut settled: HashMap<u64, (String, Option<String>)> = HashMap::new();
     let mut wait = QUIET_EVERY;
+    let mut discovered_at: Option<Instant> = None;
     loop {
         let msg = match rx.recv_timeout(wait) {
             Ok(m) => Some(m),
@@ -216,8 +276,8 @@ fn poll(state: &Mutex<State>, rx: &Receiver<Msg>, notify: impl Fn()) {
             }
             Some(Msg::Refresh) | None => {}
         }
-        let repos = match state.lock() {
-            Ok(s) if s.active => s.repos.clone(),
+        let discover = match state.lock() {
+            Ok(s) if s.active => s.discover,
             _ => {
                 wait = Duration::from_secs(3600);
                 continue;
@@ -227,12 +287,32 @@ fn poll(state: &Mutex<State>, rx: &Receiver<Msg>, notify: impl Fn()) {
             s.busy = true;
         }
         notify();
+        if discover && discovered_at.is_none_or(|at| at.elapsed() >= DISCOVER_EVERY) {
+            let found = discover_repos(&mut client);
+            if let Ok(mut s) = state.lock() {
+                match found {
+                    Ok(repos) => {
+                        s.discovered = repos;
+                        s.discover_error = None;
+                        discovered_at = Some(Instant::now());
+                    }
+                    // Try again next round, keeping what we had.
+                    Err(e) => s.discover_error = Some(e),
+                }
+                s.reorder();
+            }
+        }
+        let repos = match state.lock() {
+            Ok(s) => s.order(),
+            Err(_) => return,
+        };
         let mut any_active = false;
         for repo in repos {
-            let fetched = fetch(&mut client, &repo, &mut settled);
+            let mut fetched = fetch(&mut client, &repo, &mut settled);
             any_active |= fetched.runs.iter().any(|r| r.state.active()) || fetched.deployments.iter().any(|d| !settles(&d.state));
             if let Ok(mut s) = state.lock() {
-                let order: Vec<GitHubRepo> = s.repos.clone();
+                let order = s.order();
+                fetched.discovered = !s.repos.contains(&repo);
                 match s.data.iter_mut().find(|d| d.repo == repo) {
                     // Keep showing what we had when a refresh fails.
                     Some(d) if fetched.error.is_some() => d.error = fetched.error,
@@ -264,9 +344,39 @@ fn settles(state: &str) -> bool {
     matches!(state, "success" | "failure" | "error" | "inactive")
 }
 
+/// The token's repositories pushed to within [`DISCOVER_WITHIN`], newest first.
+fn discover_repos(client: &mut GitHubClient) -> Result<Vec<GitHubRepo>, String> {
+    if !client.has_token() {
+        return Err("Set GITHUB_TOKEN or run `gh auth login` to list all your repositories".into());
+    }
+    let page: Vec<RawRepo> = client
+        .get("/user/repos?sort=pushed&direction=desc&per_page=50&affiliation=owner,collaborator,organization_member")
+        .map_err(|e| e.to_string())?;
+    Ok(recent(page, SystemTime::now()))
+}
+
+fn recent(page: Vec<RawRepo>, now: SystemTime) -> Vec<GitHubRepo> {
+    page.into_iter()
+        .filter(|r| !r.archived && !r.disabled)
+        .filter(|r| r.pushed_at.as_deref().and_then(parse_time).and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age <= DISCOVER_WITHIN))
+        .take(DISCOVER_MAX)
+        .map(|r| GitHubRepo { owner: r.owner.login, repo: r.name })
+        .collect()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawRepo {
+    name: String,
+    owner: Login,
+    archived: bool,
+    disabled: bool,
+    pushed_at: Option<String>,
+}
+
 fn fetch(client: &mut GitHubClient, repo: &GitHubRepo, settled: &mut HashMap<u64, (String, Option<String>)>) -> RepoActions {
     let base = format!("/repos/{}/{}", repo.owner, repo.repo);
-    let mut out = RepoActions { repo: repo.clone(), runs: Vec::new(), deployments: Vec::new(), error: None, fetched_at: Some(SystemTime::now()) };
+    let mut out = RepoActions { repo: repo.clone(), runs: Vec::new(), deployments: Vec::new(), error: None, fetched_at: Some(SystemTime::now()), discovered: false };
     match client.get::<RunsPage>(&format!("{base}/actions/runs?per_page={RUNS}")) {
         Ok(page) => out.runs = page.workflow_runs.into_iter().map(Run::from).collect(),
         Err(e) => {
@@ -450,6 +560,39 @@ mod tests {
         }
         println!("{} deployments", got.deployments.len());
         assert!(!got.runs.is_empty());
+    }
+
+    /// cargo test -p nterm-git live_discover -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_discover() {
+        let mut client = GitHubClient::new();
+        let repos = discover_repos(&mut client).unwrap();
+        let mut settled = HashMap::new();
+        for repo in &repos {
+            let got = fetch(&mut client, repo, &mut settled);
+            println!("{}/{}: {} runs, {} deployments, {:?}", repo.owner, repo.repo, got.runs.len(), got.deployments.len(), got.error);
+        }
+        // Again: unchanged lists come back from the ETag cache.
+        let t = std::time::Instant::now();
+        for repo in &repos {
+            assert_eq!(fetch(&mut client, repo, &mut settled).error, None);
+        }
+        println!("second pass {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn recent_repos() {
+        let page: Vec<RawRepo> = serde_json::from_str(
+            r#"[{"name":"a","owner":{"login":"o"},"archived":false,"pushed_at":"2026-12-07T10:00:00Z"},
+            {"name":"old","owner":{"login":"o"},"archived":false,"pushed_at":"2026-01-01T00:00:00Z"},
+            {"name":"gone","owner":{"login":"o"},"archived":true,"pushed_at":"2026-12-07T10:00:00Z"},
+            {"name":"b","owner":{"login":"org"},"pushed_at":"2026-12-01T10:00:00Z"}]"#,
+        )
+        .unwrap();
+        let now = parse_time("2026-12-07T12:00:00Z").unwrap();
+        let got: Vec<String> = recent(page, now).into_iter().map(|r| format!("{}/{}", r.owner, r.repo)).collect();
+        assert_eq!(got, ["o/a", "org/b"]);
     }
 
     #[test]

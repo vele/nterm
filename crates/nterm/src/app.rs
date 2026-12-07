@@ -1643,6 +1643,7 @@ impl App {
                 SideTab::Git => self.refresh_git_panel(true),
                 SideTab::Ci => {
                     self.actions.set_repos(self.ci_repos());
+                    self.actions.set_discover(self.config.panels.ci_all_repos);
                     self.actions.set_active(true);
                 }
                 SideTab::A32 => self.a32.set_active(true),
@@ -1819,7 +1820,10 @@ impl App {
                     .collect();
                 crate::sidepanel::agents(palette, &self.usage.get(), &rows, SystemTime::now())
             }
-            SideTab::Ci => crate::sidepanel::ci(palette, &self.actions.get(), SystemTime::now()),
+            SideTab::Ci => {
+                let here = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
+                crate::sidepanel::ci(palette, &self.actions.get(), here.as_ref(), SystemTime::now())
+            }
             SideTab::A32 => crate::sidepanel::a32(palette, &self.a32.get(), SystemTime::now()),
             SideTab::Vault => crate::sidepanel::vault(palette, &self.secrets.get()),
             SideTab::Chat => crate::sidepanel::telegram(palette, &self.telegram.get(), self.config.window.side_panel_width.clamp(30, 120).saturating_sub(2)),
@@ -3893,6 +3897,7 @@ impl App {
         }
         if side_tab == Some(SideTab::Ci) {
             self.actions.set_repos(self.ci_repos());
+            self.actions.set_discover(self.config.panels.ci_all_repos);
         }
         self.actions.set_active(side_tab == Some(SideTab::Ci));
         self.a32.set_active(side_tab == Some(SideTab::A32));

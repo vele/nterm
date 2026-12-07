@@ -391,8 +391,10 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
     c
 }
 
-/// GitHub Actions runs and deployments of `actions.repos`.
-pub fn ci(p: &Palette, actions: &Actions, now: SystemTime) -> Content {
+/// GitHub Actions runs and deployments of `actions.repos`, led by the focused
+/// pane's repository (`here`, None when it isn't in one): its branch, pull
+/// request, checks and the runs on that branch.
+pub fn ci(p: &Palette, actions: &Actions, here: Option<&nterm_git::RepoStatus>, now: SystemTime) -> Content {
     let fg = p.foreground;
     let muted = mix(p.chrome, fg, 0.5);
     let (green, red, yellow) = (p.colors[2], p.colors[1], p.colors[3]);
@@ -408,12 +410,82 @@ pub fn ci(p: &Palette, actions: &Actions, now: SystemTime) -> Content {
     };
     let took = |from: Option<SystemTime>, to: SystemTime| from.and_then(|f| to.duration_since(f).ok()).map(ago);
 
-    if actions.repos.is_empty() {
-        c.push(SideItem::Section("CI / CD".into()), None);
+    // The focused split first: what it's on and how that branch is doing.
+    c.push(SideItem::Section("THIS PANE".into()), None);
+    match here {
+        None => c.line(0, vec![s("Not in a git repository.", muted)], None),
+        Some(here) => {
+            let branch = match &here.head {
+                nterm_git::Head::Branch(b) => Some(b.as_str()),
+                nterm_git::Head::Detached(_) => None,
+            };
+            let home = here.remote.as_ref().map(|r| match branch {
+                Some(br) => format!("https://github.com/{}/{}/actions?query=branch%3A{}", r.owner, r.repo, br),
+                None => format!("https://github.com/{}/{}/actions", r.owner, r.repo),
+            });
+            let mut spans = vec![b(here.name.clone(), fg), s(format!("  {}", here.head.label()), p.accent)];
+            match &here.remote {
+                Some(r) => spans.push(s(format!("  {}/{}", r.owner, r.repo), muted)),
+                None => spans.push(s("  not on GitHub", muted)),
+            }
+            c.line(0, spans, home.clone().map(Do::OpenUrl));
+            if let Some(pr) = &here.pr {
+                let draft = if pr.draft { " (draft)" } else { "" };
+                c.line(2, vec![s(format!("#{}{draft} ", pr.number), p.accent), s(pr.title.clone(), fg)], Some(Do::OpenUrl(pr.url.clone())));
+            }
+            if let Some(ch) = &here.checks {
+                let mut parts: Vec<(String, Rgba)> = Vec::new();
+                if ch.failed > 0 {
+                    parts.push((format!("✕ {} failed", ch.failed), red));
+                }
+                if ch.pending > 0 {
+                    parts.push((format!("● {} running", ch.pending), yellow));
+                }
+                if ch.passed > 0 {
+                    parts.push((format!("✓ {} passed", ch.passed), green));
+                }
+                if !parts.is_empty() {
+                    let mut spans = Vec::new();
+                    for (i, (t, col)) in parts.into_iter().enumerate() {
+                        spans.push(s(if i == 0 { t } else { format!(" · {t}") }, col));
+                    }
+                    let open = here.pr.as_ref().map(|pr| format!("{}/checks", pr.url)).or(home.clone());
+                    c.line(2, spans, open.map(Do::OpenUrl));
+                }
+            }
+            if let (Some(remote), Some(br)) = (&here.remote, branch) {
+                let runs: Vec<_> = actions.repos.iter().filter(|r| r.repo == *remote).flat_map(|r| r.runs.iter()).filter(|r| r.branch == br).take(3).collect();
+                if runs.is_empty() && actions.repos.iter().any(|r| r.repo == *remote && r.fetched_at.is_some()) {
+                    c.line(2, vec![s(format!("No recent runs on {br}."), muted)], home.clone().map(Do::OpenUrl));
+                }
+                for run in runs {
+                    let (g, color) = mark(run.state);
+                    let mut facts = vec![run.workflow.clone()];
+                    if let Some(t) = took(run.updated_at, now) {
+                        facts.push(format!("{t} ago"));
+                    }
+                    c.line(2, vec![s(format!("{g} "), color), s(run.title.clone(), fg), s(format!("  {}", facts.join(" · ")), muted)], Some(Do::OpenUrl(run.url.clone())));
+                }
+            }
+            if let Some(e) = &here.github_error {
+                c.line(2, vec![s(e.clone(), yellow)], None);
+            }
+        }
+    }
+    c.push(SideItem::Gap, None);
+
+    // Listed repositories with nothing to show stay out of the way.
+    let shown: Vec<_> = actions.repos.iter().filter(|r| !r.discovered || r.error.is_some() || !r.runs.is_empty() || !r.deployments.is_empty()).collect();
+    if shown.is_empty() {
+        c.push(SideItem::Section("ALL REPOSITORIES".into()), None);
         if actions.busy {
             c.line(0, vec![s("Asking GitHub…", muted)], None);
         } else {
-            c.line(0, vec![s("No GitHub repository open in a pane.", muted)], None);
+            if let Some(e) = &actions.discover_error {
+                c.line(0, vec![s(e.clone(), yellow)], Some(Do::Refresh));
+            }
+            let none = if actions.discover { "No workflow runs in your recently pushed repositories." } else { "No GitHub repository open in a pane." };
+            c.line(0, vec![s(none, muted)], None);
             c.line(0, vec![s("cd into one, or list repos under [panels] ci_repos.", muted)], None);
         }
         return c;
@@ -466,7 +538,7 @@ pub fn ci(p: &Palette, actions: &Actions, now: SystemTime) -> Content {
         c.push(SideItem::Gap, None);
     }
 
-    for repo in &actions.repos {
+    for repo in shown {
         c.push(SideItem::Section(repo.slug().to_uppercase()), Some(Do::OpenUrl(format!("https://github.com/{}/actions", repo.slug()))));
         if let Some(e) = &repo.error {
             c.line(0, vec![s(e.clone(), yellow)], Some(Do::Refresh));
@@ -476,7 +548,8 @@ pub fn ci(p: &Palette, actions: &Actions, now: SystemTime) -> Content {
             c.line(0, vec![s("No workflow runs.", muted)], None);
         }
         let mut offered = Vec::new();
-        for run in done.iter().take(6) {
+        // Fewer for repositories that aren't open in a pane, so the open ones lead.
+        for run in done.iter().take(if repo.discovered { 3 } else { 6 }) {
             let (g, color) = mark(run.state);
             let open = Some(Do::OpenUrl(run.url.clone()));
             c.line(0, vec![b(format!("{g} "), color), b(run.workflow.clone(), fg), s(format!("  {}", run.title), muted)], open.clone());
@@ -520,6 +593,9 @@ pub fn ci(p: &Palette, actions: &Actions, now: SystemTime) -> Content {
             }
         }
         c.push(SideItem::Gap, None);
+    }
+    if let Some(e) = &actions.discover_error {
+        c.line(0, vec![s(e.clone(), yellow)], Some(Do::Refresh));
     }
     let checked = actions.repos.iter().filter_map(|r| r.fetched_at).min();
     let footer = match (actions.busy, checked) {
@@ -1006,16 +1082,23 @@ mod tests {
             jobs: vec![Job { name: "build".into(), state, step: Some("cargo build".into()), steps_done: 2, steps: 5 }],
         };
         let actions = Actions {
-            repos: vec![RepoActions { repo: repo.clone(), runs: vec![run(9, RunState::Running), run(8, RunState::Failure), run(7, RunState::Failure)], deployments: Vec::new(), error: None, fetched_at: None }],
+            repos: vec![
+                RepoActions { repo: repo.clone(), runs: vec![run(9, RunState::Running), run(8, RunState::Failure), run(7, RunState::Failure)], deployments: Vec::new(), error: None, fetched_at: None, discovered: false },
+                // Listed but with nothing to show: left out.
+                RepoActions { repo: GitHubRepo { owner: "vele".into(), repo: "quiet".into() }, runs: Vec::new(), deployments: Vec::new(), error: None, fetched_at: None, discovered: true },
+            ],
             busy: false,
             note: None,
+            discover: true,
+            discover_error: None,
         };
-        let c = ci(&p, &actions, SystemTime::now());
+        let c = ci(&p, &actions, None, SystemTime::now());
         let buttons: Vec<Do> = c.buttons.iter().flatten().flatten().cloned().collect();
         // Cancel for the running one; re-runs only for the newest failure.
         assert!(buttons.contains(&Do::CancelRun { repo: repo.clone(), id: 9 }));
         assert!(buttons.contains(&Do::Rerun { repo: repo.clone(), id: 8, failed_only: true }));
         assert!(!buttons.iter().any(|b| matches!(b, Do::Rerun { id: 7, .. })));
+        assert!(!c.items.iter().any(|i| matches!(i, SideItem::Section(t) if t.contains("QUIET"))));
     }
 
     #[test]

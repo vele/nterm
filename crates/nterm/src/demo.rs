@@ -467,6 +467,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
                 deployments: vec![Deployment { id: 1, environment: "github-pages".into(), reference: "main".into(), sha: "b67a644".into(), creator: "you".into(), created_at: Some(ago(7000)), state: "success".into(), url: None }],
                 error: None,
                 fetched_at: Some(ago(4)),
+                discovered: false,
             },
             RepoActions {
                 repo: nterm_git::GitHubRepo { owner: "you".into(), repo: "api".into() },
@@ -474,12 +475,24 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
                 deployments: vec![Deployment { id: 2, environment: "production".into(), reference: "main".into(), sha: "3f9a1c2".into(), creator: "you".into(), created_at: Some(ago(5000)), state: "success".into(), url: None }],
                 error: None,
                 fetched_at: Some(ago(4)),
+                discovered: true,
             },
         ],
         busy: false,
         note: None,
+        discover: true,
+        discover_error: None,
     };
-    let content = crate::sidepanel::ci(&p, &actions, now);
+    let here = nterm_git::RepoStatus {
+        root: "/home/you/src/nterm".into(),
+        name: "nterm".into(),
+        head: nterm_git::Head::Branch("side-panel".into()),
+        remote: Some(nterm_git::GitHubRepo { owner: "you".into(), repo: "nterm".into() }),
+        pr: Some(nterm_git::PullRequest { number: 48, title: "Wrap long lines in the side panel".into(), draft: false, url: String::new() }),
+        checks: Some(nterm_git::Checks::from_counts(5, 1, 0)),
+        github_error: None,
+    };
+    let content = crate::sidepanel::ci(&p, &actions, Some(&here), now);
     ui.side_panel = Some(side(content.items, 2));
     save(dir, "cipanel.png", &r.render_to_rgba(&ui)?)?;
 

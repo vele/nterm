@@ -59,9 +59,12 @@ so you can search back through days of output.
   changed files (click one for its diff), branches (click to switch), recent commits, and
   buttons for fetch, pull, push, diff, log, commit, stash. Commands run at the pane's
   prompt, so you see them.
-  The **CI** tab shows GitHub Actions for the repositories open in panes (plus any in
-  `[panels] ci_repos`): what's running, each job and the step it's on, with Cancel; each
-  repository's recent runs with Re-run / Re-run failed; and its deployments. The **a32**
+  The **CI** tab leads with the focused split: its repo, branch, PR, checks and the runs
+  on that branch. Below it is GitHub Actions for the repositories open in panes, any in
+  `[panels] ci_repos`, and every repository your token sees that was pushed to in the last
+  30 days (`ci_all_repos = false` to skip those): what's running, each job and the step
+  it's on, with Cancel; each repository's recent runs with Re-run / Re-run failed; and its
+  deployments. The **a32**
   tab lists your agent-32 instances with CPU,
   memory and the Claude/Codex agents running on each, buttons to start, stop, restart or
   wake them, and Shell / Chat to open `a32 shell` / `a32 chat` in a tab (the key comes

@@ -1,5 +1,6 @@
 //! Minimal blocking client for the GitHub REST API endpoints nterm needs.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -80,6 +81,9 @@ pub(crate) struct GitHubClient {
     token: Option<String>,
     token_checked: Option<Instant>,
     backoff_until: Option<Instant>,
+    /// The last 200 body of each path and its ETag. GitHub doesn't count a 304
+    /// against the rate limit, so re-polling an unchanged list is free.
+    etags: HashMap<String, (String, String)>,
 }
 
 impl GitHubClient {
@@ -106,6 +110,7 @@ impl GitHubClient {
             token: None,
             token_checked: None,
             backoff_until: None,
+            etags: HashMap::new(),
         }
     }
 
@@ -242,6 +247,9 @@ impl GitHubClient {
         if let Some(token) = &token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
+        if let Some((etag, _)) = self.etags.get(path) {
+            request = request.header("If-None-Match", etag.as_str());
+        }
         let mut response = request
             .call()
             .map_err(|e| ApiError::Network(e.to_string()))?;
@@ -252,7 +260,22 @@ impl GitHubClient {
             .map_err(|e| ApiError::Network(e.to_string()))?;
 
         match status {
-            200..=299 => serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string())),
+            304 => match self.etags.get(path) {
+                Some((_, cached)) => serde_json::from_str(cached).map_err(|e| ApiError::Parse(e.to_string())),
+                None => Err(ApiError::Status(304)),
+            },
+            200..=299 => {
+                let parsed = serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()));
+                match header(response.headers(), "etag") {
+                    Some(etag) if parsed.is_ok() => {
+                        self.etags.insert(path.to_owned(), (etag.to_owned(), body));
+                    }
+                    _ => {
+                        self.etags.remove(path);
+                    }
+                }
+                parsed
+            }
             401 => {
                 // Look the token up again next time: it may have been refreshed.
                 self.token_checked = None;

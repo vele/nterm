@@ -40,15 +40,24 @@ pub struct Config {
 }
 
 /// `[panels]`: what the side panel's tabs show.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PanelsConfig {
     /// GitHub repositories the CI tab always shows ("owner/repo"), besides those open in panes.
     pub ci_repos: Vec<String>,
+    /// The CI tab also lists every repository the GitHub token sees that was
+    /// pushed to in the last 30 days and has workflow runs or deployments.
+    pub ci_all_repos: bool,
     /// agent-32's control plane; "" = A32_URL, else https://app.a32.es.
     pub a32_url: String,
     /// HashiCorp Vault's address; "" = VAULT_ADDR.
     pub vault_addr: String,
+}
+
+impl Default for PanelsConfig {
+    fn default() -> Self {
+        Self { ci_repos: Vec::new(), ci_all_repos: true, a32_url: String::new(), vault_addr: String::new() }
+    }
 }
 
 /// Desktop notifications (Windows toasts, notify-send, macOS Notification Center).
@@ -476,6 +485,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 
 [panels]
 # ci_repos = ["owner/repo"]   # the CI tab always shows these, besides the repos open in panes
+# ci_all_repos = true         # and every repo your GitHub token sees, pushed to in the last 30 days
 # a32_url = ""                # agent-32 control plane (default: A32_URL, else https://app.a32.es)
 # vault_addr = ""             # HashiCorp Vault (default: VAULT_ADDR); the token is VAULT_TOKEN or ~/.vault-token
 
