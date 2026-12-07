@@ -77,6 +77,9 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | The ⌄ button | Profile menu: PowerShell, cmd, Git Bash, every WSL distro |
 | Ctrl+Shift+W | Close the pane (the tab, if it's the last one) |
 | Middle-click a tab, or its × | Close the tab |
+| Ctrl+Shift+D | Duplicate the tab (same shell, same directory) |
+| Double-click a tab | Rename it (an empty name goes back to the program's title) |
+| Drag a tab | Reorder tabs |
 | Alt+Shift+D | Split the pane along its longer side |
 | Alt+Shift+= / Alt+Shift+- | Split right / split down |
 | Alt+←↑→↓, or click a pane | Move between panes |
@@ -88,12 +91,15 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Ctrl+Shift+A | Claude Code sessions and their subagents, in every tab |
 | Ctrl+Shift+G | Open the current branch's PR (or the repo) on GitHub |
 | Drag, double-click (word), triple-click (line), Alt+drag (block) | Select |
+| Shift+click | Extend the selection (Shift also selects in apps that take the mouse) |
 | Ctrl+C with a selection, Ctrl+Shift+C | Copy (without a selection, Ctrl+C interrupts as usual) |
 | Ctrl+V, Ctrl+Shift+V, Shift+Insert, middle-click | Paste |
 | Right-click | Copy if something is selected, otherwise paste |
 | Ctrl+click | Open a link |
+| Drop a file on the window | Type its path, quoted, in the shell's own syntax (`/mnt/c/…` in WSL) |
 | Shift+PageUp / PageDown, mouse wheel | Scroll |
-| Ctrl+= / Ctrl+- / Ctrl+0 | Zoom |
+| Ctrl+Shift+↑ / ↓, Ctrl+Shift+Home / End | Scroll a line, or to the top / bottom |
+| Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel | Zoom |
 | F11 | Full screen |
 
 Shortcuts go by key position, so they work the same on Cyrillic and other layouts.

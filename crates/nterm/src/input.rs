@@ -202,6 +202,63 @@ pub fn mouse_report(
     Some(vec![0x1b, b'[', b'M', 32 + code, 33 + col as u8, 33 + line as u8])
 }
 
+/// How a file dropped on the window is typed into a shell of this kind: in the
+/// shell's own path syntax (WSL sees C:\x as /mnt/c/x), quoted if it needs it.
+pub fn dropped_path(kind: nterm_config::ProfileKind, path: &str) -> String {
+    use nterm_config::ProfileKind::*;
+    match kind {
+        Wsl => posix_quote(&wsl_path(path)),
+        GitBash => posix_quote(&drive_path(path, "/")),
+        PowerShell => {
+            if path.chars().any(|c| c.is_whitespace() || "'\"`$&(){}[];,@#|<>".contains(c)) {
+                format!("'{}'", path.replace('\'', "''"))
+            } else {
+                path.to_string()
+            }
+        }
+        Cmd => win_quote(path),
+        User | Unix if cfg!(windows) => win_quote(path),
+        User | Unix => posix_quote(path),
+    }
+}
+
+/// C:\a\b as WSL sees it (/mnt/c/a/b); \\wsl$\Distro\x and \\wsl.localhost\Distro\x become /x.
+fn wsl_path(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    for prefix in ["\\\\wsl.localhost\\", "\\\\wsl$\\"] {
+        if lower.starts_with(prefix) {
+            let rest = &path[prefix.len()..];
+            let inside = rest.find('\\').map_or("", |i| &rest[i..]);
+            return if inside.is_empty() { "/".into() } else { inside.replace('\\', "/") };
+        }
+    }
+    drive_path(path, "/mnt/")
+}
+
+/// C:\a\b as `{root}c/a/b`; anything else just gets forward slashes.
+fn drive_path(path: &str, root: &str) -> String {
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let rest = path[2..].replace('\\', "/");
+        let rest = rest.trim_start_matches('/');
+        format!("{root}{}/{rest}", (b[0] as char).to_ascii_lowercase()).trim_end_matches('/').to_string()
+    } else {
+        path.replace('\\', "/")
+    }
+}
+
+fn posix_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./-+:@%,=".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn win_quote(s: &str) -> String {
+    if s.chars().any(|c| c.is_whitespace() || "&()[]{}^=;!'+,`~%".contains(c)) { format!("\"{s}\"") } else { s.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +324,21 @@ mod tests {
     fn sgr_mouse() {
         let out = mouse_report(MouseButton::Left, false, false, 4, 9, ModifiersState::empty(), TermMode::SGR_MOUSE);
         assert_eq!(out, Some(b"\x1b[<0;5;10m".to_vec()));
+    }
+    #[test]
+    fn dropped_paths() {
+        use nterm_config::ProfileKind::*;
+        assert_eq!(dropped_path(Wsl, r"C:\Users\me\notes.txt"), "/mnt/c/Users/me/notes.txt");
+        assert_eq!(dropped_path(Wsl, r"D:\My Files\it's.png"), r"'/mnt/d/My Files/it'\''s.png'");
+        assert_eq!(dropped_path(Wsl, r"\\wsl.localhost\Ubuntu\home\me\x.rs"), "/home/me/x.rs");
+        assert_eq!(dropped_path(Wsl, r"\\wsl$\Ubuntu\home"), "/home");
+        assert_eq!(dropped_path(Wsl, r"C:\"), "/mnt/c");
+        assert_eq!(dropped_path(GitBash, r"C:\src\a.txt"), "/c/src/a.txt");
+        assert_eq!(dropped_path(PowerShell, r"C:\src\a.txt"), r"C:\src\a.txt");
+        assert_eq!(dropped_path(PowerShell, r"C:\My Files\it's"), r"'C:\My Files\it''s'");
+        assert_eq!(dropped_path(Cmd, r"C:\My Files\a"), r#""C:\My Files\a""#);
+        if !cfg!(windows) {
+            assert_eq!(dropped_path(Unix, "/home/me/a b"), "'/home/me/a b'");
+        }
     }
 }

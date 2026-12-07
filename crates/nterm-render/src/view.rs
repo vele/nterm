@@ -290,6 +290,8 @@ pub struct CommandItem {
 
 pub struct CommandsView<'a> {
     pub query: &'a str,
+    /// Shown while the query is empty.
+    pub placeholder: &'a str,
     pub items: Vec<CommandItem>,
     pub selected: usize,
 }
@@ -1203,7 +1205,7 @@ fn paint_commands(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette
     let mut x = frame.x + pad;
     x += text(&mut layers.overlay_fg, cache, x, ty, "❯ ", palette.accent, true, cw * 2.0);
     if view.query.is_empty() {
-        text(&mut layers.overlay_fg, cache, x + cw * 0.4, ty, "Type a command, a profile, or a tab…", mix(panel, fg, 0.3), false, frame.w - 2.0 * pad);
+        text(&mut layers.overlay_fg, cache, x + cw * 0.4, ty, view.placeholder, mix(panel, fg, 0.3), false, frame.w - 2.0 * pad);
     }
     x += text(&mut layers.overlay_fg, cache, x, ty, view.query, fg, false, frame.w - 2.0 * pad);
     if (time * 2.0).fract() < 0.6 {

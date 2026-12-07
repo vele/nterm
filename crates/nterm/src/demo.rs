@@ -220,7 +220,7 @@ pub fn run(dir: &Path) -> Result<()> {
     list.extend(commands);
     let query = "se";
     let items = crate::commands::filter(&list, query).into_iter().map(|(_, i)| i).collect();
-    let scene = ui(&r, Scene { commands: Some(CommandsView { query, items, selected: 0 }), ..base(0.2) });
+    let scene = ui(&r, Scene { commands: Some(CommandsView { query, placeholder: crate::app::PALETTE_PLACEHOLDER, items, selected: 0 }), ..base(0.2) });
     save(dir, "palette.png", &r.render_to_rgba(&scene)?)?;
     drop(scene);
 

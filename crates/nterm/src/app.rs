@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use alacritty_terminal::event::Event as TermEvent;
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
@@ -94,6 +94,8 @@ pub const USAGE: &str = "usage: nterm [-p|--profile NAME] [-e|--exec COMMAND [AR
   --render-demo DIR          render demo screenshots offscreen into DIR
 ";
 
+pub const PALETTE_PLACEHOLDER: &str = "Type a command, a profile, or a tab…";
+
 pub enum UserEvent {
     Term(PaneId, TermEvent),
     Sysmon,
@@ -129,12 +131,14 @@ struct Tab {
     zoomed: bool,
     /// Output arrived while in the background.
     activity: bool,
+    /// A name you gave the tab, shown instead of the program's title.
+    name: Option<String>,
 }
 
 impl Tab {
     fn new(slot: Slot) -> Self {
         let tree = Node::Leaf(slot.pane.id);
-        Self { slots: vec![slot], focus: 0, tree, zoomed: false, activity: false }
+        Self { slots: vec![slot], focus: 0, tree, zoomed: false, activity: false, name: None }
     }
 
     fn slot(&self) -> &Slot {
@@ -143,6 +147,10 @@ impl Tab {
 
     fn pane(&self) -> &Pane {
         &self.slots[self.focus].pane
+    }
+
+    fn title(&self) -> &str {
+        self.name.as_deref().unwrap_or_else(|| self.pane().display_title())
     }
 
     fn index_of(&self, id: PaneId) -> Option<usize> {
@@ -214,6 +222,8 @@ struct Menu {
 struct PaletteState {
     query: String,
     selected: usize,
+    /// Asking for the active tab's new name instead of a command.
+    rename: bool,
 }
 
 struct WindowState {
@@ -231,6 +241,10 @@ struct WindowState {
     hover: Option<Hit>,
     cursor_icon: CursorIcon,
     last_title_click: Option<Instant>,
+    /// The last click on a tab (for double-click to rename).
+    last_tab_click: Option<(Instant, usize)>,
+    /// A tab being dragged to a new place.
+    tab_drag: Option<usize>,
     menu: Option<Menu>,
     search: Option<SearchState>,
     /// The Claude agents panel, with its selected row.
@@ -482,6 +496,45 @@ impl App {
         }
     }
 
+    /// A new tab with the active pane's shell, in the same directory.
+    fn duplicate_tab(&mut self) {
+        let Some(state) = self.state.as_ref() else { return };
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let pane = tab.pane();
+        let mut profile = self.profiles.iter().find(|p| p.name == pane.profile.name).cloned().unwrap_or_else(|| pane.profile.clone());
+        let cwd = pane.signals.lock().cwd.clone();
+        if let Some(cwd) = cwd {
+            start_in(&mut profile, &cwd);
+        }
+        let Some(slot) = self.spawn(&profile) else { return };
+        let Some(state) = self.state.as_mut() else { return };
+        let at = state.active + 1;
+        state.tabs.insert(at, Tab::new(slot));
+        state.active = at;
+        self.after_tabs_changed();
+    }
+
+    /// Ask for the active tab's name in the palette, starting from the current one.
+    fn start_rename(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        let query = state.tabs.get(state.active).and_then(|t| t.name.clone()).unwrap_or_default();
+        state.commands = Some(PaletteState { query, selected: 0, rename: true });
+        state.window.request_redraw();
+    }
+
+    /// Move tab `from` to `to`, keeping the same tab active.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        let Some(state) = self.state.as_mut() else { return };
+        if from == to || from >= state.tabs.len() || to >= state.tabs.len() {
+            return;
+        }
+        let active = state.tabs[state.active].pane().id;
+        let tab = state.tabs.remove(from);
+        state.tabs.insert(to, tab);
+        state.active = state.tabs.iter().position(|t| t.pane().id == active).unwrap_or(0);
+        state.window.request_redraw();
+    }
+
     fn after_tabs_changed(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
         let focused = state.focused;
@@ -493,7 +546,7 @@ impl App {
         state.cursor_anim = None;
         if let Some(tab) = state.tabs.get_mut(state.active) {
             tab.activity = false;
-            state.window.set_title(&format!("{} — nterm", tab.pane().display_title()));
+            state.window.set_title(&format!("{} — nterm", tab.title()));
         }
         self.monitor.watch(state.tabs.iter().flat_map(|t| t.slots.iter().filter_map(|s| s.pane.pid)).collect());
         state.window.request_redraw();
@@ -554,7 +607,7 @@ impl App {
             }
             TermEvent::Title(title) => {
                 slot.pane.title = Some(title);
-                if is_active && is_focus {
+                if is_active && is_focus && tab.name.is_none() {
                     state.window.set_title(&format!("{} — nterm", slot.pane.display_title()));
                 }
                 state.window.request_redraw();
@@ -636,6 +689,24 @@ impl App {
             pane.write(input::paste_bytes(text, mode));
         }
         true
+    }
+
+    /// Type a dropped file's path into the pane under the mouse, as its shell spells it.
+    fn drop_file(&mut self, path: &std::path::Path) {
+        let Some(state) = self.state.as_ref() else { return };
+        let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
+        if let Some(g) = Self::geom_at(state, x, y)
+            && state.tabs.get(state.active).is_some_and(|t| t.focus != g.slot) {
+                self.focus_slot(g.slot);
+            }
+        let Some(state) = self.state.as_ref() else { return };
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let pane = tab.pane();
+        let text = format!("{} ", input::dropped_path(pane.profile.kind, &path.to_string_lossy()));
+        let mode = *pane.term.lock().mode();
+        pane.scroll(Scroll::Bottom);
+        pane.write(input::paste_bytes(&text, mode));
+        state.window.focus_window();
     }
 
     /// Copy the selection and clear it; returns false if there was nothing selected.
@@ -737,6 +808,12 @@ impl App {
     fn command_list(&self) -> Vec<Command> {
         let mut out = Vec::new();
         let Some(state) = self.state.as_ref() else { return out };
+        if let Some(p) = state.commands.as_ref().filter(|p| p.rename) {
+            let name = p.query.trim();
+            let label = if name.is_empty() { "Use the program's title".to_string() } else { format!("Rename tab to \u{201c}{name}\u{201d}") };
+            out.push(Command::new(label, "Enter", Action::NameTab(Some(name.to_string()).filter(|n| !n.is_empty()))));
+            return out;
+        }
         for (i, p) in self.profiles.iter().enumerate() {
             let hint = if i == self.config.default_profile_index(&self.profiles) { "Ctrl+Shift+T" } else { "" };
             out.push(Command { dot: Some(profile_color(p)), ..Command::new(format!("New tab: {}", p.name), hint, Action::NewTab(i)) });
@@ -746,7 +823,7 @@ impl App {
             let claude = t.claude().map(|c| format!("  ✳ {}", c.status.label())).unwrap_or_default();
             out.push(Command {
                 dot: Some(profile_color(&t.pane().profile)),
-                ..Command::new(format!("Go to tab {}: {}{claude}", i + 1, t.pane().display_title()), hint, Action::GoToTab(i))
+                ..Command::new(format!("Go to tab {}: {}{claude}", i + 1, t.title()), hint, Action::GoToTab(i))
             });
         }
         out.extend(crate::commands::actions());
@@ -819,6 +896,25 @@ impl App {
         match action {
             Action::NewTab(i) => self.open_tab(i),
             Action::GoToTab(i) => self.select_tab(i),
+            Action::DuplicateTab => self.duplicate_tab(),
+            Action::RenameTab => self.start_rename(),
+            Action::NameTab(name) => {
+                if let Some(tab) = state.tabs.get_mut(state.active) {
+                    tab.name = name;
+                }
+                self.after_tabs_changed();
+            }
+            Action::SelectAll => {
+                if let Some(tab) = state.tabs.get(state.active) {
+                    let mut term = tab.pane().term.lock();
+                    let top = term.grid().topmost_line();
+                    let bottom = term.grid().bottommost_line();
+                    let last = term.grid().last_column();
+                    let mut sel = Selection::new(SelectionType::Simple, Point::new(top, Column(0)), Side::Left);
+                    sel.update(Point::new(bottom, last), Side::Right);
+                    term.selection = Some(sel);
+                }
+            }
             Action::CloseTab => {
                 let i = state.active;
                 self.close_tab(event_loop, i);
@@ -1031,6 +1127,24 @@ impl App {
                     self.toggle_zoom();
                     return;
                 }
+                (Some('d'), _) => {
+                    self.duplicate_tab();
+                    return;
+                }
+                // Scrollback, Windows Terminal style.
+                (_, Key::Named(k @ (NamedKey::Home | NamedKey::End | NamedKey::ArrowUp | NamedKey::ArrowDown))) => {
+                    let scroll = match k {
+                        NamedKey::Home => Scroll::Top,
+                        NamedKey::End => Scroll::Bottom,
+                        NamedKey::ArrowUp => Scroll::Delta(1),
+                        _ => Scroll::Delta(-1),
+                    };
+                    if let Some(t) = state.tabs.get(state.active) {
+                        t.pane().scroll(scroll);
+                    }
+                    state.window.request_redraw();
+                    return;
+                }
                 (Some('c'), _) => {
                     self.copy();
                     return;
@@ -1225,7 +1339,7 @@ impl App {
             state.window.request_redraw();
             return;
         }
-        if !pressed && button == MouseButton::Left && state.drag.take().is_some() {
+        if !pressed && button == MouseButton::Left && (state.drag.take().is_some() | state.tab_drag.take().is_some()) {
             return;
         }
         if state.commands.is_some() || state.agents.is_some() {
@@ -1280,7 +1394,16 @@ impl App {
                 (Hit::TabClose(i), MouseButton::Left) | (Hit::Tab(i) | Hit::TabClose(i), MouseButton::Middle) => {
                     self.close_tab(event_loop, i)
                 }
-                (Hit::Tab(i), MouseButton::Left) => self.select_tab(i),
+                (Hit::Tab(i), MouseButton::Left) => {
+                    let now = Instant::now();
+                    let double = state.last_tab_click.is_some_and(|(t, j)| j == i && now - t < Duration::from_millis(400));
+                    state.last_tab_click = Some((now, i));
+                    state.tab_drag = Some(i);
+                    self.select_tab(i);
+                    if double {
+                        self.start_rename();
+                    }
+                }
                 (Hit::Minimize, MouseButton::Left) => state.window.set_minimized(true),
                 (Hit::Maximize, MouseButton::Left) => state.window.set_maximized(!state.window.is_maximized()),
                 (Hit::Close, MouseButton::Left) => event_loop.exit(),
@@ -1352,7 +1475,12 @@ impl App {
                     _ => SelectionType::Simple,
                 };
                 if let Some(tab) = state.tabs.get(state.active) {
-                    tab.pane().term.lock().selection = Some(Selection::new(ty, point, side));
+                    let mut term = tab.pane().term.lock();
+                    // Shift+click extends the selection there is.
+                    match term.selection.as_mut() {
+                        Some(sel) if clicks == 1 && state.modifiers.shift_key() => sel.update(point, side),
+                        _ => term.selection = Some(Selection::new(ty, point, side)),
+                    }
                 }
                 state.selecting = true;
                 state.window.request_redraw();
@@ -1386,6 +1514,14 @@ impl App {
         if hover != state.hover {
             state.hover = hover;
             state.window.request_redraw();
+        }
+        if let Some(from) = state.tab_drag {
+            if let Hit::Tab(to) | Hit::TabClose(to) = layout.hit(x, y, state.tabs.len())
+                && to != from {
+                    state.tab_drag = Some(to);
+                    self.move_tab(from, to);
+                }
+            return;
         }
         if let Some(d) = state.drag.clone() {
             let ratio = match d.dir {
@@ -1462,6 +1598,11 @@ impl App {
             MouseScrollDelta::PixelDelta(p) => (p.y / cell_h) as i32,
         };
         if lines == 0 {
+            return;
+        }
+        if state.modifiers.control_key() {
+            state.renderer.zoom(lines.signum() as f32, self.config.font.size);
+            self.relayout();
             return;
         }
         // Scroll the pane under the mouse, focused or not.
@@ -1610,7 +1751,7 @@ impl App {
             .iter()
             .zip(&signals)
             .map(|(t, p)| TabView {
-                title: t.pane().display_title(),
+                title: t.title(),
                 dot: profile_color(&t.pane().profile),
                 claude: t.claude().and_then(crate::claude::mark),
                 progress: *p,
@@ -1647,7 +1788,7 @@ impl App {
         let toast = state.toast.as_ref().map(|(m, t)| (m.clone(), t.elapsed().as_secs_f32())).filter(|(_, t)| *t < 2.2);
         let toast_view = toast.as_ref().map(|(m, t)| (m.as_str(), (t / 0.15).min(1.0).min((2.2 - t) / 0.4)));
 
-        let palette_items = state.commands.as_ref().map(|p| (p.query.clone(), p.selected));
+        let palette_items = state.commands.as_ref().map(|p| (p.query.clone(), p.selected, p.rename));
         // Lock every visible pane once; the focused one also drives the cursor and search.
         let layout = state.renderer.layout();
         let (geoms, dividers) = state.tabs.get(state.active).map(|t| tab_geometry(&layout, t)).unwrap_or_default();
@@ -1685,10 +1826,11 @@ impl App {
             1.0
         };
 
-        let commands = palette_items.as_ref().map(|(query, selected)| {
+        let commands = palette_items.as_ref().map(|(query, selected, rename)| {
             let items: Vec<_> = crate::commands::filter(&commands_list, query).into_iter().map(|(_, item)| item).collect();
             let selected = (*selected).min(items.len().saturating_sub(1));
-            CommandsView { query, items, selected }
+            let placeholder = if *rename { "New name for this tab…" } else { PALETTE_PLACEHOLDER };
+            CommandsView { query, placeholder, items, selected }
         });
         let search = state.search.as_mut().map(|s| s.view(focused_term));
         let ui = Ui {
@@ -1911,6 +2053,8 @@ impl ApplicationHandler<UserEvent> for App {
             hover: None,
             cursor_icon: CursorIcon::Default,
             last_title_click: None,
+            last_tab_click: None,
+            tab_drag: None,
             menu: None,
             search: None,
             agents: None,
@@ -2011,6 +2155,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.handle_mouse_button(event_loop, button, btn_state == ElementState::Pressed)
             }
             WindowEvent::MouseWheel { delta, .. } => self.handle_wheel(delta),
+            WindowEvent::DroppedFile(path) => self.drop_file(&path),
             WindowEvent::RedrawRequested => self.render(),
             _ => {}
         }
