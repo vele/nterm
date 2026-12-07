@@ -1583,9 +1583,14 @@ impl App {
     /// The focused pane's directory and WSL distro, for the git panel.
     fn git_target(&self) -> Option<(String, Option<String>)> {
         let state = self.state.as_ref()?;
-        let pane = state.tabs.get(state.active)?.pane();
-        let cwd = pane.signals.lock().cwd.clone().or_else(|| pane.profile.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()))?;
-        Some((cwd, wsl_distro(&pane.profile)))
+        let slot = state.tabs.get(state.active)?.slot();
+        pane_dir(slot, self.default_distro().as_deref())
+    }
+
+    /// The WSL distro a bare Linux path most likely belongs to: the first detected
+    /// (wsl.exe lists the default first).
+    fn default_distro(&self) -> Option<String> {
+        self.profiles.iter().find_map(wsl_distro)
     }
 
     fn refresh_git_panel(&self, force: bool) {
@@ -1633,8 +1638,20 @@ impl App {
             }
             SideTab::Git => {
                 let g = self.git_panel.lock().ok()?;
-                let status = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
-                crate::sidepanel::git(palette, &crate::sidepanel::GitInfo { status: status.as_ref(), snap: g.snap.as_ref(), ready: Self::pane_ready(state), loading: g.busy })
+                // The pane's repo status (PR, checks) only describes the pane's own folder.
+                let status = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id)).filter(|_| !g.is_pinned());
+                crate::sidepanel::git(
+                    palette,
+                    &crate::sidepanel::GitInfo {
+                        status: status.as_ref(),
+                        snap: g.snap.as_ref(),
+                        ready: Self::pane_ready(state),
+                        loading: g.busy,
+                        dir: g.target.as_ref().map(|(d, _)| d.as_str()),
+                        pinned: g.is_pinned(),
+                        repos: &g.repos,
+                    },
+                )
             }
         })
     }
@@ -1698,6 +1715,19 @@ impl App {
                         let _ = proxy.send_event(UserEvent::Git);
                     });
                 });
+            }
+            SideDo::PickRepo(dir) => {
+                let base = self.git_target();
+                if let Ok(mut g) = self.git_panel.lock() {
+                    g.pinned = Some((base, dir));
+                }
+                self.refresh_git_panel(true);
+            }
+            SideDo::Unpin => {
+                if let Ok(mut g) = self.git_panel.lock() {
+                    g.pinned = None;
+                }
+                self.refresh_git_panel(true);
             }
             SideDo::Commit => {
                 let Some(state) = self.state.as_mut() else { return };
@@ -3558,12 +3588,13 @@ impl App {
 
     /// Point the git watcher at each pane's current directory.
     fn sync_git(&mut self) {
+        let default = self.default_distro();
         let Some(state) = self.state.as_mut() else { return };
         for slot in state.tabs.iter_mut().flat_map(|t| t.slots.iter_mut()) {
-            let cwd = slot.pane.signals.lock().cwd.clone();
-            if cwd.is_some() && cwd != slot.git_cwd {
-                slot.git_cwd = cwd.clone();
-                self.git.set_target(slot.pane.id, cwd.unwrap_or_default(), wsl_distro(&slot.pane.profile));
+            let Some((cwd, distro)) = pane_dir(slot, default.as_deref()) else { continue };
+            if Some(&cwd) != slot.git_cwd.as_ref() {
+                slot.git_cwd = Some(cwd.clone());
+                self.git.set_target(slot.pane.id, cwd, distro);
             }
         }
     }
@@ -3936,6 +3967,26 @@ fn posix_paths(p: &Profile) -> bool {
 }
 
 /// The WSL distro a profile runs in (`wsl.exe -d <name>`).
+/// Where a pane is working and in which WSL distro: Claude Code's directory while
+/// it runs there (it knows its distro even inside a PowerShell tab), else the
+/// shell's. A Linux path with no known distro belongs to the default one.
+fn pane_dir(slot: &Slot, default_distro: Option<&str>) -> Option<(String, Option<String>)> {
+    let claude = slot.claude.as_ref().filter(|c| c.status != nterm_claude::Status::Ended);
+    let (cwd, distro) = match claude.and_then(|c| Some((c.cwd.clone()?, c.wsl_distro.clone()))) {
+        Some(found) => found,
+        None => {
+            let cwd = slot.pane.signals.lock().cwd.clone().or_else(|| slot.pane.profile.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()))?;
+            (cwd, None)
+        }
+    };
+    let distro = distro.or_else(|| wsl_distro(&slot.pane.profile));
+    let distro = match distro {
+        None if cfg!(windows) && cwd.starts_with('/') => default_distro.map(str::to_string),
+        d => d,
+    };
+    Some((cwd, distro))
+}
+
 pub fn wsl_distro(p: &Profile) -> Option<String> {
     if p.kind != ProfileKind::Wsl {
         return None;

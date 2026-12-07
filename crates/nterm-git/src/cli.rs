@@ -6,17 +6,41 @@ use std::process::Command;
 /// Run `git <args>` in `cwd` (a path as the pane's shell sees it); stdout on
 /// success, stderr (or the spawn error) otherwise.
 pub fn run(cwd: &str, distro: Option<&str>, args: &[&str]) -> Result<String, String> {
-    let mut cmd = match distro {
-        Some(d) if cfg!(windows) => {
-            let mut c = Command::new("wsl.exe");
-            c.args(["-d", d, "--cd", cwd, "--exec", "git"]).args(args);
-            c
+    // A Linux path on Windows can only be WSL's, even without a known distro.
+    let via_wsl = cfg!(windows) && (distro.is_some() || cwd.starts_with('/'));
+    match exec(cwd, distro, args, via_wsl) {
+        // No git for Windows: WSL's git reads Windows paths too (wsl --cd C:\...).
+        Err(Spawn::NotFound) if cfg!(windows) && !via_wsl => exec(cwd, None, args, true).map_err(Spawn::message),
+        r => r.map_err(Spawn::message),
+    }
+}
+
+enum Spawn {
+    NotFound,
+    Failed(String),
+}
+
+impl Spawn {
+    fn message(self) -> String {
+        match self {
+            Spawn::NotFound => "git isn't installed".into(),
+            Spawn::Failed(m) => m,
         }
-        _ => {
-            let mut c = Command::new("git");
-            c.arg("-C").arg(cwd).args(args);
-            c
+    }
+}
+
+fn exec(cwd: &str, distro: Option<&str>, args: &[&str], via_wsl: bool) -> Result<String, Spawn> {
+    let mut cmd = if via_wsl {
+        let mut c = Command::new("wsl.exe");
+        if let Some(d) = distro.filter(|d| !d.is_empty()) {
+            c.args(["-d", d]);
         }
+        c.args(["--cd", cwd, "--exec", "git"]).args(args);
+        c
+    } else {
+        let mut c = Command::new("git");
+        c.arg("-C").arg(cwd).args(args);
+        c
     };
     cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
     #[cfg(windows)]
@@ -25,11 +49,13 @@ pub fn run(cwd: &str, distro: Option<&str>, args: &[&str]) -> Result<String, Str
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd.output().map_err(|e| format!("running git: {e}"))?;
+    let out = cmd.output().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { Spawn::NotFound } else { Spawn::Failed(format!("running git: {e}")) })?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        log::info!("git {} in {cwd} ({}): {err}", args.first().unwrap_or(&""), distro.unwrap_or(if via_wsl { "default WSL" } else { "host" }));
+        Err(Spawn::Failed(if err.is_empty() { format!("git exited with {}", out.status) } else { err }))
     }
 }
 

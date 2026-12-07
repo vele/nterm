@@ -29,6 +29,10 @@ pub enum Do {
     Commit,
     OpenUrl(String),
     Refresh,
+    /// Show this repository (a folder inside the pane's directory) instead.
+    PickRepo(String),
+    /// Back to the pane's own directory.
+    Unpin,
 }
 
 pub struct SidePanel {
@@ -203,6 +207,11 @@ pub struct GitInfo<'a> {
     /// The focused pane is at a shell prompt, so commands can run there.
     pub ready: bool,
     pub loading: bool,
+    /// The directory shown, and whether it was picked rather than the pane's own.
+    pub dir: Option<&'a str>,
+    pub pinned: bool,
+    /// Repositories inside `dir`, when it isn't one itself.
+    pub repos: &'a [String],
 }
 
 pub fn git(p: &Palette, g: &GitInfo) -> Content {
@@ -211,6 +220,9 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
     let mut c = Content::default();
     let run = |cmd: &str| g.ready.then(|| Do::Run(cmd.to_string()));
 
+    if g.pinned {
+        c.line(0, vec![s("↩ back to the pane's folder", p.accent)], Some(Do::Unpin));
+    }
     let Some(snap) = g.snap else {
         c.push(SideItem::Section("GIT".into()), None);
         let msg = if g.loading { "Reading the repository…" } else { "The focused pane isn't in a git repository." };
@@ -219,8 +231,23 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
     };
     let snap = match snap {
         Ok(s) => s,
+        Err(_) if !g.repos.is_empty() => {
+            // A folder of repositories (like ~/src): offer them.
+            let dir = g.dir.unwrap_or("This folder");
+            c.push(SideItem::Section("GIT".into()), None);
+            c.line(0, vec![s(format!("{} isn't a repository. Repositories in it:", short(dir)), muted)], None);
+            let sep = if dir.contains('\\') && !dir.starts_with('/') { '\\' } else { '/' };
+            for name in g.repos {
+                let full = format!("{}{sep}{name}", dir.trim_end_matches(['/', '\\']));
+                c.line(0, vec![s("▸ ", p.accent), s(name.clone(), fg)], Some(Do::PickRepo(full)));
+            }
+            return c;
+        }
         Err(e) => {
             c.push(SideItem::Section("GIT".into()), None);
+            if let Some(d) = g.dir {
+                c.line(0, vec![s(short(d), muted)], None);
+            }
             for l in e.lines().take(4) {
                 c.line(0, vec![s(l.to_string(), muted)], None);
             }
@@ -229,7 +256,7 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
         }
     };
 
-    let name = g.status.map_or_else(|| "repository".to_string(), |r| r.name.clone());
+    let name = g.status.map(|r| r.name.clone()).or_else(|| g.dir.and_then(|d| d.rsplit(['/', '\\']).find(|p| !p.is_empty())).map(str::to_string)).unwrap_or_else(|| "repository".into());
     c.push(SideItem::Section(name.to_uppercase()), None);
     let mut head = vec![s("⎇ ", p.accent), b(snap.branch.clone(), fg)];
     if snap.ahead > 0 {
@@ -309,6 +336,19 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
     c
 }
 
+/// A path with the home directory as ~.
+fn short(path: &str) -> String {
+    for prefix in ["/home/", "/Users/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return match rest.find('/') {
+                Some(i) => format!("~{}", &rest[i..]),
+                None => "~".into(),
+            };
+        }
+    }
+    path.to_string()
+}
+
 /// Quote a path or name for any shell nterm runs (POSIX shells, PowerShell, cmd):
 /// plain names stay bare, others get double quotes.
 pub fn quote(s: &str) -> String {
@@ -319,6 +359,9 @@ pub fn quote(s: &str) -> String {
     }
 }
 
+/// A directory and the WSL distro it's in.
+pub type Target = (String, Option<String>);
+
 /// Git state for the panel, read on a background thread.
 #[derive(Default)]
 pub struct GitPanel {
@@ -327,6 +370,16 @@ pub struct GitPanel {
     pub snap: Option<Result<Snapshot, String>>,
     pub fetched: Option<Instant>,
     pub busy: bool,
+    /// A repository picked inside the pane's folder: (the pane's target then, the repo's path).
+    pub pinned: Option<(Option<Target>, String)>,
+    /// Repositories inside the target when it isn't one.
+    pub repos: Vec<String>,
+}
+
+impl GitPanel {
+    pub fn is_pinned(&self) -> bool {
+        self.pinned.is_some()
+    }
 }
 
 /// Refresh when the target changed or every few seconds; `done` runs after.
@@ -335,6 +388,15 @@ pub fn refresh_git(panel: &Arc<Mutex<GitPanel>>, target: Option<(String, Option<
     if g.busy {
         return;
     }
+    // A picked repository holds while the pane stays where it was.
+    let target = match &g.pinned {
+        Some((base, dir)) if *base == target => target.map(|(_, distro)| (dir.clone(), distro)),
+        Some(_) => {
+            g.pinned = None;
+            target
+        }
+        None => target,
+    };
     let changed = g.target != target;
     if changed {
         g.snap = None;
@@ -352,9 +414,14 @@ pub fn refresh_git(panel: &Arc<Mutex<GitPanel>>, target: Option<(String, Option<
         .name("git-panel".into())
         .spawn(move || {
             let snap = nterm_git::cli::snapshot(&cwd, distro.as_deref());
+            let repos = match &snap {
+                Err(e) if e.contains("not a git repository") => repos_in(&cwd, distro.as_deref()),
+                _ => Vec::new(),
+            };
             if let Ok(mut g) = panel.lock() {
                 if g.target.as_ref() == Some(&(cwd, distro)) {
                     g.snap = Some(snap);
+                    g.repos = repos;
                 }
                 g.fetched = Some(Instant::now());
                 g.busy = false;
@@ -364,9 +431,35 @@ pub fn refresh_git(panel: &Arc<Mutex<GitPanel>>, target: Option<(String, Option<
         .ok();
 }
 
+/// Folders directly inside `dir` that are git repositories, sorted.
+fn repos_in(dir: &str, distro: Option<&str>) -> Vec<String> {
+    let host = nterm_git::host_path(dir, distro);
+    let mut out: Vec<String> = std::fs::read_dir(host)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join(".git").exists())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    out.sort_by_key(|n| n.to_lowercase());
+    out.truncate(60);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_of_repos() {
+        let p = Palette::from_theme(&nterm_config::Theme::default());
+        let snap: Result<Snapshot, String> = Err("fatal: not a git repository".into());
+        let repos = vec!["go-order".to_string(), "go-risk".to_string()];
+        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, loading: false, dir: Some("/home/me/src/org"), pinned: false, repos: &repos });
+        let picks: Vec<Do> = c.rows.iter().flatten().cloned().collect();
+        assert_eq!(picks, [Do::PickRepo("/home/me/src/org/go-order".into()), Do::PickRepo("/home/me/src/org/go-risk".into())]);
+        assert_eq!(short("/home/me/src/org"), "~/src/org");
+    }
 
     #[test]
     fn quotes() {
@@ -383,12 +476,12 @@ mod tests {
             branches: vec!["main".into(), "dev".into()],
             ..Default::default()
         });
-        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, loading: false });
+        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, loading: false, dir: None, pinned: false, repos: &[] });
         let actions: Vec<Do> = c.rows.iter().flatten().cloned().collect();
         assert!(actions.contains(&Do::Run("git diff HEAD -- a.rs".into())));
         assert!(actions.contains(&Do::Run("git switch dev".into())));
         // Busy pane: nothing runs.
-        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: false, loading: false });
+        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: false, loading: false, dir: None, pinned: false, repos: &[] });
         assert!(!c.rows.iter().flatten().any(|a| matches!(a, Do::Run(_))));
         assert_eq!(c.items.len(), c.rows.len());
         assert_eq!(c.items.len(), c.buttons.len());

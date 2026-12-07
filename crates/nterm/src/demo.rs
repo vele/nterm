@@ -425,7 +425,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         branches: vec!["side-panel".into(), "main".into(), "kitty-keys".into()],
         stashes: 1,
     });
-    let content = crate::sidepanel::git(&p, &crate::sidepanel::GitInfo { status: None, snap: Some(&snap), ready: true, loading: false });
+    let content = crate::sidepanel::git(&p, &crate::sidepanel::GitInfo { status: None, snap: Some(&snap), ready: true, loading: false, dir: Some("/home/you/src/nterm"), pinned: false, repos: &[] });
     ui.side_panel = Some(nterm_render::SidePanelView { hover: Some(nterm_render::SideHit::Button(4, 1)), ..side(content.items, 1) });
     save(dir, "gitpanel.png", &r.render_to_rgba(&ui)?)?;
     drop(ui);
