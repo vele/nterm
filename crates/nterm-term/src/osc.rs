@@ -6,6 +6,8 @@
 //!
 //! - `OSC 133;A/B/C/D` — shell integration marks (prompt start, prompt end, command
 //!   start, command finished with its exit code).
+//! - `OSC 777;notify;<title>;<body>` and `OSC 9;<text>` — desktop notifications
+//!   (urxvt / Ghostty, and iTerm2 / Windows Terminal).
 //!
 //! The scanner sees raw PTY bytes before the parser does. It passes everything through
 //! unchanged except `OSC 133`, which alacritty ignores: a prompt's start becomes an
@@ -14,6 +16,7 @@
 //! are kept here, by prompt number.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
@@ -27,6 +30,13 @@ pub enum Progress {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Signals {
+    /// Notifications a program asked for (title, body), oldest first; the app drains it.
+    pub notifications: Vec<(String, String)>,
+    /// When the command at the current prompt started: `133;C`, or Enter at the prompt
+    /// (the app sets it then, for shells that don't send C). Cleared by the next prompt.
+    pub command_started: Option<Instant>,
+    /// How long finished commands ran, by prompt number (when the start was known).
+    pub durations: VecDeque<(u64, Duration)>,
     pub progress: Option<Progress>,
     pub cwd: Option<String>,
     /// Payloads of `OSC 777;nterm-claude;...` (everything after `777;`), oldest first.
@@ -43,6 +53,15 @@ impl Signals {
     pub fn exit_code(&self, prompt: u64) -> Option<i32> {
         self.exits.iter().rev().find(|(p, _)| *p == prompt).map(|(_, c)| *c)
     }
+
+    pub fn duration(&self, prompt: u64) -> Option<Duration> {
+        self.durations.iter().rev().find(|(p, _)| *p == prompt).map(|(_, d)| *d)
+    }
+
+    /// A command is typed at the latest prompt and hasn't finished.
+    pub fn at_prompt(&self) -> bool {
+        self.prompts > 0 && self.exits.back().is_none_or(|&(p, _)| p != self.prompts)
+    }
 }
 
 /// The URI prefix of the hyperlinks that mark prompts.
@@ -56,6 +75,7 @@ const MAX_OSC: usize = 1024;
 /// Claude Code hook events carry JSON; it refuses sequences longer than this anyway.
 const MAX_OSC_777: usize = 4096;
 const MAX_QUEUED: usize = 512;
+const MAX_NOTIFICATIONS: usize = 16;
 
 #[derive(Default)]
 enum State {
@@ -212,13 +232,21 @@ impl OscScanner {
         }
         match rest.first() {
             Some(b'A') => {
+                signals.command_started = None;
                 signals.prompts += 1;
                 let n = signals.prompts;
                 out.extend_from_slice(format!("\x1b]8;id=nterm{n};{PROMPT_URI}{n}\x1b\\").as_bytes());
                 self.prompt_open = true;
             }
             Some(b'B') => self.seen_b = true,
+            Some(b'C') if signals.prompts > 0 => signals.command_started = Some(Instant::now()),
             Some(b'D') if signals.prompts > 0 => {
+                if let Some(started) = signals.command_started.take() {
+                    if signals.durations.len() >= MAX_EXITS {
+                        signals.durations.pop_front();
+                    }
+                    signals.durations.push_back((signals.prompts, started.elapsed()));
+                }
                 let code = std::str::from_utf8(&rest[1..]).ok().and_then(|r| r.trim_start_matches(';').split(';').next()?.trim().parse::<i32>().ok());
                 if let Some(code) = code {
                     if signals.exits.len() >= MAX_EXITS {
@@ -260,6 +288,11 @@ impl OscScanner {
             }
             signals.claude.push(payload.to_string());
             return true;
+        } else if let Some(rest) = text.strip_prefix("777;notify;") {
+            let (title, body) = rest.split_once(';').unwrap_or((rest, ""));
+            return push_notification(signals, title, body);
+        } else if let Some(body) = text.strip_prefix("9;").filter(|t| !is_conemu(t)) {
+            return push_notification(signals, "", body);
         } else if let Some(url) = text.strip_prefix("7;") {
             let new = parse_cwd(url);
             if new.is_some() && signals.cwd != new {
@@ -269,6 +302,25 @@ impl OscScanner {
         }
         false
     }
+}
+
+fn push_notification(signals: &mut Signals, title: &str, body: &str) -> bool {
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).take(300).collect::<String>().trim().to_string();
+    let (title, body) = (clean(title), clean(body));
+    if title.is_empty() && body.is_empty() {
+        return false;
+    }
+    if signals.notifications.len() >= MAX_NOTIFICATIONS {
+        signals.notifications.remove(0);
+    }
+    signals.notifications.push((title, body));
+    true
+}
+
+/// ConEmu's other `OSC 9;<n>;...` commands (9;4 progress, 9;9 cwd, ...), not a message.
+fn is_conemu(t: &str) -> bool {
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && (digits == t.len() || t.as_bytes()[digits] == b';')
 }
 
 fn parse_progress(rest: &str) -> Option<Progress> {
@@ -365,6 +417,31 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out), "\x1b]8;id=nterm1;nterm:prompt/1\x1b\\me@box:~$ ls\r\x1b]8;;\x1b\\\nfile\r\n");
         // The first D has no prompt before it to belong to.
         assert_eq!((sig.prompts, sig.exits.len()), (1, 0));
+    }
+
+    #[test]
+    fn notifications() {
+        let sig = scan(&[b"\x1b]777;notify;Build;done in 3s\x07\x1b]9;Tests passed\x1b\\\x1b]9;4;1;5\x07\x1b]9;12\x07"]);
+        assert_eq!(sig.notifications, [("Build".to_string(), "done in 3s".to_string()), (String::new(), "Tests passed".to_string())]);
+        assert_eq!(sig.progress, Some(Progress::Normal(5)));
+    }
+
+    #[test]
+    fn command_durations() {
+        let mut scanner = OscScanner::default();
+        let mut sig = Signals::default();
+        let mut out = Vec::new();
+        scanner.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", &mut sig, &mut out);
+        assert!(sig.at_prompt());
+        scanner.feed(b"sleep 1\r\n\x1b]133;C\x07", &mut sig, &mut out);
+        assert!(sig.command_started.is_some());
+        scanner.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ", &mut sig, &mut out);
+        assert!(sig.duration(1).is_some());
+        assert_eq!(sig.duration(2), None);
+        assert!(sig.command_started.is_none());
+        // Without C (and no Enter seen), there's no duration.
+        scanner.feed(b"\x1b]133;D;1\x07\x1b]133;A\x07", &mut sig, &mut out);
+        assert_eq!((sig.exit_code(2), sig.duration(2)), (Some(1), None));
     }
 
     #[test]

@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "nterm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -1395,14 +1395,16 @@ dependencies = [
  "parking_lot 0.13.0",
  "png",
  "pollster",
+ "regex",
  "serde",
  "serde_json",
+ "tauri-winrt-notification",
  "winit",
 ]
 
 [[package]]
 name = "nterm-claude"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1412,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-config"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -1422,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-git"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "log",
  "rustls",
@@ -1433,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-render"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -1448,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-sysmon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "log",
  "parking_lot 0.13.0",
@@ -1457,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "nterm-term"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2643,6 +2645,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-winrt-notification"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f37a6c354fd28fc9e322ed9bd47e3959576dad28c9d58ea1cf888cce1c7ccb36"
+dependencies = [
+ "thiserror 2.0.21",
+ "windows",
+ "windows-version",
+]
+
+[[package]]
 name = "termcolor"
 version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3549,6 +3562,15 @@ name = "windows-threading"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
+dependencies = [
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-version"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4060a1da109b9d0326b7262c8e12c84df67cc0dbc9e33cf49e01ccc2eb63631"
 dependencies = [
  "windows-link 0.2.1",
 ]

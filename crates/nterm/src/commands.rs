@@ -43,6 +43,18 @@ pub enum Action {
     CopyText(String),
     /// Paste this text (after the multi-line warning).
     PasteText(String),
+    /// Label what's on screen; typing a label copies it (or opens it).
+    QuickSelect,
+    QuickOpen,
+    CopyMode,
+    /// Type into every pane of the tab at once (toggle).
+    ToggleBroadcast,
+    /// Pick a command typed earlier, in any tab.
+    RecentCommands,
+    /// Type this at the prompt, without running it.
+    TypeText(String),
+    /// Write the pane's scrollback to a text file.
+    SaveScrollback,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +89,12 @@ pub fn actions() -> Vec<Command> {
         Command::new("Close tab", "", CloseTab),
         Command::new("Next tab", "Ctrl+Tab", NextTab),
         Command::new("Previous tab", "Ctrl+Shift+Tab", PrevTab),
+        Command::new("Quick select: copy a URL, path, hash, IP or number by its label", "Ctrl+Shift+Space", QuickSelect),
+        Command::new("Open a link or file by its label", "Ctrl+Shift+O", QuickOpen),
+        Command::new("Copy mode: select with the keyboard", "Ctrl+Shift+M", CopyMode),
+        Command::new("Recent commands (all tabs)", "Ctrl+Shift+H", RecentCommands),
+        Command::new("Broadcast typing to every pane in the tab (toggle)", "Ctrl+Shift+B", ToggleBroadcast),
+        Command::new("Save the scrollback to a file", "", SaveScrollback),
         Command::new("Copy selection", "Ctrl+C", Copy),
         Command::new("Paste", "Ctrl+V", Paste),
         Command::new("Select all", "", SelectAll),

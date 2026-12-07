@@ -2,7 +2,8 @@
 //! controls, status bar, and the profile menu.
 
 use alacritty_terminal::event::EventListener;
-use alacritty_terminal::index::Point;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
@@ -337,6 +338,53 @@ pub struct PaneView<'a, T: EventListener> {
     /// Finished commands' prompts on screen: (screen line, exit code), drawn in the
     /// gutter left of the text.
     pub marks: Vec<(usize, i32)>,
+    /// Quick select labels.
+    pub hints: Vec<HintView>,
+    /// Copy mode's cursor: (screen line, column).
+    pub copy_cursor: Option<(usize, usize)>,
+    /// The command whose output is on screen, while its prompt is scrolled away.
+    pub header: Option<HeaderView>,
+    pub scrollbar: Option<ScrollbarView>,
+    /// Typing goes to every pane in the tab.
+    pub broadcast: bool,
+}
+
+/// A quick select target: screen (line, column) of its first and last cells.
+#[derive(Debug, Clone)]
+pub struct HintView {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+    pub label: String,
+    /// How many of the label's letters have been typed.
+    pub typed: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct HeaderView {
+    pub command: String,
+    /// "✗ 101 · 12.3s"
+    pub detail: String,
+    pub failed: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScrollbarView {
+    pub track: Rect,
+    /// The visible part, as fractions of the whole: top and height.
+    pub thumb: (f32, f32),
+    /// Prompts and search hits: position (0–1) and color.
+    pub marks: Vec<(f32, Rgba)>,
+    pub alpha: f32,
+}
+
+impl ScrollbarView {
+    /// The scrollbar's thumb, in pixels.
+    pub fn thumb_rect(&self) -> Rect {
+        let min = self.track.w * 3.0;
+        let h = (self.track.h * self.thumb.1).max(min).min(self.track.h);
+        let y = self.track.y + (self.track.h - h) * (self.thumb.0 / (1.0 - self.thumb.1).max(1e-6)).clamp(0.0, 1.0);
+        Rect { y, h, ..self.track }
+    }
 }
 
 /// A hover preview: where a link goes, near the mouse.
@@ -523,6 +571,7 @@ pub(crate) fn paint<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCach
             let bg = palette.resolve(Color::Named(NamedColor::Background), pane.term.colors());
             rect(&mut layers.chrome_bg, pane.grid, with_alpha(bg, 0.32));
         }
+        paint_pane_extras(layers, cache, palette, layout, pane);
     }
     let line = layout.scale.round().max(1.0);
     for d in &ui.dividers {
@@ -1356,6 +1405,95 @@ fn paint_context_menu(layers: &mut Layers, cache: &mut GlyphCache, palette: &Pal
         let hw = text_width(cache, hint);
         text(&mut layers.overlay_fg, cache, r.x + pad, ty, label, color, false, r.w - 3.0 * pad - hw);
         text(&mut layers.overlay_fg, cache, r.x + r.w - pad - hw, ty, hint, mix(panel, fg, 0.4), false, hw + 1.0);
+    }
+}
+
+/// Quick select labels, copy mode's cursor, the sticky header, the scrollbar and the
+/// broadcast outline.
+fn paint_pane_extras<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, pane: &PaneView<'_, T>) {
+    let s = layout.scale;
+    let (cw, ch) = (layout.cell_w, layout.cell_h);
+    let g = pane.grid;
+    let cols = pane.term.columns();
+    let cell = |line: usize, col: usize| Rect { x: g.x + col as f32 * cw, y: g.y + line as f32 * ch, w: cw, h: ch };
+
+    if !pane.hints.is_empty() {
+        // Dim the text so the targets stand out.
+        let bg = palette.resolve(Color::Named(NamedColor::Background), pane.term.colors());
+        rect(&mut layers.chrome_bg, g, with_alpha(bg, 0.55));
+        let hi = mix(bg, palette.accent, 0.22);
+        for h in pane.hints.iter().filter(|h| h.typed <= h.label.len()) {
+            for line in h.start.0..=h.end.0.min(pane.lines.saturating_sub(1)) {
+                let from = if line == h.start.0 { h.start.1 } else { 0 };
+                let to = if line == h.end.0 { h.end.1 } else { cols.saturating_sub(1) };
+                let r = Rect { w: (to + 1 - from.min(to)) as f32 * cw, ..cell(line, from) };
+                rect(&mut layers.chrome_bg, r, with_alpha(hi, 0.85));
+                // The target's own text, on top of the dimming.
+                for col in from..=to {
+                    let c = pane.term.grid()[Point::new(Line(line as i32 - pane.term.grid().display_offset() as i32), Column(col))].c;
+                    glyph(&mut layers.chrome_fg, cache, g.x + col as f32 * cw, g.y + line as f32 * ch, GlyphKey { c, bold: false, italic: false }, palette.foreground);
+                }
+            }
+            let r = cell(h.start.0, h.start.1);
+            let w = (text_width(cache, &h.label) + 4.0 * s).round();
+            let badge = Rect { x: (r.x - 2.0 * s).round(), y: r.y, w, h: ch };
+            rrect(&mut layers.overlay_bg, badge, palette.colors[3], (3.0 * s).round());
+            let mut x = badge.x + 2.0 * s;
+            for (i, c) in h.label.chars().enumerate() {
+                let color = if i < h.typed { with_alpha(palette.background, 0.45) } else { [0.05, 0.05, 0.07, 1.0] };
+                glyph(&mut layers.overlay_fg, cache, x, r.y, GlyphKey { c: c.to_ascii_uppercase(), bold: true, italic: false }, color);
+                x += cw;
+            }
+        }
+    }
+
+    if let Some((line, col)) = pane.copy_cursor.filter(|&(l, _)| l < pane.lines) {
+        let r = cell(line, col);
+        let t = (s * 1.5).round().max(1.0);
+        rect(&mut layers.grid_bg, r, with_alpha(palette.colors[3], 0.35));
+        for e in [
+            Rect { h: t, ..r },
+            Rect { y: r.y + r.h - t, h: t, ..r },
+            Rect { w: t, ..r },
+            Rect { x: r.x + r.w - t, w: t, ..r },
+        ] {
+            rect(&mut layers.grid_fg, e, palette.colors[3]);
+        }
+    }
+
+    if let Some(h) = &pane.header {
+        let bg = mix(palette.background, palette.chrome, 0.6);
+        // Exactly the top row, plus the padding above it.
+        let bar = Rect { x: g.x - 4.0 * s, y: g.y - 4.0 * s, w: g.w + 8.0 * s, h: ch + 4.0 * s };
+        glow(&mut layers.chrome_bg, Rect { y: bar.y + bar.h - 4.0 * s, h: 10.0 * s, ..bar }, [0.0, 0.0, 0.0, 0.25], 5.0 * s);
+        rect(&mut layers.chrome_bg, bar, bg);
+        rect(&mut layers.chrome_bg, Rect { y: bar.y + bar.h - s.round().max(1.0), h: s.round().max(1.0), ..bar }, mix(bg, palette.foreground, 0.12));
+        let color = match h.failed {
+            Some(true) => palette.colors[1],
+            Some(false) => palette.colors[2],
+            None => mix(bg, palette.foreground, 0.5),
+        };
+        let ty = g.y;
+        let dw = text_width(cache, &h.detail);
+        text(&mut layers.chrome_fg, cache, g.x, ty, "↑", color, true, cw * 2.0);
+        text(&mut layers.chrome_fg, cache, g.x + cw * 2.0, ty, &h.command, palette.foreground, true, g.w - dw - cw * 4.0);
+        text(&mut layers.chrome_fg, cache, g.x + g.w - dw, ty, &h.detail, color, false, dw + 1.0);
+    }
+
+    if let Some(sb) = pane.scrollbar.as_ref().filter(|b| b.alpha > 0.0) {
+        let a = sb.alpha;
+        let fg = palette.foreground;
+        rrect(&mut layers.chrome_bg, sb.track, with_alpha(fg, 0.06 * a), sb.track.w / 2.0);
+        for &(at, color) in &sb.marks {
+            let y = (sb.track.y + at.clamp(0.0, 1.0) * (sb.track.h - 2.0 * s)).round();
+            rect(&mut layers.chrome_bg, Rect { x: sb.track.x - s, y, w: sb.track.w + 2.0 * s, h: (2.0 * s).round().max(2.0) }, with_alpha(color, a));
+        }
+        rrect(&mut layers.chrome_bg, sb.thumb_rect(), with_alpha(fg, 0.35 * a), sb.track.w / 2.0);
+    }
+
+    if pane.broadcast {
+        let r = g.inset(-5.0 * s, -5.0 * s);
+        outline(&mut layers.chrome_bg, r, with_alpha(palette.colors[3], 0.8), (1.5 * s).round().max(1.0));
     }
 }
 

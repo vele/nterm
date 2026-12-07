@@ -10,7 +10,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::Rgb;
 use nterm_config::{Config, Profile, ProfileKind};
-use nterm_render::{AgentsView, CLAUDE_COLOR, CommandsView, ContextMenuView, CursorView, Hit, INTRO_SECONDS, Layout, MenuView, PaneView, Palette, Rect, Renderer, Rgba, Segment, StatusView, TabView, TooltipView, Ui};
+use nterm_render::{AgentsView, CLAUDE_COLOR, CommandsView, ContextMenuView, CursorView, HeaderView, Hit, HintView, INTRO_SECONDS, Layout, MenuView, PaneView, Palette, Rect, Renderer, Rgba, ScrollbarView, Segment, StatusView, TabView, TooltipView, Ui};
 use nterm_git::{CheckState, GitWatcher, RepoStatus};
 use nterm_sysmon::{Monitor, human_bytes};
 use nterm_term::{GridSize, Pane, PaneId, Progress};
@@ -23,6 +23,8 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, UserAttentionType, 
 
 use crate::input::{self, MouseButton as TermButton};
 use crate::commands::{Action, Command};
+use crate::copymode::{CopyMode, Motion};
+use crate::quickselect::{Mode as QuickMode, Pick, QuickSelect};
 use crate::links::{FileTarget, Link};
 use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
@@ -39,6 +41,8 @@ pub struct Launch {
     pub claude_hooks: Option<bool>,
     /// `--render-demo DIR`: render screenshots offscreen and exit.
     pub render_demo: Option<std::path::PathBuf>,
+    /// `--test-notification`: show a desktop notification and exit.
+    pub test_notification: bool,
 }
 
 impl Launch {
@@ -56,6 +60,7 @@ impl Launch {
                 }
                 "--render-demo" => launch.render_demo = Some(args.next().ok_or("--render-demo needs a directory")?.into()),
                 "--install-claude-hooks" => launch.claude_hooks = Some(false),
+                "--test-notification" => launch.test_notification = true,
                 "--uninstall-claude-hooks" => launch.claude_hooks = Some(true),
                 "-h" | "--help" => return Err(USAGE.into()),
                 "-V" | "--version" => return Err(format!("nterm {}", env!("CARGO_PKG_VERSION"))),
@@ -93,6 +98,7 @@ pub const USAGE: &str = "usage: nterm [-p|--profile NAME] [-e|--exec COMMAND [AR
                              on Windows and in each WSL distro, after backing it up)
   --uninstall-claude-hooks   remove them again
   --render-demo DIR          render demo screenshots offscreen into DIR
+  --test-notification        show a desktop notification, to check they work
 ";
 
 pub const PALETTE_PLACEHOLDER: &str = "Type a command, a profile, or a tab…";
@@ -104,7 +110,15 @@ pub enum UserEvent {
     HistoryResults(u64, Vec<nterm_term::history::HistoryHit>),
     ConfigTick,
     Toast(String),
+    /// The global hotkey was pressed.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Hotkey,
+    /// A notification about this pane was clicked.
+    FocusPane(PaneId),
 }
+
+/// Lets the Win32 message hook (set before the event loop exists) reach the app.
+pub static PROXY: std::sync::Mutex<Option<EventLoopProxy<UserEvent>>> = std::sync::Mutex::new(None);
 
 /// One terminal in a tab.
 struct Slot {
@@ -116,11 +130,20 @@ struct Slot {
     claude: Option<nterm_claude::ClaudeSession>,
     /// A command to type once the shell is up (resuming Claude after a restore).
     pending: Option<(String, Instant)>,
+    /// The last finished command already looked at (by prompt number), for notifications.
+    seen_exit: u64,
+    /// Every prompt in the scrollback for the scrollbar, and what it was computed from.
+    prompt_marks: Option<(PromptKey, Vec<PromptMark>)>,
 }
+
+/// Prompts, exits, scrollback size, and when: the scrollbar's marks are redone when these change.
+type PromptKey = (u64, usize, usize, Instant);
+/// Where a prompt is in the scrollback (0–1) and its command's exit code.
+type PromptMark = (f32, Option<i32>);
 
 impl Slot {
     fn new(pane: Pane) -> Self {
-        Self { pane, exit_code: None, git_cwd: None, claude: None, pending: None }
+        Self { pane, exit_code: None, git_cwd: None, claude: None, pending: None, seen_exit: 0, prompt_marks: None }
     }
 }
 
@@ -136,12 +159,25 @@ struct Tab {
     activity: bool,
     /// A name you gave the tab, shown instead of the program's title.
     name: Option<String>,
+    /// Typing goes to every pane.
+    broadcast: bool,
 }
 
 impl Tab {
     fn new(slot: Slot) -> Self {
         let tree = Node::Leaf(slot.pane.id);
-        Self { slots: vec![slot], focus: 0, tree, zoomed: false, activity: false, name: None }
+        Self { slots: vec![slot], focus: 0, tree, zoomed: false, activity: false, name: None, broadcast: false }
+    }
+
+    /// Send typed input to the focused pane, or to every pane while broadcasting.
+    fn write_input(&self, bytes: Vec<u8>) {
+        if self.broadcast {
+            for s in self.slots.iter().filter(|s| !s.pane.exited) {
+                s.pane.write(bytes.clone());
+            }
+        } else {
+            self.pane().write(bytes);
+        }
     }
 
     fn slot(&self) -> &Slot {
@@ -263,6 +299,8 @@ struct PaletteState {
     prompt: Option<Prompt>,
     /// The text waiting on a paste confirmation.
     paste: Option<String>,
+    /// Commands typed earlier (for Recent commands): command, where.
+    recent: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +311,8 @@ enum Prompt {
     Agent,
     /// Confirm pasting several lines into a shell that would run each one.
     Paste,
+    /// Pick a command typed earlier.
+    Recent,
 }
 
 /// A right-click menu: label, shortcut hint, and what picking it does (None = disabled).
@@ -329,6 +369,13 @@ struct WindowState {
     next_frame: Option<Duration>,
     focused: bool,
     clipboard: Option<arboard::Clipboard>,
+    /// Quick select labels on the focused pane.
+    quick: Option<QuickSelect>,
+    copy_mode: Option<CopyMode>,
+    /// When a pane was last scrolled (the scrollbar shows for a moment after).
+    scrolled_at: Option<Instant>,
+    /// A scrollbar being dragged: the pane's slot.
+    scroll_drag: Option<usize>,
 }
 
 pub struct App {
@@ -350,6 +397,8 @@ pub struct App {
     session_tick: u32,
     /// The window's size when last not maximized, to restore it unmaximized.
     normal_size: Option<(f64, f64)>,
+    /// The global hotkey currently registered.
+    hotkey: String,
 }
 
 impl App {
@@ -404,6 +453,7 @@ impl App {
             owns_session: false,
             session_tick: 0,
             normal_size: None,
+            hotkey: String::new(),
         }
     }
 
@@ -630,6 +680,7 @@ impl App {
                 zoomed: saved.zoomed && n > 1,
                 activity: false,
                 name: saved.name,
+                broadcast: false,
             };
             if let Some(state) = self.state.as_mut() {
                 state.tabs.push(tab);
@@ -707,7 +758,7 @@ impl App {
     fn start_rename(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
         let query = state.tabs.get(state.active).and_then(|t| t.name.clone()).unwrap_or_default();
-        state.commands = Some(PaletteState { query, selected: 0, prompt: Some(Prompt::Rename), paste: None });
+        state.commands = Some(PaletteState { query, selected: 0, prompt: Some(Prompt::Rename), paste: None, recent: Vec::new() });
         state.window.request_redraw();
     }
 
@@ -719,7 +770,7 @@ impl App {
             return;
         }
         let Some(state) = self.state.as_mut() else { return };
-        state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Agent), paste: None });
+        state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Agent), paste: None, recent: Vec::new() });
         state.window.request_redraw();
     }
 
@@ -774,8 +825,122 @@ impl App {
         state.window.request_redraw();
     }
 
+    /// (Re-)register the global hotkey when the setting changes.
+    fn register_hotkey(&mut self) {
+        let want = self.config.window.global_hotkey.trim().to_string();
+        if want != self.hotkey {
+            self.hotkey = want.clone();
+            crate::hotkey::register(&want);
+        }
+    }
+
+    /// The global hotkey: bring nterm up, or put it away if it's already in front.
+    fn toggle_window(&mut self) {
+        let Some(state) = self.state.as_ref() else { return };
+        let w = &state.window;
+        if state.focused && w.is_minimized() != Some(true) {
+            w.set_minimized(true);
+        } else {
+            w.set_visible(true);
+            w.set_minimized(false);
+            w.focus_window();
+        }
+    }
+
+    /// Show the tab and pane a notification was about.
+    fn focus_pane(&mut self, id: PaneId) {
+        let Some(state) = self.state.as_ref() else { return };
+        state.window.set_minimized(false);
+        state.window.focus_window();
+        let Some((i, si)) = state.tabs.iter().enumerate().find_map(|(i, t)| t.index_of(id).map(|s| (i, s))) else { return };
+        self.select_tab(i);
+        self.focus_slot(si);
+    }
+
+    /// A desktop notification that brings back `pane` when clicked.
+    fn notify(&self, pane: PaneId, title: &str, body: &str) {
+        if !self.config.notifications.enabled {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        crate::notify::send(title, body, move || {
+            let _ = proxy.send_event(UserEvent::FocusPane(pane));
+        });
+    }
+
+    /// After output: report commands that finished while you weren't watching, and
+    /// pass on notifications programs asked for.
+    fn check_finished(&mut self, id: PaneId) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some((index, si)) = state.tabs.iter().enumerate().find_map(|(i, t)| t.index_of(id).map(|s| (i, s))) else { return };
+        let watching = state.focused && index == state.active && si == state.tabs[index].focus;
+        let visible = state.focused && index == state.active;
+        let tab_title = state.tabs[index].title().to_string();
+        let slot = &mut state.tabs[index].slots[si];
+        let (finished, asked) = {
+            let mut signals = slot.pane.signals.lock();
+            let asked = std::mem::take(&mut signals.notifications);
+            let last = signals.exits.back().copied().filter(|&(n, _)| n > slot.seen_exit);
+            let finished = last.map(|(n, code)| (n, code, signals.duration(n)));
+            (finished, asked)
+        };
+        let min = self.config.notifications.command_seconds;
+        let mut report = None;
+        if let Some((n, code, duration)) = finished {
+            slot.seen_exit = n;
+            if let Some(d) = duration.filter(|d| min > 0 && d.as_secs() >= min && !watching) {
+                let command = {
+                    let term = slot.pane.term.lock();
+                    crate::marks::prompt_line(&term, n).and_then(|l| crate::marks::command_text(&term, l))
+                };
+                let command = command.unwrap_or_else(|| "The command".into());
+                let took = crate::marks::human_duration(d);
+                let (title, body) = if code == 0 {
+                    (format!("✓ {}", middle_truncate(&command, 60)), format!("Finished in {took} · {tab_title}"))
+                } else {
+                    (format!("✗ {}", middle_truncate(&command, 60)), format!("Failed with exit code {code} after {took} · {tab_title}"))
+                };
+                report = Some((title, body));
+            }
+        }
+        if let Some((title, body)) = report {
+            if visible {
+                self.toast(format!("{title} — {body}"));
+            } else {
+                let tab = &mut state.tabs[index];
+                if index != state.active {
+                    tab.activity = true;
+                }
+                state.window.request_user_attention(Some(UserAttentionType::Informational));
+                if !state.focused {
+                    self.notify(id, &title, &body);
+                } else {
+                    self.toast(format!("{title} — {body}"));
+                }
+            }
+        }
+        if self.config.notifications.programs {
+            for (title, body) in asked {
+                let title = if title.is_empty() { tab_title.clone() } else { title };
+                if watching {
+                    self.toast(if body.is_empty() { title } else { format!("{title}: {body}") });
+                } else {
+                    if let Some(state) = self.state.as_ref() {
+                        state.window.request_user_attention(Some(UserAttentionType::Informational));
+                    }
+                    self.notify(id, &title, &body);
+                }
+            }
+        }
+    }
+
     fn after_tabs_changed(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
+        state.quick = None;
+        if state.copy_mode.take().is_some()
+            && let Some(tab) = state.tabs.get(state.active) {
+                tab.pane().term.lock().selection = None;
+            }
         let focused = state.focused;
         for (i, tab) in state.tabs.iter_mut().enumerate() {
             for (si, slot) in tab.slots.iter().enumerate() {
@@ -819,6 +984,7 @@ impl App {
                 if let Some(state) = self.state.as_mut() {
                     state.renderer.apply_config(&self.config);
                 }
+                self.register_hotkey();
                 self.relayout();
             }
             Err(e) => log::error!("config error, keeping the previous one: {e:#}"),
@@ -834,8 +1000,18 @@ impl App {
         let slot = &mut tab.slots[si];
         match event {
             TermEvent::Wakeup => {
-                if !slot.pane.signals.lock().claude.is_empty() {
+                let news = {
+                    let signals = slot.pane.signals.lock();
+                    if !signals.claude.is_empty() {
+                        state.window.request_redraw();
+                    }
+                    !signals.notifications.is_empty() || signals.exits.back().is_some_and(|&(n, _)| n > slot.seen_exit)
+                };
+                if news {
+                    self.check_finished(id);
+                    let Some(state) = self.state.as_mut() else { return };
                     state.window.request_redraw();
+                    return;
                 }
                 if is_active {
                     state.window.request_redraw();
@@ -924,7 +1100,7 @@ impl App {
         // Without bracketed paste the shell runs every line as it arrives: ask first.
         let bracketed = state.tabs.get(state.active).is_some_and(|t| t.pane().term.lock().mode().contains(TermMode::BRACKETED_PASTE));
         if self.config.clipboard.warn_multiline && !bracketed && text.trim_end().contains('\n') {
-            state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Paste), paste: Some(text) });
+            state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Paste), paste: Some(text), recent: Vec::new() });
             state.window.request_redraw();
             return true;
         }
@@ -938,7 +1114,7 @@ impl App {
             let pane = tab.pane();
             let mode = *pane.term.lock().mode();
             pane.scroll(Scroll::Bottom);
-            pane.write(input::paste_bytes(text, mode));
+            tab.write_input(input::paste_bytes(text, mode));
         }
     }
 
@@ -1073,6 +1249,14 @@ impl App {
                 out.push(Command::new("Paste as one line", "", Action::PasteText(one_line)));
                 return out;
             }
+            Some((Prompt::Recent, _)) => {
+                if let Some(p) = state.commands.as_ref() {
+                    for (cmd, tab) in &p.recent {
+                        out.push(Command::new(cmd.clone(), tab.clone(), Action::TypeText(cmd.clone())));
+                    }
+                }
+                return out;
+            }
             Some((Prompt::Agent, task)) => {
                 let label = if task.is_empty() {
                     "Start Claude in a new worktree, and tell it there".to_string()
@@ -1157,6 +1341,250 @@ impl App {
             }
         }
         state.window.request_redraw();
+    }
+
+    /// Label what's on the focused pane's screen.
+    fn start_quick(&mut self, mode: QuickMode) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(g) = Self::focused_geom(state) else { return };
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let pane = tab.pane();
+        let posix = posix_paths(&pane.profile);
+        let distro = wsl_distro(&pane.profile);
+        let cwd = pane.signals.lock().cwd.clone();
+        let hints = {
+            let term = pane.term.lock();
+            crate::quickselect::find(&term, g.lines, |kind, text| match mode {
+                QuickMode::Copy => true,
+                QuickMode::Open => match kind {
+                    crate::quickselect::Kind::Url => true,
+                    crate::quickselect::Kind::Path => {
+                        let refs = crate::links::find_paths(&text.chars().collect::<Vec<_>>());
+                        refs.first().is_some_and(|(_, _, f)| crate::links::resolve_file(f, cwd.as_deref(), posix, distro.as_deref()).is_some())
+                    }
+                    _ => false,
+                },
+            })
+        };
+        if hints.is_empty() {
+            self.toast(if mode == QuickMode::Open { "No links or files on screen" } else { "Nothing to pick on screen" });
+            return;
+        }
+        state.link = None;
+        state.quick = Some(QuickSelect { mode, hints, typed: String::new() });
+        state.window.request_redraw();
+    }
+
+    fn handle_quick_key(&mut self, event: &KeyEvent) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(quick) = state.quick.as_mut() else { return };
+        let shift = state.modifiers.shift_key();
+        let picked = match &event.logical_key {
+            Key::Named(NamedKey::Backspace) => {
+                quick.typed.pop();
+                None
+            }
+            Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super) => None,
+            _ => match event.text.as_deref().and_then(|t| t.chars().next()).filter(|c| c.is_ascii_alphabetic()) {
+                Some(c) => match quick.type_char(c) {
+                    Pick::Chosen(i) => Some((quick.mode, quick.hints[i].clone())),
+                    Pick::More | Pick::Miss => None,
+                },
+                // Escape, or anything else, leaves.
+                None => {
+                    state.quick = None;
+                    None
+                }
+            },
+        };
+        state.window.request_redraw();
+        let Some((mode, hint)) = picked else { return };
+        state.quick = None;
+        match mode {
+            QuickMode::Copy if shift => self.paste_text(&hint.text),
+            QuickMode::Copy => {
+                if let Some(cb) = state.clipboard.as_mut() {
+                    let _ = cb.set_text(hint.text.clone());
+                }
+                self.toast(format!("Copied {}", middle_truncate(&hint.text, 60)));
+            }
+            QuickMode::Open => {
+                if hint.kind == crate::quickselect::Kind::Url {
+                    open_url(&hint.text);
+                    self.toast(format!("Opening {}", middle_truncate(&hint.text, 60)));
+                } else {
+                    let Some(tab) = state.tabs.get(state.active) else { return };
+                    let pane = tab.pane();
+                    let cwd = pane.signals.lock().cwd.clone();
+                    let file = crate::links::find_paths(&hint.text.chars().collect::<Vec<_>>()).into_iter().next().map(|(_, _, f)| f);
+                    let target = file.as_ref().and_then(|f| {
+                        let found = crate::links::resolve_file(f, cwd.as_deref(), posix_paths(&pane.profile), wsl_distro(&pane.profile).as_deref())?;
+                        Some(FileTarget { line: f.line, col: f.col, ..found })
+                    });
+                    if let Some(t) = target {
+                        self.open_file(&t);
+                        self.toast(format!("Opening {}", middle_truncate(&hint.text, 60)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_copy_mode(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let mut term = tab.pane().term.lock();
+        term.selection = None;
+        state.copy_mode = Some(CopyMode::new(&term));
+        drop(term);
+        state.link = None;
+        state.window.request_redraw();
+    }
+
+    fn handle_copy_mode_key(&mut self, event: &KeyEvent) {
+        let Some(state) = self.state.as_mut() else { return };
+        let mods = state.modifiers;
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let Some(cm) = state.copy_mode.as_mut() else { return };
+        let mut term = tab.pane().term.lock();
+        let ch = event.text.as_deref().and_then(|t| t.chars().next()).filter(|c| !c.is_control());
+        let phys = input::physical_char(event.physical_key);
+        let ctrl = mods.control_key();
+        let motion = match (&event.logical_key, ch) {
+            (Key::Named(NamedKey::ArrowLeft), _) | (_, Some('h')) => Some(Motion::Left),
+            (Key::Named(NamedKey::ArrowRight), _) | (_, Some('l')) => Some(Motion::Right),
+            (Key::Named(NamedKey::ArrowUp), _) | (_, Some('k')) => Some(Motion::Up),
+            (Key::Named(NamedKey::ArrowDown), _) | (_, Some('j')) => Some(Motion::Down),
+            (Key::Named(NamedKey::Home), _) if ctrl => Some(Motion::Top),
+            (Key::Named(NamedKey::End), _) if ctrl => Some(Motion::Bottom),
+            (Key::Named(NamedKey::Home), _) | (_, Some('0')) => Some(Motion::LineStart),
+            (Key::Named(NamedKey::End), _) | (_, Some('$')) => Some(Motion::LineEnd),
+            (_, Some('^')) => Some(Motion::FirstNonBlank),
+            (Key::Named(NamedKey::PageUp), _) => Some(Motion::PageUp),
+            (Key::Named(NamedKey::PageDown), _) => Some(Motion::PageDown),
+            _ if ctrl && phys == Some('u') => Some(Motion::HalfUp),
+            _ if ctrl && phys == Some('d') => Some(Motion::HalfDown),
+            (_, Some('w')) => Some(Motion::WordNext),
+            (_, Some('b')) => Some(Motion::WordPrev),
+            (_, Some('e')) => Some(Motion::WordEnd),
+            (_, Some('g')) => Some(Motion::Top),
+            (_, Some('G')) => Some(Motion::Bottom),
+            (_, Some('[')) | (_, Some('{')) => Some(Motion::PrevPrompt),
+            (_, Some(']')) | (_, Some('}')) => Some(Motion::NextPrompt),
+            _ => None,
+        };
+        if let Some(m) = motion {
+            // Shift+arrows select as they go.
+            if mods.shift_key() && matches!(event.logical_key, Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Home | NamedKey::End)) {
+                cm.ensure_selection();
+            }
+            cm.motion(&mut term, m);
+            drop(term);
+            state.window.request_redraw();
+            return;
+        }
+        let copy = matches!(event.logical_key, Key::Named(NamedKey::Enter)) || ch == Some('y') || (ctrl && phys == Some('c'));
+        if copy {
+            let text = cm.text(&term);
+            term.selection = None;
+            drop(term);
+            state.copy_mode = None;
+            if let Some(text) = text {
+                let n = text.lines().count();
+                if let Some(cb) = state.clipboard.as_mut() {
+                    let _ = cb.set_text(text);
+                }
+                self.toast(if n > 1 { format!("Copied {n} lines") } else { "Copied".into() });
+            }
+            if let Some(s) = self.state.as_ref() {
+                s.window.request_redraw();
+            }
+            return;
+        }
+        match (&event.logical_key, ch) {
+            (_, Some('v')) if ctrl || mods.alt_key() => cm.toggle_selection(&mut term, SelectionType::Block),
+            _ if ctrl && phys == Some('v') => cm.toggle_selection(&mut term, SelectionType::Block),
+            (_, Some('v')) => cm.toggle_selection(&mut term, SelectionType::Simple),
+            (_, Some('V')) => cm.toggle_selection(&mut term, SelectionType::Lines),
+            (Key::Named(NamedKey::Escape), _) | (_, Some('q')) => {
+                term.selection = None;
+                drop(term);
+                state.copy_mode = None;
+            }
+            _ if ctrl && mods.shift_key() && phys == Some('m') => {
+                term.selection = None;
+                drop(term);
+                state.copy_mode = None;
+            }
+            _ => {}
+        }
+        state.window.request_redraw();
+    }
+
+    fn toggle_broadcast(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get_mut(state.active) else { return };
+        if tab.slots.len() < 2 && !tab.broadcast {
+            self.toast("Broadcast types into every pane of a tab: split it first (Alt+Shift+D)");
+            return;
+        }
+        tab.broadcast = !tab.broadcast;
+        let msg = if tab.broadcast { format!("Typing goes to all {} panes: Ctrl+Shift+B to stop", tab.slots.len()) } else { "Broadcast off".into() };
+        self.toast(msg);
+    }
+
+    /// Commands typed at prompts in every pane, newest first, for the palette.
+    fn show_recent(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        let mut recent: Vec<(String, String)> = Vec::new();
+        // The active tab's commands come first.
+        let order: Vec<usize> = std::iter::once(state.active).chain((0..state.tabs.len()).filter(|&i| i != state.active)).collect();
+        let mut any_marks = false;
+        for i in order {
+            let tab = &state.tabs[i];
+            for slot in &tab.slots {
+                if slot.pane.signals.lock().prompts == 0 {
+                    continue;
+                }
+                any_marks = true;
+                let term = slot.pane.term.lock();
+                for (line, _) in crate::marks::prompts(&term).into_iter().rev() {
+                    if let Some(cmd) = crate::marks::command_text(&term, line)
+                        && !recent.iter().any(|(c, _)| *c == cmd) {
+                            recent.push((cmd, tab.title().to_string()));
+                        }
+                    if recent.len() >= 300 {
+                        break;
+                    }
+                }
+            }
+        }
+        if recent.is_empty() {
+            self.toast(if any_marks { "No commands yet" } else { "Recent commands need shell integration: see \"shell integration\" in the palette" });
+            return;
+        }
+        state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Recent), paste: None, recent });
+        state.window.request_redraw();
+    }
+
+    /// Write the focused pane's scrollback to a file in Downloads.
+    fn save_scrollback(&mut self) {
+        let Some(state) = self.state.as_ref() else { return };
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let text = {
+            let term = tab.pane().term.lock();
+            let grid = term.grid();
+            term.bounds_to_string(Point::new(grid.topmost_line(), Column(0)), Point::new(grid.bottommost_line(), grid.last_column()))
+        };
+        let text = text.trim_end().to_string() + "\n";
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_default();
+        let dir = Some(home.join("Downloads")).filter(|d| d.is_dir()).unwrap_or(home);
+        let name: String = tab.title().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).take(40).collect();
+        let path = dir.join(format!("nterm-{}-{}.txt", name.trim_matches('-'), chrono::Local::now().format("%Y%m%d-%H%M%S")));
+        match std::fs::write(&path, &text) {
+            Ok(()) => self.toast(format!("Saved {} lines to {}", text.lines().count(), path.display())),
+            Err(e) => self.toast(format!("Couldn't save: {e}")),
+        }
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -1313,6 +1741,19 @@ impl App {
                 self.toast("Copied");
             }
             Action::PasteText(text) => self.paste_text(&text),
+            Action::TypeText(text) => {
+                if let Some(tab) = state.tabs.get(state.active) {
+                    tab.pane().scroll(Scroll::Bottom);
+                    let mode = *tab.pane().term.lock().mode();
+                    tab.write_input(input::paste_bytes(&text, mode));
+                }
+            }
+            Action::QuickSelect => self.start_quick(QuickMode::Copy),
+            Action::QuickOpen => self.start_quick(QuickMode::Open),
+            Action::CopyMode => self.start_copy_mode(),
+            Action::ToggleBroadcast => self.toggle_broadcast(),
+            Action::RecentCommands => self.show_recent(),
+            Action::SaveScrollback => self.save_scrollback(),
             Action::SetTheme(name) => {
                 self.config.theme.name = name.clone();
                 state.renderer.set_theme(&self.config.theme.resolve());
@@ -1430,6 +1871,15 @@ impl App {
             return;
         }
 
+        if state.quick.is_some() {
+            self.handle_quick_key(&event);
+            return;
+        }
+        if state.copy_mode.is_some() {
+            self.handle_copy_mode_key(&event);
+            return;
+        }
+
         // Profile menu has the keyboard while open.
         if let Some(menu) = state.menu.as_mut() {
             let n = self.profiles.len();
@@ -1485,6 +1935,11 @@ impl App {
                     self.ask_agent_task();
                     return;
                 }
+                (_, Key::Named(NamedKey::Space)) => return self.start_quick(QuickMode::Copy),
+                (Some('o'), _) => return self.start_quick(QuickMode::Open),
+                (Some('m'), _) => return self.start_copy_mode(),
+                (Some('b'), _) => return self.toggle_broadcast(),
+                (Some('h'), _) => return self.show_recent(),
                 // Scrollback, Windows Terminal style.
                 (_, Key::Named(k @ (NamedKey::Home | NamedKey::End | NamedKey::ArrowUp | NamedKey::ArrowDown))) => {
                     if let Some(t) = state.tabs.get(state.active) {
@@ -1502,6 +1957,7 @@ impl App {
                         };
                         term.scroll_display(scroll);
                     }
+                    state.scrolled_at = Some(Instant::now());
                     state.window.request_redraw();
                     return;
                 }
@@ -1637,8 +2093,17 @@ impl App {
                 let mut term = tab.pane().term.lock();
                 term.selection = None;
                 term.scroll_display(Scroll::Bottom);
+                // Enter at a prompt starts a command: time it (for shells that don't say).
+                if bytes == b"\r" && !mode.contains(TermMode::ALT_SCREEN) {
+                    for slot in tab.slots.iter().filter(|s| tab.broadcast || s.pane.id == tab.pane().id) {
+                        let mut signals = slot.pane.signals.lock();
+                        if signals.at_prompt() && signals.command_started.is_none() {
+                            signals.command_started = Some(Instant::now());
+                        }
+                    }
+                }
             }
-            tab.pane().write(bytes);
+            tab.write_input(bytes);
         }
     }
 
@@ -1699,7 +2164,7 @@ impl App {
             state.window.request_redraw();
             return;
         }
-        if !pressed && button == MouseButton::Left && (state.drag.take().is_some() | state.tab_drag.take().is_some()) {
+        if !pressed && button == MouseButton::Left && (state.drag.take().is_some() | state.tab_drag.take().is_some() | state.scroll_drag.take().is_some()) {
             return;
         }
         if state.context.is_some() {
@@ -1788,6 +2253,36 @@ impl App {
             }
             return;
         }
+
+        // The scrollbar and the sticky command header.
+        if pressed && button == MouseButton::Left
+            && let Some(g) = Self::geom_at(state, x, y) {
+                let s = layout.scale;
+                let track = scrollbar_track(&layout, &g);
+                let scrolled = state.scrolled_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
+                let slot = state.tabs.get(state.active).and_then(|t| t.slots.get(g.slot));
+                let (offset, history) = slot.map_or((0, 0), |s| {
+                    let term = s.pane.term.lock();
+                    (term.grid().display_offset(), term.grid().history_size())
+                });
+                if history > 0 && (offset > 0 || scrolled || state.search.is_some()) && x >= track.x - 6.0 * s && x <= track.x + track.w + 6.0 * s && y >= track.y && y <= track.y + track.h {
+                    state.scroll_drag = Some(g.slot);
+                    Self::scroll_to(state, g.slot, y);
+                    return;
+                }
+                if offset > 0 && y >= g.grid.y - 4.0 * s && y < g.grid.y + layout.cell_h
+                    && let Some(slot) = slot {
+                        let mut term = slot.pane.term.lock();
+                        let header = crate::marks::header(&term, &slot.pane.signals.lock());
+                        if let Some(h) = header {
+                            // Bring the command's prompt to the top.
+                            term.scroll_display(Scroll::Delta(-h.line.0 - offset as i32));
+                            drop(term);
+                            state.window.request_redraw();
+                            return;
+                        }
+                    }
+            }
 
         // Split panes: drag a divider, or click a pane to give it the keyboard.
         if pressed && button == MouseButton::Left
@@ -1907,6 +2402,10 @@ impl App {
                 }
             return;
         }
+        if let Some(slot) = state.scroll_drag {
+            Self::scroll_to(state, slot, y);
+            return;
+        }
         if let Some(d) = state.drag.clone() {
             let ratio = match d.dir {
                 Dir::Right => (x - d.span.x) / d.span.w.max(1.0),
@@ -1953,6 +2452,25 @@ impl App {
         }
     }
 
+    /// Scroll a pane so the scrollbar's thumb is centered at `y`.
+    fn scroll_to(state: &mut WindowState, slot: usize, y: f32) {
+        let layout = state.renderer.layout();
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let Some(g) = tab_geometry(&layout, tab).0.into_iter().find(|g| g.slot == slot) else { return };
+        let Some(s) = tab.slots.get(slot) else { return };
+        let track = scrollbar_track(&layout, &g);
+        let mut term = s.pane.term.lock();
+        let grid = term.grid();
+        let (history, screen, offset) = (grid.history_size() as f32, grid.screen_lines() as f32, grid.display_offset() as i32);
+        let at = ((y - track.y) / track.h.max(1.0)).clamp(0.0, 1.0);
+        let top = at * (history + screen) - screen / 2.0;
+        let target = (history - top).round().clamp(0.0, history) as i32;
+        term.scroll_display(Scroll::Delta(target - offset));
+        drop(term);
+        state.scrolled_at = Some(Instant::now());
+        state.window.request_redraw();
+    }
+
     /// Find the link under the mouse while Ctrl is held.
     /// What's under the mouse: a URL, an OSC 8 link, or a file path that exists.
     fn update_link(state: &mut WindowState, file_paths: bool) {
@@ -1995,7 +2513,7 @@ impl App {
             None => candidate,
         };
         let (start, end, file) = candidate?;
-        let posix = matches!(pane.profile.kind, ProfileKind::Wsl | ProfileKind::GitBash | ProfileKind::Unix) || (!cfg!(windows) && pane.profile.kind == ProfileKind::User);
+        let posix = posix_paths(&pane.profile);
         let distro = wsl_distro(&pane.profile);
         let key = (file.path.clone(), cwd.clone());
         let found = match &state.file_cache {
@@ -2037,11 +2555,14 @@ impl App {
             ("Copy".to_string(), "Ctrl+C".to_string(), has_selection.then_some(Action::Copy)),
             ("Paste".into(), "Ctrl+V".into(), has_text.then_some(Action::Paste)),
             ("Select all".into(), String::new(), Some(Action::SelectAll)),
+            ("Quick select".into(), "Ctrl+Shift+Space".into(), Some(Action::QuickSelect)),
+            ("Copy mode".into(), "Ctrl+Shift+M".into(), Some(Action::CopyMode)),
             ("Copy last command's output".into(), String::new(), marked.then_some(Action::CopyLastOutput)),
             ("Search…".into(), "Ctrl+Shift+F".into(), Some(Action::Search)),
             ("Split right".into(), "Alt+Shift+=".into(), Some(Action::SplitRight)),
             ("Split down".into(), "Alt+Shift+-".into(), Some(Action::SplitDown)),
             (if split { "Close pane" } else { "Close tab" }.into(), "Ctrl+Shift+W".into(), Some(Action::ClosePane)),
+            ("Save output to a file".into(), String::new(), Some(Action::SaveScrollback)),
             ("Clear scrollback".into(), String::new(), Some(Action::ClearScrollback)),
         ]);
         state.link = None;
@@ -2111,6 +2632,7 @@ impl App {
             pane.write(seq.repeat(lines.unsigned_abs() as usize));
         } else {
             pane.scroll(Scroll::Delta(lines));
+            state.scrolled_at = Some(Instant::now());
             state.window.request_redraw();
         }
     }
@@ -2132,6 +2654,19 @@ impl App {
                 CLAUDE_COLOR
             };
             status.badge = Some((crate::claude::status_badge(session), color));
+        }
+        // Modes you're in say so, and how to get out.
+        let palette = state.renderer.palette();
+        if state.copy_mode.is_some() {
+            status.badge = Some(("COPY MODE  arrows/hjkl w b e · v select · V lines · y copy · Esc".into(), palette.colors[3]));
+        } else if let Some(q) = &state.quick {
+            let text = match q.mode {
+                QuickMode::Copy => "QUICK SELECT  type a label to copy it · Shift+label types it · Esc",
+                QuickMode::Open => "OPEN  type a label to open it · Esc",
+            };
+            status.badge = Some((text.into(), palette.colors[3]));
+        } else if tab.broadcast {
+            status.badge = Some((format!("BROADCAST  typing goes to all {} panes · Ctrl+Shift+B stops", tab.slots.len()), palette.colors[3]));
         }
         // With Claude's badge showing, the profile name and foreground process are noise.
         let mut left = if status.badge.is_some() { Vec::new() } else { vec![pane.profile.name.clone()] };
@@ -2187,8 +2722,10 @@ impl App {
         let Some(state) = self.state.as_mut() else { return };
         let now = SystemTime::now();
         let mut attention = false;
+        let mut notes = Vec::new();
         for (i, tab) in state.tabs.iter_mut().enumerate() {
             let focus = tab.focus;
+            let title = tab.title().to_string();
             for (si, slot) in tab.slots.iter_mut().enumerate() {
                 let payloads = std::mem::take(&mut slot.pane.signals.lock().claude);
                 let t = crate::claude::apply_payloads(&mut slot.claude, payloads, now);
@@ -2199,11 +2736,25 @@ impl App {
                         tab.activity = true;
                     }
                     attention = true;
+                    if !state.focused && let Some(c) = slot.claude.as_ref() {
+                        let (head, body) = if t.needs_input {
+                            ("Claude Code needs you", c.attention.clone().unwrap_or_else(|| "Waiting for your input".into()))
+                        } else {
+                            ("Claude Code finished", c.last_prompt.as_ref().map(|p| format!("\u{201c}{p}\u{201d}")).unwrap_or_default())
+                        };
+                        let body = if body.is_empty() { title.clone() } else { format!("{body} · {title}") };
+                        notes.push((slot.pane.id, head, body));
+                    }
                 }
             }
         }
         if attention {
             state.window.request_user_attention(Some(UserAttentionType::Informational));
+        }
+        if self.config.notifications.claude {
+            for (id, head, body) in notes {
+                self.notify(id, head, &body);
+            }
         }
     }
 
@@ -2244,6 +2795,19 @@ impl App {
             state.theme_preview = preview;
         }
 
+        // Scrollbars first: they update each pane's cached prompt positions.
+        let searching = state.search.is_some();
+        let scrolled = state.scrolled_at.map(|t| t.elapsed().as_secs_f32());
+        let sb_layout = state.renderer.layout();
+        let sb_geoms = state.tabs.get(state.active).map(|t| tab_geometry(&sb_layout, t).0).unwrap_or_default();
+        let scrollbars: Vec<Option<ScrollbarView>> = sb_geoms
+            .iter()
+            .map(|g| {
+                let slot = state.tabs.get_mut(state.active)?.slots.get_mut(g.slot)?;
+                scrollbar_view(slot, &sb_layout, g, searching, scrolled, state.renderer.palette())
+            })
+            .collect();
+        let scrollbar_fading = scrollbars.iter().flatten().any(|b| b.alpha > 0.0 && b.alpha < 1.0) || scrolled.is_some_and(|t| t < 1.5);
         let signals: Vec<_> = state.tabs.iter().map(|t| t.pane().signals.lock().progress).collect();
         let tabs: Vec<TabView> = state
             .tabs
@@ -2332,6 +2896,7 @@ impl App {
                 Some(Prompt::Rename) => "New name for this tab…",
                 Some(Prompt::Agent) => "What should Claude work on? It gets its own git worktree and tab…",
                 Some(Prompt::Paste) => "This shell runs each pasted line as it arrives. Paste anyway?",
+                Some(Prompt::Recent) => "Recent commands: Enter types it at the prompt (without running it)…",
                 None => PALETTE_PLACEHOLDER,
             };
             CommandsView { query, placeholder, items, selected }
@@ -2368,10 +2933,16 @@ impl App {
             panes: geoms
                 .iter()
                 .zip(&guards)
-                .map(|(g, t)| {
-                    let signals = state.tabs[state.active].slots[g.slot].pane.signals.lock();
+                .zip(scrollbars)
+                .map(|((g, t), scrollbar)| {
+                    let tab = &state.tabs[state.active];
+                    let signals = tab.slots[g.slot].pane.signals.lock();
                     let marks = crate::marks::visible(t, &signals, g.lines);
-                    PaneView { term: t, grid: g.grid, lines: g.lines, focused: g.slot == focus, marks }
+                    let focused = g.slot == focus;
+                    let hints = state.quick.as_ref().filter(|_| focused).map(|q| hint_views(q, t, g.lines)).unwrap_or_default();
+                    let copy_cursor = state.copy_mode.as_ref().filter(|_| focused).and_then(|c| c.screen_cursor(t, g.lines));
+                    let header = if hints.is_empty() { crate::marks::header(t, &signals).map(|h| header_view(&h, &signals)) } else { None };
+                    PaneView { term: t, grid: g.grid, lines: g.lines, focused, marks, hints, copy_cursor, header, scrollbar, broadcast: tab.broadcast }
                 })
                 .collect(),
             dividers: dividers.iter().map(|d| d.rect).collect(),
@@ -2401,7 +2972,7 @@ impl App {
 
         // Animations redraw on a timer rather than every vsync: smooth ones at ~60 fps,
         // the rest (caret, spinners, pulsing Claude marks, blinking) slower.
-        state.next_frame = if intro.is_some() || gliding || toast.is_some() {
+        state.next_frame = if intro.is_some() || gliding || toast.is_some() || scrollbar_fading {
             Some(Duration::from_millis(16))
         } else if blinking || state.search.is_some() || state.commands.is_some() {
             Some(Duration::from_millis(33))
@@ -2418,12 +2989,111 @@ impl App {
     }
 }
 
+/// Where a pane's scrollbar goes: in the padding at its right edge.
+fn scrollbar_track(layout: &Layout, g: &PaneGeom) -> Rect {
+    let s = layout.scale;
+    let w = (4.0 * s).round().max(3.0);
+    let x = (g.area.x + g.area.w - w - (4.0 * s).round()).max(g.grid.x + g.grid.w + s);
+    Rect { x, y: g.grid.y, w, h: g.grid.h }
+}
+
+/// The scrollbar, while scrolled back, searching, or just after scrolling; with
+/// the scrollback's prompts marked green / red.
+fn scrollbar_view(slot: &mut Slot, layout: &Layout, g: &PaneGeom, searching: bool, scrolled: Option<f32>, palette: &Palette) -> Option<ScrollbarView> {
+    let term = slot.pane.term.lock();
+    let grid = term.grid();
+    let history = grid.history_size();
+    if history == 0 || term.mode().contains(TermMode::ALT_SCREEN) {
+        return None;
+    }
+    let offset = grid.display_offset();
+    let alpha = if offset > 0 || searching {
+        1.0
+    } else {
+        let t = scrolled?;
+        (1.0 - (t - 1.0) / 0.4).clamp(0.0, 1.0)
+    };
+    if alpha <= 0.0 {
+        return None;
+    }
+    let screen = grid.screen_lines();
+    let total = (history + screen) as f32;
+    let (prompts, exits) = {
+        let signals = slot.pane.signals.lock();
+        (signals.prompts, signals.exits.len())
+    };
+    let fresh = slot.prompt_marks.as_ref().is_some_and(|((p, e, h, at), _)| *p == prompts && *e == exits && *h == history && at.elapsed() < Duration::from_secs(1));
+    if !fresh && prompts > 0 {
+        let signals = slot.pane.signals.lock();
+        let marks = crate::marks::prompts(&term).into_iter().map(|(line, n)| ((line.0 + history as i32) as f32 / total, signals.exit_code(n))).collect();
+        slot.prompt_marks = Some(((prompts, exits, history, Instant::now()), marks));
+    }
+    let marks = slot
+        .prompt_marks
+        .as_ref()
+        .filter(|_| prompts > 0)
+        .map(|(_, m)| {
+            m.iter()
+                .map(|&(at, code)| {
+                    let color = match code {
+                        Some(0) => palette.colors[2],
+                        Some(_) => palette.colors[1],
+                        None => nterm_render::palette::mix(palette.background, palette.foreground, 0.5),
+                    };
+                    (at, color)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ScrollbarView {
+        track: scrollbar_track(layout, g),
+        thumb: ((history - offset) as f32 / total, screen as f32 / total),
+        marks,
+        alpha,
+    })
+}
+
+fn hint_views<T: alacritty_terminal::event::EventListener>(q: &QuickSelect, term: &alacritty_terminal::Term<T>, lines: usize) -> Vec<HintView> {
+    let offset = term.grid().display_offset() as i32;
+    q.hints
+        .iter()
+        .filter(|h| h.label.starts_with(&q.typed))
+        .filter_map(|h| {
+            let (l0, l1) = (h.start.line.0 + offset, h.end.line.0 + offset);
+            (l0 >= 0 && (l0 as usize) < lines).then(|| HintView {
+                start: (l0 as usize, h.start.column.0),
+                end: (l1.max(l0) as usize, h.end.column.0),
+                label: h.label.clone(),
+                typed: q.typed.len(),
+            })
+        })
+        .collect()
+}
+
+fn header_view(h: &crate::marks::Header, signals: &nterm_term::Signals) -> HeaderView {
+    let mut detail = match h.code {
+        Some(0) => "✓".to_string(),
+        Some(c) => format!("✗ {c}"),
+        None if h.prompt == signals.prompts => "running".to_string(),
+        None => String::new(),
+    };
+    if let Some(d) = h.duration {
+        detail = if detail.is_empty() { crate::marks::human_duration(d) } else { format!("{detail} · {}", crate::marks::human_duration(d)) };
+    }
+    HeaderView { command: h.command.clone(), detail, failed: h.code.map(|c| c != 0) }
+}
+
 /// Every pane running Claude Code, as (tab, slot), in order.
 fn agent_slots(tabs: &[Tab]) -> Vec<(usize, usize)> {
     tabs.iter()
         .enumerate()
         .flat_map(|(i, t)| t.slots.iter().enumerate().filter(|(_, s)| s.claude.is_some()).map(move |(si, _)| (i, si)))
         .collect()
+}
+
+/// Whether the profile's shell spells paths with / (WSL, Git Bash, Unix shells).
+fn posix_paths(p: &Profile) -> bool {
+    matches!(p.kind, ProfileKind::Wsl | ProfileKind::GitBash | ProfileKind::Unix) || (!cfg!(windows) && p.kind == ProfileKind::User)
 }
 
 /// The WSL distro a profile runs in (`wsl.exe -d <name>`).
@@ -2700,7 +3370,12 @@ impl ApplicationHandler<UserEvent> for App {
             next_frame: None,
             focused: true,
             clipboard: arboard::Clipboard::new().ok(),
+            quick: None,
+            copy_mode: None,
+            scrolled_at: None,
+            scroll_drag: None,
         });
+        self.register_hotkey();
         if let Some(session) = restore {
             self.restore_session(session);
         }
@@ -2733,6 +3408,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Toast(msg) => self.toast(msg),
+            UserEvent::Hotkey => self.toggle_window(),
+            UserEvent::FocusPane(id) => self.focus_pane(id),
             UserEvent::HistoryResults(generation, hits) => {
                 if let Some(state) = self.state.as_mut() {
                     if let Some(search) = state.search.as_mut() {
@@ -2789,7 +3466,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Ime(Ime::Commit(text)) => {
                 if let Some(state) = self.state.as_ref()
                     && let Some(tab) = state.tabs.get(state.active) {
-                        tab.pane().write(text.into_bytes());
+                        tab.write_input(text.into_bytes());
                     }
             }
             WindowEvent::CursorMoved { position, .. } => self.handle_mouse_move(position),
@@ -2845,7 +3522,7 @@ mod tests {
             kind: ProfileKind::Wsl,
             ..Default::default()
         }];
-        let l = Launch { profiles: vec!["ubuntu".into()], exec: Some(vec!["htop".into()]), claude_hooks: None, render_demo: None };
+        let l = Launch { profiles: vec!["ubuntu".into()], exec: Some(vec!["htop".into()]), claude_hooks: None, render_demo: None, test_notification: false };
         let p = l.resolve(&Config::default(), &profiles).remove(0);
         assert_eq!(p.command, "wsl.exe");
         assert_eq!(p.args, ["-d", "Ubuntu", "--", "htop"]);

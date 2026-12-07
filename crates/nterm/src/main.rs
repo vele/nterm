@@ -11,6 +11,11 @@ mod input;
 mod search;
 mod session;
 mod marks;
+mod quickselect;
+mod copymode;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod hotkey;
+mod notify;
 
 use anyhow::Result;
 use winit::event_loop::EventLoop;
@@ -33,6 +38,14 @@ fn main() -> Result<()> {
         attach_console();
         return demo::run(dir);
     }
+    if launch.test_notification {
+        attach_console();
+        env_logger::Builder::new().filter_level(log::LevelFilter::Info).init();
+        notify::send("✓ cargo build --release", "Finished in 1m12s · a test from nterm", || {});
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        println!("sent a test notification");
+        return Ok(());
+    }
     if let Some(uninstall) = launch.claude_hooks {
         attach_console();
         let config = nterm_config::Config::load().unwrap_or_default();
@@ -43,7 +56,25 @@ fn main() -> Result<()> {
     init_logging();
     nterm_term::setup_env();
 
-    let event_loop = EventLoop::<app::UserEvent>::with_user_event().build()?;
+    let mut builder = EventLoop::<app::UserEvent>::with_user_event();
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        // The global hotkey arrives as a thread message, which only this hook sees.
+        builder.with_msg_hook(|msg| {
+            if !hotkey::is_hotkey(msg) {
+                return false;
+            }
+            if let Some(proxy) = app::PROXY.lock().ok().and_then(|p| p.clone()) {
+                let _ = proxy.send_event(app::UserEvent::Hotkey);
+            }
+            true
+        });
+    }
+    let event_loop = builder.build()?;
+    if let Ok(mut p) = app::PROXY.lock() {
+        *p = Some(event_loop.create_proxy());
+    }
     let mut app = app::App::new(event_loop.create_proxy(), launch);
     event_loop.run_app(&mut app)?;
     Ok(())

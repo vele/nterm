@@ -24,6 +24,7 @@ if [ "$TERM_PROGRAM" = nterm ]; then
     return $s
   }
   PROMPT_COMMAND="__nterm_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+  PS0="${PS0}\e]133;C\a"
 fi
 "#;
 
@@ -47,7 +48,7 @@ pub fn prompt_at<T: EventListener>(term: &Term<T>, line: Line) -> Option<u64> {
 }
 
 /// The first line of the prompt marked `n` on `line` (prompts can span lines).
-fn starts_prompt<T: EventListener>(term: &Term<T>, line: Line) -> Option<u64> {
+pub fn starts_prompt<T: EventListener>(term: &Term<T>, line: Line) -> Option<u64> {
     let n = prompt_at(term, line)?;
     (prompt_at(term, line - 1) != Some(n)).then_some(n)
 }
@@ -116,6 +117,117 @@ pub fn last_output<T: EventListener>(term: &Term<T>, signals: &Signals) -> Optio
     (!text.is_empty()).then_some(text)
 }
 
+/// The line the prompt numbered `n` starts on, searching up from the bottom.
+pub fn prompt_line<T: EventListener>(term: &Term<T>, n: u64) -> Option<Line> {
+    let grid = term.grid();
+    let mut line = grid.bottommost_line();
+    while line >= grid.topmost_line() {
+        if let Some(m) = prompt_at(term, line) {
+            if m == n && prompt_at(term, line - 1) != Some(n) {
+                return Some(line);
+            }
+            if m < n {
+                return None;
+            }
+        }
+        line -= 1;
+    }
+    None
+}
+
+/// The command typed at the prompt starting on `first`: what follows the prompt on its
+/// last line (and lines that wrapped). Shells that don't mark where the prompt ends get
+/// the text after the usual prompt characters (`$ `, `> `, `❯ `...).
+pub fn command_text<T: EventListener>(term: &Term<T>, first: Line) -> Option<String> {
+    let n = prompt_at(term, first)?;
+    let grid = term.grid();
+    let cols = grid.columns();
+    let mut line = first;
+    while prompt_at(term, line + 1) == Some(n) {
+        line += 1;
+    }
+    let uri = format!("{PROMPT_URI}{n}");
+    let mut text = String::new();
+    let mut prompt_end = 0;
+    loop {
+        for c in 0..cols {
+            let cell = &grid[Point::new(line, Column(c))];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            text.push(cell.c);
+            if cell.hyperlink().is_some_and(|h| h.uri() == uri) {
+                prompt_end = text.len();
+            }
+        }
+        let wraps = grid[Point::new(line, Column(cols - 1))].flags.contains(Flags::WRAPLINE);
+        if !wraps || line >= grid.bottommost_line() {
+            break;
+        }
+        line += 1;
+    }
+    let after = text[prompt_end..].trim();
+    let command = if !after.is_empty() {
+        after.to_string()
+    } else {
+        // The whole line is the mark: split at the last prompt character.
+        let line = text.trim_end();
+        ["$ ", "# ", "% ", "> ", "❯ ", "➜ ", "λ ", "» "]
+            .iter()
+            .filter_map(|d| line.find(d).map(|i| i + d.len()))
+            .min()
+            .map_or(line, |i| &line[i..])
+            .trim()
+            .to_string()
+    };
+    (!command.is_empty()).then_some(command)
+}
+
+/// The command whose output is at the top of the screen, while its prompt is
+/// scrolled out of view (for a sticky header).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub line: Line,
+    pub prompt: u64,
+    pub command: String,
+    pub code: Option<i32>,
+    pub duration: Option<std::time::Duration>,
+}
+
+pub fn header<T: EventListener>(term: &Term<T>, signals: &Signals) -> Option<Header> {
+    let grid = term.grid();
+    let offset = grid.display_offset() as i32;
+    if offset == 0 || signals.prompts == 0 {
+        return None;
+    }
+    let top = Line(-offset);
+    if starts_prompt(term, top).is_some() {
+        return None;
+    }
+    // Not too far: a screen far above any prompt shouldn't scan the whole scrollback.
+    let floor = Line((top.0 - 5000).max(grid.topmost_line().0));
+    let mut line = top - 1;
+    while line >= floor {
+        if let Some(prompt) = starts_prompt(term, line) {
+            let command = command_text(term, line)?;
+            return Some(Header { line, prompt, command, code: signals.exit_code(prompt), duration: signals.duration(prompt) });
+        }
+        line -= 1;
+    }
+    None
+}
+
+/// "850ms", "12.3s", "4m05s", "1h02m".
+pub fn human_duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0 => format!("{}ms", d.as_millis()),
+        1..60 => format!("{:.1}s", d.as_secs_f32()),
+        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s / 60 % 60),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +266,42 @@ mod tests {
         assert_eq!(last_output(&term, &signals), None);
         let (term, signals) = session(&format!("{}ls\nCargo.toml\nsrc\n{}", prompt(None), prompt(Some(0))), 10);
         assert_eq!(last_output(&term, &signals).as_deref(), Some("Cargo.toml\nsrc"));
+    }
+
+    #[test]
+    fn command_text_and_header() {
+        let raw = format!("{}cargo build\n{}", prompt(None), prompt(Some(0)));
+        let (term, _) = session(&raw, 10);
+        assert_eq!(command_text(&term, Line(0)).as_deref(), Some("cargo build"));
+        assert_eq!(prompt_line(&term, 2), Some(Line(1)));
+        assert_eq!(prompt_line(&term, 7), None);
+        // Without 133;B the whole line is the mark.
+        let (term, _) = session(&format!("{A}me@box:~/src$ ls -la\n"), 5);
+        assert_eq!(command_text(&term, Line(0)).as_deref(), Some("ls -la"));
+        let (term, _) = session(&format!("{A}PS C:\\src> git status\n"), 5);
+        assert_eq!(command_text(&term, Line(0)).as_deref(), Some("git status"));
+
+        let mut raw = format!("{}make\n", prompt(None));
+        for i in 0..30 {
+            raw.push_str(&format!("line {i}\n"));
+        }
+        raw.push_str(&prompt(Some(2)));
+        let (mut term, signals) = session(&raw, 8);
+        assert_eq!(header(&term, &signals), None);
+        term.scroll_display(Scroll::Delta(10));
+        let h = header(&term, &signals).unwrap();
+        assert_eq!((h.command.as_str(), h.code, h.prompt), ("make", Some(2), 1));
+        term.scroll_display(Scroll::Top);
+        assert_eq!(header(&term, &signals), None);
+    }
+
+    #[test]
+    fn durations_read_well() {
+        use std::time::Duration;
+        assert_eq!(human_duration(Duration::from_millis(850)), "850ms");
+        assert_eq!(human_duration(Duration::from_millis(12_340)), "12.3s");
+        assert_eq!(human_duration(Duration::from_secs(245)), "4m05s");
+        assert_eq!(human_duration(Duration::from_secs(3720)), "1h02m");
     }
 
     #[test]

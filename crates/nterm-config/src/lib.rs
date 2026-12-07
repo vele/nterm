@@ -35,6 +35,28 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     pub status_bar: StatusBarConfig,
     pub history: HistoryConfig,
+    pub notifications: NotificationsConfig,
+}
+
+/// Desktop notifications (Windows toasts, notify-send, macOS Notification Center).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    /// Show desktop notifications at all (otherwise only the taskbar flashes).
+    pub enabled: bool,
+    /// Notify when a command that ran at least this many seconds finishes while you
+    /// aren't looking at it (needs shell integration). 0 turns it off.
+    pub command_seconds: u64,
+    /// Notify when Claude Code finishes or needs you while nterm isn't focused.
+    pub claude: bool,
+    /// Let programs notify through `OSC 777;notify` and `OSC 9`.
+    pub programs: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self { enabled: true, command_seconds: 10, claude: true, programs: true }
+    }
 }
 
 /// Searchable on-disk history of everything printed in every pane.
@@ -67,6 +89,7 @@ impl Default for Config {
             profiles: Vec::new(),
             status_bar: StatusBarConfig::default(),
             history: HistoryConfig::default(),
+            notifications: NotificationsConfig::default(),
         }
     }
 }
@@ -106,11 +129,14 @@ pub struct WindowConfig {
     pub restore_session: bool,
     /// When restoring, resume the Claude Code sessions that were running (`claude --resume`).
     pub restore_claude: bool,
+    /// A key that shows nterm from anywhere, and hides it again (Windows), e.g.
+    /// "Win+`" or "Ctrl+Alt+T". Empty turns it off.
+    pub global_hotkey: String,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1280, height: 800, padding: 12.0, intro: true, restore_session: true, restore_claude: true }
+        Self { width: 1280, height: 800, padding: 12.0, intro: true, restore_session: true, restore_claude: true, global_hotkey: "Win+`".into() }
     }
 }
 
@@ -401,6 +427,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # intro = true      # logo animation at startup (any key skips it)
 # restore_session = true   # reopen the last window's tabs, splits and directories
 # restore_claude = true    # ...and resume the Claude Code sessions running in them
+# global_hotkey = "Win+`"  # show / hide nterm from anywhere (Windows); "" turns it off
 
 [cursor]
 # blink = true
@@ -425,6 +452,12 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 [history]
 # enabled = true    # keep a searchable text log of every pane (Ctrl+Shift+F, then Tab)
 # days = 14
+
+[notifications]
+# enabled = true          # desktop notifications (otherwise just the taskbar flash)
+# command_seconds = 10    # a command that ran this long finished while you were elsewhere
+# claude = true           # Claude Code finished or needs you, while nterm isn't focused
+# programs = true         # programs may notify (OSC 777;notify, OSC 9)
 
 [theme]
 # name = "nterm"   # or midnight, ember, tokyo-night, catppuccin-mocha, dracula, gruvbox-dark, nord, solarized-light

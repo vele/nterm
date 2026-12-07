@@ -36,6 +36,16 @@ so you can search back through days of output.
   to see where it goes (GitHub PRs, issues and repos show their title, state and CI),
   Ctrl+click to open it (files open in VS Code at that line, WSL files included), or
   right-click to copy it.
+- **Quick select and copy mode.** Ctrl+Shift+Space puts a letter on every URL, path,
+  git hash, IP and number on screen; type it to copy (WezTerm and kitty have this).
+  Ctrl+Shift+M moves a cursor through the scrollback with the keyboard to select.
+- **Knows your commands.** With shell integration, a header keeps the command in view
+  while you scroll through its output, with its exit code and how long it took; the
+  scrollbar marks every command green or red; Ctrl+Shift+H brings back commands from any
+  tab. A command that ran 10 s or more tells you when it's done, with a desktop
+  notification if you're in another window, and so does Claude Code when it needs you.
+- **Summon it from anywhere.** Win+` shows nterm and hides it again. Ctrl+Shift+B
+  types into every pane of a tab at once.
 - A cursor that glides and blinks, true color,
   ligature-free JetBrains Mono bundled, and shortcuts that work on any keyboard layout.
 
@@ -44,6 +54,7 @@ so you can search back through days of output.
 | ![Claude Code sessions panel](docs/agents.png) | ![Command palette](docs/palette.png) |
 | ![History search across days](docs/history.png) | ![Split panes](docs/panes.png) |
 | ![Link preview and the right-click menu](docs/links.png) | ![The built-in themes](docs/themes.png) |
+| ![Quick select labels](docs/quickselect.png) | ![Command header, marked scrollbar and copy mode](docs/scrollback.png) |
 
 These screenshots are rendered offscreen by `nterm --render-demo docs/`, from scripted
 scenes rather than a real session.
@@ -104,6 +115,12 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Ctrl+Shift+A | Claude Code sessions and their subagents, in every tab |
 | Ctrl+Shift+N | New Claude agent, in a git worktree of its own |
 | Ctrl+Shift+G | Open the current branch's PR (or the repo) on GitHub |
+| Ctrl+Shift+Space | Quick select: type a label to copy that URL, path, hash, IP or number; Shift+label types it |
+| Ctrl+Shift+O | Open a link or file on screen by its label |
+| Ctrl+Shift+M | Copy mode: arrows or hjkl, w/b/e, 0/$, PgUp/PgDn, g/G, [ and ] between prompts; v / V / Ctrl+V select; y or Enter copies |
+| Ctrl+Shift+H | Recent commands from every tab; Enter types one at the prompt |
+| Ctrl+Shift+B | Broadcast: typing goes to every pane in the tab (toggle) |
+| Win+` | Show nterm from anywhere, or hide it (Windows; `global_hotkey` changes it) |
 | Drag, double-click (word), triple-click (line), Alt+drag (block) | Select |
 | Shift+click | Extend the selection (Shift also selects in apps that take the mouse) |
 | Ctrl+C with a selection, Ctrl+Shift+C | Copy (without a selection, Ctrl+C interrupts as usual) |
@@ -139,11 +156,27 @@ how it ended:
 - A green or red bar beside each finished command's prompt shows whether it succeeded.
 - Ctrl+Shift+↑ / ↓ jump from prompt to prompt through the scrollback.
 - "Copy last command's output" (palette or right-click) copies just that output.
+- Scrolled back into a command's output, a header at the top shows the command, whether
+  it failed, and how long it ran; click it to jump to the prompt.
+- The scrollbar marks each command green or red, so failures are easy to find.
+- Ctrl+Shift+H lists the commands you typed in every tab.
+- A command that runs 10 seconds or longer and finishes while you're looking at another
+  tab or window says so: a toast in nterm, or a desktop notification that brings you back
+  to the tab when clicked (`command_seconds` under `[notifications]`).
 
 PowerShell tabs do this out of the box. For bash or zsh (in WSL too), pick "Copy shell
 integration for bash" (or zsh) in the palette and paste it at the end of `~/.bashrc` (or
 `~/.zshrc`). It only runs inside nterm, keeps `$?` for your own prompt (starship and
 friends still see failures), and doesn't change how the prompt looks.
+
+### Notifications
+
+nterm shows a desktop notification (a Windows toast, `notify-send` on Linux,
+Notification Center on macOS) when a long command finishes or Claude Code finishes or
+needs you while you're in another window, and when a program asks for one with
+`OSC 777;notify;title;body` or `OSC 9;text`. Clicking it brings up that tab.
+`nterm --test-notification` checks they show up; `[notifications]` in the config turns
+each kind off.
 
 ### Search and history
 

@@ -108,7 +108,7 @@ fn ui<'a>(r: &Renderer, scene: Scene<'a>) -> Ui<'a, VoidListener> {
         tabs: tabs(scene.claude),
         active: 0,
         hover: None,
-        panes: vec![PaneView { term: scene.term, grid: r.layout().grid, lines: r.layout().lines, focused: true, marks: Vec::new() }],
+        panes: vec![PaneView { term: scene.term, grid: r.layout().grid, lines: r.layout().lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false }],
         dividers: Vec::new(),
         cursor: CursorView::default(),
         link: scene.link,
@@ -179,6 +179,122 @@ const THEME_SAMPLE: &str = "\
 test result: \x1b[32mok\x1b[0m. 104 passed; \x1b[36m0 ignored\x1b[0m
 \x1b[34m~/src/nterm\x1b[0m \x1b[35mmain\x1b[0m \x1b[32m❯\x1b[0m ";
 
+/// A shell session with things worth copying, for quick select.
+const QUICK: &str = "\
+\x1b[38;2;143;180;255m~/src/api\x1b[0m \x1b[38;2;139;209;124m❯\x1b[0m git log --oneline -3
+\x1b[33m9c1e4b7\x1b[0m Retry webhooks with backoff
+\x1b[33m3f2a9d0\x1b[0m Log the request id on 5xx
+\x1b[33m77ab0c2\x1b[0m Bump tokio to 1.48
+\x1b[38;2;143;180;255m~/src/api\x1b[0m \x1b[38;2;139;209;124m❯\x1b[0m cargo run --release
+   \x1b[1;32mCompiling\x1b[0m api v0.9.2
+\x1b[1;33mwarning\x1b[0m: unused import: `std::sync::Arc`
+  \x1b[34m-->\x1b[0m src/server/routes.rs:14:5
+    \x1b[1;32mFinished\x1b[0m release profile in 41.87s
+     \x1b[1;32mRunning\x1b[0m target/release/api
+listening on 127.0.0.1:8080 (pid 48213)
+request 6f1c2a3e-8b4d-4e9a-9c1f-2d7e5b0a4c88 GET /health 200 in 3ms
+docs: https://docs.rs/axum/latest/axum/
+\x1b[38;2;143;180;255m~/src/api\x1b[0m \x1b[38;2;139;209;124m❯\x1b[0m ";
+
+/// Quick select's labels, and the sticky header, scrollbar and copy mode in a
+/// scrolled-back session with shell integration.
+fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
+    let l = r.layout();
+    let p = r.palette().clone();
+    let muted = nterm_render::palette::mix(p.chrome, p.foreground, 0.6);
+    let base_status = |badge: &str| StatusView {
+        dot: Some(rgb(WSL)),
+        badge: Some((badge.to_string(), p.colors[3])),
+        left: String::new(),
+        progress: None,
+        right: vec![Segment::Badge { text: "⎇ api main".into(), color: muted }, Segment::Text { text: format!("{}×{}", l.cols, l.lines), warn: false }],
+    };
+    let frame = |term, pane: PaneView<'_, VoidListener>, status| Ui {
+        tabs: vec![
+            TabView { title: "~/src/api", claude: None, dot: rgb(WSL), progress: None, exited: false, activity: false },
+            TabView { title: "PowerShell", claude: None, dot: rgb(PWSH), progress: None, exited: false, activity: false },
+        ],
+        active: 0,
+        hover: None,
+        panes: vec![PaneView { term, ..pane }],
+        dividers: Vec::new(),
+        cursor: CursorView::default(),
+        link: None,
+        commands: None,
+        intro: None,
+        toast: None,
+        status,
+        menu: None,
+        search: None,
+        agents: None,
+        tooltip: None,
+        context_menu: None,
+        maximized: false,
+        focused: true,
+        time: 0.3,
+    };
+
+    // Quick select: every target on screen gets a label.
+    let term = term_with(QUICK, l.cols, l.lines);
+    let qs = crate::quickselect::find(&term, l.lines, |_, _| true);
+    let hints = qs
+        .iter()
+        .map(|h| nterm_render::HintView { start: (h.start.line.0 as usize, h.start.column.0), end: (h.end.line.0 as usize, h.end.column.0), label: h.label.clone(), typed: 0 })
+        .collect();
+    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints, copy_cursor: None, header: None, scrollbar: None, broadcast: false };
+    let ui = frame(&term, pane, base_status("QUICK SELECT  type a label to copy it · Shift+label types it · Esc"));
+    save(dir, "quickselect.png", &r.render_to_rgba(&ui)?)?;
+    drop(ui);
+
+    // A long build, scrolled back into its output: the header names the command.
+    let a = "\x1b]133;A\x07";
+    let b = "\x1b]133;B\x07";
+    let prompt = |code: Option<i32>| format!("{}{a}\x1b[38;2;143;180;255m~/src/api\x1b[0m \x1b[38;2;139;209;124m❯\x1b[0m {b}", code.map(|c| format!("\x1b]133;D;{c}\x07")).unwrap_or_default());
+    let mut raw = format!("{}git pull\nAlready up to date.\n{}cargo test --workspace\n", prompt(None), prompt(Some(0)));
+    for i in 0..60 {
+        let name = ["routes::health", "routes::webhook_retry", "db::pool_reuse", "auth::token_expiry", "queue::backoff"][i % 5];
+        let ok = if i == 37 { "\x1b[31mFAILED\x1b[0m" } else { "\x1b[32mok\x1b[0m" };
+        raw.push_str(&format!("test {name}_{i} ... {ok}\n"));
+    }
+    raw.push_str("\ntest result: \x1b[31mFAILED\x1b[0m. 59 passed; 1 failed\n");
+    raw.push_str(&prompt(Some(101)));
+    raw.push_str("git status\nOn branch main\n");
+    raw.push_str(&prompt(Some(0)));
+    let mut term = Term::new(TermConfig::default(), &TermSize::new(l.cols, l.lines), VoidListener);
+    let mut signals = nterm_term::Signals::default();
+    let mut out = Vec::new();
+    nterm_term::osc::OscScanner::default().feed(raw.replace('\n', "\r\n").as_bytes(), &mut signals, &mut out);
+    Processor::<StdSyncHandler>::new().advance(&mut term, &out);
+    // The test command ran 48s.
+    signals.durations.push_back((2, std::time::Duration::from_millis(48_300)));
+    term.scroll_display(alacritty_terminal::grid::Scroll::Delta(14));
+    let header = crate::marks::header(&term, &signals).map(|h| nterm_render::HeaderView {
+        command: h.command,
+        detail: format!("✗ {} · {}", h.code.unwrap_or(0), crate::marks::human_duration(h.duration.unwrap_or_default())),
+        failed: h.code.map(|c| c != 0),
+    });
+    // Copy mode, selecting the failing test's line.
+    let fail_line = (0..l.lines as i32).map(|i| Line(i - 14)).find(|&line| term.bounds_to_string(Point::new(line, Column(0)), Point::new(line, Column(40))).contains("FAILED")).unwrap_or(Line(0));
+    let mut cm = crate::copymode::CopyMode { cursor: Point::new(fail_line, Column(0)), anchor: None };
+    cm.toggle_selection(&mut term, alacritty_terminal::selection::SelectionType::Lines);
+    let copy_cursor = cm.screen_cursor(&term, l.lines);
+    let marks = crate::marks::visible(&term, &signals, l.lines);
+    let history = alacritty_terminal::grid::Dimensions::history_size(term.grid()) as f32;
+    let total = history + l.lines as f32;
+    let mut sb_marks: Vec<(f32, Rgba)> = crate::marks::prompts(&term)
+        .into_iter()
+        .map(|(line, n)| ((line.0 as f32 + history) / total, if signals.exit_code(n).unwrap_or(0) == 0 { p.colors[2] } else { p.colors[1] }))
+        .collect();
+    sb_marks.retain(|m| m.0 >= 0.0);
+    let s = l.scale;
+    let track = nterm_render::Rect { x: l.content.x + l.content.w - 8.0 * s, y: l.grid.y, w: (4.0 * s).round(), h: l.grid.h };
+    let scrollbar = Some(nterm_render::ScrollbarView { track, thumb: ((history - 14.0) / total, l.lines as f32 / total), marks: sb_marks, alpha: 1.0 });
+    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks, hints: Vec::new(), copy_cursor, header, scrollbar, broadcast: false };
+    let ui = frame(&term, pane, base_status("COPY MODE  arrows/hjkl w b e · v select · V lines · y copy · Esc"));
+    save(dir, "scrollback.png", &r.render_to_rgba(&ui)?)?;
+    Ok(())
+}
+
 /// Every built-in theme, tiled 3×3.
 fn render_themes(dir: &Path) -> Result<()> {
     let gap = 16u32;
@@ -198,7 +314,7 @@ fn render_themes(dir: &Path) -> Result<()> {
             ],
             active: 0,
             hover: None,
-            panes: vec![PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new() }],
+            panes: vec![PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false }],
             dividers: Vec::new(),
             cursor: CursorView::default(),
             link: None,
@@ -295,6 +411,7 @@ pub fn run(dir: &Path) -> Result<()> {
         });
         save(dir, "links.png", &r.render_to_rgba(&scene)?)?;
     }
+    render_tools(dir, &mut r)?;
 
     let agents = AgentsView {
         selected: 0,
@@ -384,7 +501,7 @@ pub fn run(dir: &Path) -> Result<()> {
         let mut scene = ui(&r, base(0.3));
         // The git pane's finished command gets its ✓ mark in the gutter.
         let marks = |i: usize| if i == 2 { vec![(0, 0)] } else { Vec::new() };
-        scene.panes = terms.iter().enumerate().map(|(i, (t, grid, lines, focused))| PaneView { term: t, grid: *grid, lines: *lines, focused: *focused, marks: marks(i) }).collect();
+        scene.panes = terms.iter().enumerate().map(|(i, (t, grid, lines, focused))| PaneView { term: t, grid: *grid, lines: *lines, focused: *focused, marks: marks(i), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false }).collect();
         scene.dividers = dividers.iter().map(|d| d.rect).collect();
         save(dir, "panes.png", &r.render_to_rgba(&scene)?)?;
     }
@@ -411,7 +528,7 @@ pub fn run(dir: &Path) -> Result<()> {
     let still = ui(&r, Scene { intro: Some(1.6), ..base(1.6) });
     save(dir, "intro-still.png", &r.render_to_rgba(&still)?)?;
     render_themes(dir)?;
-    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, links.png, themes.png, intro.png, intro-still.png to {}", dir.display());
+    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, links.png, quickselect.png, scrollback.png, themes.png, intro.png, intro-still.png to {}", dir.display());
     Ok(())
 }
 
