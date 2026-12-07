@@ -346,6 +346,14 @@ struct PaletteState {
     recent: Vec<(String, String)>,
 }
 
+impl PaletteState {
+    /// What to match commands against: the typed text, except in a prompt, whose
+    /// entries are built from that text (an API id or token wouldn't match "Use this…").
+    fn filter(&self) -> &str {
+        if self.prompt.is_some() { "" } else { &self.query }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Prompt {
     /// The active tab's new name.
@@ -1573,7 +1581,7 @@ impl App {
         let Some(state) = self.state.as_mut() else { return };
         let mods = state.modifiers;
         let Some(palette) = state.commands.as_mut() else { return };
-        let n = crate::commands::filter(&commands, &palette.query).len();
+        let n = crate::commands::filter(&commands, palette.filter()).len();
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => state.commands = None,
             Key::Named(NamedKey::ArrowDown) if n > 0 => palette.selected = (palette.selected + 1) % n,
@@ -1581,7 +1589,7 @@ impl App {
             Key::Named(NamedKey::PageDown) if n > 0 => palette.selected = (palette.selected + 8).min(n - 1),
             Key::Named(NamedKey::PageUp) => palette.selected = palette.selected.saturating_sub(8),
             Key::Named(NamedKey::Enter) => {
-                let hits = crate::commands::filter(&commands, &palette.query);
+                let hits = crate::commands::filter(&commands, palette.filter());
                 let action = hits.get(palette.selected).map(|(i, _)| commands[*i].action.clone());
                 state.commands = None;
                 state.window.request_redraw();
@@ -3920,7 +3928,7 @@ impl App {
         let Some(state) = self.state.as_mut() else { return };
         // Preview the theme the palette's selection is on; go back when it moves off.
         let preview = state.commands.as_ref().and_then(|p| {
-            let hits = crate::commands::filter(&commands_list, &p.query);
+            let hits = crate::commands::filter(&commands_list, p.filter());
             let (i, _) = hits.get(p.selected.min(hits.len().saturating_sub(1)))?;
             match &commands_list[*i].action {
                 Action::SetTheme(name) => Some(name.clone()),
@@ -4034,7 +4042,8 @@ impl App {
         };
 
         let commands = palette_items.as_ref().map(|(query, selected, prompt)| {
-            let items: Vec<_> = crate::commands::filter(&commands_list, query).into_iter().map(|(_, item)| item).collect();
+            // A prompt's entries are built from the typed text; don't match it against them.
+            let items: Vec<_> = crate::commands::filter(&commands_list, if prompt.is_some() { "" } else { query }).into_iter().map(|(_, item)| item).collect();
             let selected = (*selected).min(items.len().saturating_sub(1));
             let placeholder = match prompt {
                 Some(Prompt::Rename) => "New name for this tab…",
@@ -4723,6 +4732,22 @@ impl ApplicationHandler<UserEvent> for App {
 
 #[cfg(test)]
 mod tests {
+    /// Enter in a prompt runs the entry built from the typed text: an API id
+    /// or token must not be fuzzy-matched against "Use this API id".
+    #[test]
+    fn prompt_entries_ignore_the_query() {
+        use crate::commands::{Command, filter};
+        use crate::telegram::Ask;
+        for (ask, typed) in [(Ask::ApiId, "1234567"), (Ask::ApiHash, "0123abcd"), (Ask::Code, "55555"), (Ask::Phone, "+359888")] {
+            let (label, input) = ask.submit(typed).unwrap();
+            let cmds = vec![Command::new(label, "Enter", super::Action::Telegram(input))];
+            let palette = super::PaletteState { query: typed.into(), prompt: Some(super::Prompt::Telegram(ask)), ..Default::default() };
+            assert_eq!(filter(&cmds, palette.filter()).len(), 1, "{ask:?}");
+        }
+        let palette = super::PaletteState { query: "theme".into(), ..Default::default() };
+        assert_eq!(palette.filter(), "theme");
+    }
+
     use super::*;
 
     #[test]
