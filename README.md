@@ -51,7 +51,7 @@ so you can search back through days of output.
   types into every pane of a tab at once.
 - **Modern keyboard protocol.** Programs that ask get the kitty keyboard protocol, so
   Shift+Enter makes a new line in Claude Code and Ctrl+I is not Tab in neovim.
-- **A side panel for agents and git.** Ctrl+Shift+A docks a panel listing every Claude
+- **A side panel for agents, git, CI, agent-32 and secrets.** Ctrl+Shift+A docks a panel listing every Claude
   Code session: what it's doing, its model, cost and context, its last prompt, and the
   agents it started (running ones first, with what each is doing). Your Claude plan usage
   sits on top: the 5-hour window and the week, read with Claude Code's own login.
@@ -59,6 +59,18 @@ so you can search back through days of output.
   changed files (click one for its diff), branches (click to switch), recent commits, and
   buttons for fetch, pull, push, diff, log, commit, stash. Commands run at the pane's
   prompt, so you see them.
+  The **CI** tab shows GitHub Actions for the repositories open in panes (plus any in
+  `[panels] ci_repos`): what's running, each job and the step it's on, with Cancel; each
+  repository's recent runs with Re-run / Re-run failed; and its deployments. The **a32**
+  tab lists your agent-32 instances with CPU,
+  memory and the Claude/Codex agents running on each, buttons to start, stop, restart or
+  wake them, and Shell / Chat to open `a32 shell` / `a32 chat` in a tab (the key comes
+  from `A32_API_KEY` or `~/.config/a32/env`; watching never wakes an instance). The
+  **Vault** tab browses HashiCorp Vault (KV v1 and v2, `VAULT_ADDR` + `VAULT_TOKEN` or
+  `~/.vault-token`; no vault CLI needed) and LastPass (through `lpass`). Values are never
+  shown: **Copy** puts one on the clipboard, kept out of Windows clipboard history, and
+  clears it after 30 seconds; **Env** opens a tab with it in a variable. Every secret nterm
+  hands out is drawn as dots wherever it appears in a pane and kept out of the history logs.
 - **Tabs you can organize.** Right-click a tab to color it, move a pane into a tab of
   its own, close the others, or bring back a tab you closed. Right-click a command to
   copy it, copy just its output, or run it again.
@@ -72,7 +84,8 @@ so you can search back through days of output.
 | ![Link preview and the right-click menu](docs/links.png) | ![The built-in themes](docs/themes.png) |
 | ![Quick select labels](docs/quickselect.png) | ![Command header, marked scrollbar and copy mode](docs/scrollback.png) |
 | ![The theme builder](docs/themebuilder.png) | ![Claude sessions, agents and plan usage](docs/sidepanel.png) |
-| ![The git panel](docs/gitpanel.png) | |
+| ![The git panel](docs/gitpanel.png) | ![GitHub Actions runs and deployments](docs/cipanel.png) |
+| ![agent-32 instances and their agents](docs/a32panel.png) | ![Vault and LastPass, with a secret masked in the pane](docs/vaultpanel.png) |
 
 These screenshots are rendered offscreen by `nterm --render-demo docs/`, from scripted
 scenes rather than a real session.
@@ -119,7 +132,7 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Shift+Insert / Ctrl+Insert | Paste / copy. A screenshot on the clipboard is saved as a PNG and its path pasted, so Claude Code attaches it |
 | Ctrl+Shift+, | Theme builder: switch themes, edit colors, save your own |
 | Ctrl+Shift+A | Side panel: Claude sessions, their agents, plan usage |
-| Ctrl+Shift+G | Side panel: git status, branches, commits and git commands |
+| Ctrl+Shift+G | Side panel: git status, branches, commits and git commands (its tabs also hold CI, a32 and Vault) |
 | The ⌄ button | Profile menu: PowerShell, cmd, Git Bash, every WSL distro |
 | Ctrl+Shift+W | Close the pane (the tab, if it's the last one) |
 | Middle-click a tab, or its × | Close the tab |
