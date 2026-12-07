@@ -3397,13 +3397,25 @@ impl App {
         let pane = &slot.pane;
 
         status.dot = Some(profile_color(&pane.profile));
-        if let Some(session) = slot.claude.as_ref().filter(|s| crate::claude::mark(s).is_some()) {
+        // Claude's state: the focused pane's session, else one running in another pane
+        // of this tab (so splitting off a shell doesn't hide it), labelled with its pane.
+        fn live(sl: &Slot) -> Option<&nterm_claude::ClaudeSession> {
+            sl.claude.as_ref().filter(|s| crate::claude::mark(s).is_some())
+        }
+        let claude = live(slot).map(|s| (s, None)).or_else(|| {
+            tab.slots.iter().enumerate().filter(|(i, _)| *i != tab.focus).find_map(|(i, sl)| live(sl).map(|s| (s, Some(i))))
+        });
+        if let Some((session, other)) = claude {
             let color = if session.status == nterm_claude::Status::WaitingForInput {
                 state.renderer.palette().colors[3]
             } else {
                 CLAUDE_COLOR
             };
-            status.badge = Some((crate::claude::status_badge(session), color));
+            let mut text = crate::claude::status_badge(session);
+            if let Some(i) = other {
+                text.push_str(&format!(" · pane {}", i + 1));
+            }
+            status.badge = Some((text, color));
         }
         // Modes you're in say so, and how to get out.
         let palette = state.renderer.palette();

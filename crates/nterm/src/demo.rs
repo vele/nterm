@@ -56,7 +56,7 @@ const SESSION: &str = "\
 \x1b[2m╭──────────────────────────────────────────────────────────────────────────────────────────────╮\x1b[0m
 \x1b[2m│\x1b[0m > \x1b[96G\x1b[2m│\x1b[0m
 \x1b[2m╰──────────────────────────────────────────────────────────────────────────────────────────────╯\x1b[0m
-  \x1b[2m⏵⏵ accept edits on · 2 agents\x1b[0m\x1b[2A\x1b[5G";
+  \x1b[2m⏵⏵ accept edits on · 2 agents\x1b[0m  \x1b[38;2;215;186;69m███████▍░░\x1b[0m \x1b[38;2;215;186;69m76%\x1b[0m\x1b[2A\x1b[5G";
 
 fn term_with(text: &str, cols: usize, lines: usize) -> Term<VoidListener> {
     let mut term = Term::new(TermConfig::default(), &TermSize::new(cols, lines), VoidListener);

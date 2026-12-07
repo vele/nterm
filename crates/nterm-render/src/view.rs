@@ -747,6 +747,48 @@ pub(crate) fn text_width(cache: &GlyphCache, s: &str) -> f32 {
 }
 
 /// Top y that vertically centers a line of text in `r`.
+/// The Block Elements (U+2580–U+259F) as parts of the cell: (x, y, w, h) in cell
+/// fractions, and coverage (the shades ░▒▓ are translucent fills).
+type BlockParts = Vec<(f32, f32, f32, f32, f32)>;
+
+fn block_element(c: char) -> Option<BlockParts> {
+    let u = c as u32;
+    if !(0x2580..=0x259F).contains(&u) {
+        return None;
+    }
+    let e = 1.0 / 8.0;
+    let (ul, ur, ll, lr) = ((0.0, 0.0, 0.5, 0.5, 1.0), (0.5, 0.0, 0.5, 0.5, 1.0), (0.0, 0.5, 0.5, 0.5, 1.0), (0.5, 0.5, 0.5, 0.5, 1.0));
+    Some(match u {
+        0x2580 => vec![(0.0, 0.0, 1.0, 0.5, 1.0)],
+        // ▁▂▃▄▅▆▇█: lower n eighths.
+        0x2581..=0x2588 => {
+            let n = (u - 0x2580) as f32;
+            vec![(0.0, 1.0 - n * e, 1.0, n * e, 1.0)]
+        }
+        // ▉▊▋▌▍▎▏: left 7..1 eighths.
+        0x2589..=0x258F => {
+            let n = (0x2590 - u) as f32;
+            vec![(0.0, 0.0, n * e, 1.0, 1.0)]
+        }
+        0x2590 => vec![(0.5, 0.0, 0.5, 1.0, 1.0)],
+        0x2591 => vec![(0.0, 0.0, 1.0, 1.0, 0.25)],
+        0x2592 => vec![(0.0, 0.0, 1.0, 1.0, 0.5)],
+        0x2593 => vec![(0.0, 0.0, 1.0, 1.0, 0.75)],
+        0x2594 => vec![(0.0, 0.0, 1.0, e, 1.0)],
+        0x2595 => vec![(1.0 - e, 0.0, e, 1.0, 1.0)],
+        0x2596 => vec![ll],
+        0x2597 => vec![lr],
+        0x2598 => vec![ul],
+        0x2599 => vec![ul, ll, lr],
+        0x259A => vec![ul, lr],
+        0x259B => vec![ul, ur, ll],
+        0x259C => vec![ul, ur, lr],
+        0x259D => vec![ur],
+        0x259E => vec![ur, ll],
+        _ => vec![ur, ll, lr],
+    })
+}
+
 fn text_y(r: Rect, cell_h: f32) -> f32 {
     (r.y + (r.h - cell_h) / 2.0).round()
 }
@@ -918,8 +960,19 @@ fn paint_grid<T: EventListener>(
         if cell.flags.contains(Flags::HIDDEN) {
             continue;
         }
-        let key = GlyphKey { c: cell.c, bold: cell.flags.contains(Flags::BOLD), italic: cell.flags.contains(Flags::ITALIC) };
-        glyph(&mut layers.grid_fg, cache, x, y, key, fg);
+        // Block elements (bars, shades, quadrants) are drawn, not taken from a font:
+        // fonts disagree on their size and baseline, and fallback fonts misplace them.
+        if let Some(parts) = block_element(cell.c) {
+            let snap = |v: f32| v.round();
+            for (fx, fy, fw, fh, a) in parts {
+                let (x0, x1) = (snap(x + fx * cw), snap(x + (fx + fw) * cw));
+                let (y0, y1) = (snap(y + fy * ch), snap(y + (fy + fh) * ch));
+                rect(&mut layers.grid_fg, Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, with_alpha(fg, fg[3] * a));
+            }
+        } else {
+            let key = GlyphKey { c: cell.c, bold: cell.flags.contains(Flags::BOLD), italic: cell.flags.contains(Flags::ITALIC) };
+            glyph(&mut layers.grid_fg, cache, x, y, key, fg);
+        }
 
         let thick = (ch / 16.0).round().max(1.0);
         if in_link || cell.flags.intersects(Flags::ALL_UNDERLINES) {
@@ -1939,4 +1992,26 @@ fn paint_toast(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, l
     rrect(&mut layers.overlay_bg, r.inset(-1.0, -1.0), with_alpha(mix(panel, palette.accent, 0.4), alpha), h / 2.0 + 1.0);
     rrect(&mut layers.overlay_bg, r, with_alpha(panel, alpha), h / 2.0);
     text(&mut layers.overlay_fg, cache, r.x + pad, text_y(r, layout.cell_h), msg, with_alpha(fg, alpha), false, r.w - 2.0 * pad);
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::block_element;
+
+    #[test]
+    fn block_elements_fill_the_cell() {
+        assert_eq!(block_element('█'), Some(vec![(0.0, 0.0, 1.0, 1.0, 1.0)]));
+        assert_eq!(block_element('▄'), Some(vec![(0.0, 0.5, 1.0, 0.5, 1.0)]));
+        assert_eq!(block_element('▌'), Some(vec![(0.0, 0.0, 0.5, 1.0, 1.0)]));
+        assert_eq!(block_element('░'), Some(vec![(0.0, 0.0, 1.0, 1.0, 0.25)]));
+        assert_eq!(block_element('▟').map(|v| v.len()), Some(3));
+        assert_eq!(block_element('a'), None);
+        assert_eq!(block_element('─'), None);
+        // Every one of the 32 is covered and stays inside the cell.
+        for u in 0x2580..=0x259F {
+            for (x, y, w, h, a) in block_element(char::from_u32(u).unwrap()).unwrap() {
+                assert!(x >= 0.0 && y >= 0.0 && x + w <= 1.0 && y + h <= 1.0 && a > 0.0 && w > 0.0 && h > 0.0, "{u:x}");
+            }
+        }
+    }
 }
