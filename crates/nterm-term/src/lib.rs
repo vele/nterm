@@ -131,7 +131,7 @@ impl Pane {
         let history = history.then(|| history::HistoryWriter::create(id, &profile.name));
         let pty = tee::TeePty::new(pty, signals.clone(), history);
 
-        let config = term::Config { scrolling_history: scrollback, ..Default::default() };
+        let config = term::Config { scrolling_history: scrollback, kitty_keyboard: true, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
 
         let event_loop = EventLoop::new(term.clone(), listener, pty, options.drain_on_exit, false)?;

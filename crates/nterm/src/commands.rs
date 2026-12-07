@@ -55,6 +55,18 @@ pub enum Action {
     TypeText(String),
     /// Write the pane's scrollback to a text file.
     SaveScrollback,
+    /// Ask for the active tab's color.
+    PickTabColor,
+    /// Color the active tab (an index into the tab colors), or clear it.
+    SetTabColor(Option<usize>),
+    ReopenTab,
+    CloseOtherTabs,
+    CloseTabsRight,
+    /// Move the focused pane out of its split into a new tab.
+    PaneToTab,
+    ToggleReadOnly,
+    /// Type this command and press Enter.
+    RunCommand(String),
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +99,12 @@ pub fn actions() -> Vec<Command> {
         Command::new("Duplicate tab", "Ctrl+Shift+D", DuplicateTab),
         Command::new("Rename tab", "double-click tab", RenameTab),
         Command::new("Close tab", "", CloseTab),
+        Command::new("Reopen closed tab", "", ReopenTab),
+        Command::new("Close other tabs", "", CloseOtherTabs),
+        Command::new("Close tabs to the right", "", CloseTabsRight),
+        Command::new("Color the tab…", "right-click tab", PickTabColor),
+        Command::new("Move pane to a new tab", "", PaneToTab),
+        Command::new("Make pane read-only (toggle)", "", ToggleReadOnly),
         Command::new("Next tab", "Ctrl+Tab", NextTab),
         Command::new("Previous tab", "Ctrl+Shift+Tab", PrevTab),
         Command::new("Quick select: copy a URL, path, hash, IP or number by its label", "Ctrl+Shift+Space", QuickSelect),

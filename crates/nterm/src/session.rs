@@ -38,6 +38,9 @@ pub struct SavedTab {
     /// The focused pane, counting the tree's panes left to right.
     #[serde(default)]
     pub focus: usize,
+    /// The tab's color, by name ("blue").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     pub tree: SavedNode,
 }
 
@@ -160,11 +163,12 @@ mod tests {
             width: 1280.0,
             height: 800.0,
             tabs: vec![
-                SavedTab { name: None, zoomed: false, focus: 0, tree: SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/home/me".into()), claude: None } },
+                SavedTab { name: None, zoomed: false, focus: 0, color: None, tree: SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/home/me".into()), claude: None } },
                 SavedTab {
                     name: Some("work".into()),
                     zoomed: true,
                     focus: 1,
+                    color: Some("blue".into()),
                     tree: SavedNode::Split {
                         dir: SavedDir::Right,
                         ratio: 0.6,

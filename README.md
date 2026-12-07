@@ -46,6 +46,11 @@ so you can search back through days of output.
   notification if you're in another window, and so does Claude Code when it needs you.
 - **Summon it from anywhere.** Win+` shows nterm and hides it again. Ctrl+Shift+B
   types into every pane of a tab at once.
+- **Modern keyboard protocol.** Programs that ask get the kitty keyboard protocol, so
+  Shift+Enter makes a new line in Claude Code and Ctrl+I is not Tab in neovim.
+- **Tabs you can organize.** Right-click a tab to color it, move a pane into a tab of
+  its own, close the others, or bring back a tab you closed. Right-click a command to
+  copy it, copy just its output, or run it again.
 - A cursor that glides and blinks, true color,
   ligature-free JetBrains Mono bundled, and shortcuts that work on any keyboard layout.
 
@@ -103,6 +108,7 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Middle-click a tab, or its × | Close the tab |
 | Ctrl+Shift+D | Duplicate the tab (same shell, same directory) |
 | Double-click a tab | Rename it (an empty name goes back to the program's title) |
+| Right-click a tab | Rename, color, duplicate, move the pane to a new tab, broadcast, close others / to the right, reopen a closed tab |
 | Drag a tab | Reorder tabs |
 | Alt+Shift+D | Split the pane along its longer side |
 | Alt+Shift+= / Alt+Shift+- | Split right / split down |
@@ -121,11 +127,11 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Ctrl+Shift+H | Recent commands from every tab; Enter types one at the prompt |
 | Ctrl+Shift+B | Broadcast: typing goes to every pane in the tab (toggle) |
 | Win+` | Show nterm from anywhere, or hide it (Windows; `global_hotkey` changes it) |
-| Drag, double-click (word), triple-click (line), Alt+drag (block) | Select |
+| Drag, double-click (word, or a whole URL or path), triple-click (line), Alt+drag (block) | Select |
 | Shift+click | Extend the selection (Shift also selects in apps that take the mouse) |
 | Ctrl+C with a selection, Ctrl+Shift+C | Copy (without a selection, Ctrl+C interrupts as usual) |
 | Ctrl+V, Ctrl+Shift+V, Shift+Insert, middle-click | Paste |
-| Right-click | Menu: open or copy the link under the mouse, copy, paste, select all, search, split |
+| Right-click | Menu: open or copy the link under the mouse; copy the command under it, its output, or run it again; copy, paste, search, split, read-only |
 | Ctrl+click | Open a link, or a file path in VS Code at that line (folders open in Explorer) |
 | Rest the mouse on a link | Preview where it goes |
 | Drop a file on the window | Type its path, quoted, in the shell's own syntax (`/mnt/c/…` in WSL) |
@@ -181,7 +187,8 @@ each kind off.
 ### Search and history
 
 Ctrl+Shift+F searches the scrollback: matches are highlighted, Enter / Shift+Enter (or ↑/↓)
-step older and newer, and a query with capitals is case-sensitive. Press **Tab** to search
+step older and newer, and a query with capitals is case-sensitive. Alt+R makes the query
+a regular expression and Alt+W matches whole words only. Press **Tab** to search
 **history** instead: every line any tab printed, kept on disk as timestamped text for
 `history.days` days (default 14) under `%LOCALAPPDATA%\nterm\history`. Results show when
 each line was printed ("14:03:22  2h13m ago") and which profile printed it, with the

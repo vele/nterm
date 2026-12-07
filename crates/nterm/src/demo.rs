@@ -67,10 +67,10 @@ fn term_with(text: &str, cols: usize, lines: usize) -> Term<VoidListener> {
 
 fn tabs(claude: Option<ClaudeMark>) -> Vec<TabView<'static>> {
     vec![
-        TabView { title: "~/src/nterm", claude, dot: rgb(WSL), progress: None, exited: false, activity: false },
-        TabView { title: "cargo build --release", claude: None, dot: rgb(PWSH), progress: Some(Progress::Normal(64)), exited: false, activity: false },
-        TabView { title: "~/src/api", claude: Some(ClaudeMark::NeedsInput), dot: rgb(WSL), progress: None, exited: false, activity: true },
-        TabView { title: "Git Bash", claude: None, dot: rgb(BASH), progress: None, exited: false, activity: false },
+        TabView { title: "~/src/nterm", claude, dot: rgb(WSL), progress: None, exited: false, activity: false, color: None },
+        TabView { title: "cargo build --release", claude: None, dot: rgb(PWSH), progress: Some(Progress::Normal(64)), exited: false, activity: false, color: None },
+        TabView { title: "~/src/api", claude: Some(ClaudeMark::NeedsInput), dot: rgb(WSL), progress: None, exited: false, activity: true, color: Some(rgb(0xb083f0)) },
+        TabView { title: "Git Bash", claude: None, dot: rgb(BASH), progress: None, exited: false, activity: false, color: None },
     ]
 }
 
@@ -108,7 +108,7 @@ fn ui<'a>(r: &Renderer, scene: Scene<'a>) -> Ui<'a, VoidListener> {
         tabs: tabs(scene.claude),
         active: 0,
         hover: None,
-        panes: vec![PaneView { term: scene.term, grid: r.layout().grid, lines: r.layout().lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false }],
+        panes: vec![PaneView { term: scene.term, grid: r.layout().grid, lines: r.layout().lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 }],
         dividers: Vec::new(),
         cursor: CursorView::default(),
         link: scene.link,
@@ -211,8 +211,8 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
     };
     let frame = |term, pane: PaneView<'_, VoidListener>, status| Ui {
         tabs: vec![
-            TabView { title: "~/src/api", claude: None, dot: rgb(WSL), progress: None, exited: false, activity: false },
-            TabView { title: "PowerShell", claude: None, dot: rgb(PWSH), progress: None, exited: false, activity: false },
+            TabView { title: "~/src/api", claude: None, dot: rgb(WSL), progress: None, exited: false, activity: false, color: None },
+            TabView { title: "PowerShell", claude: None, dot: rgb(PWSH), progress: None, exited: false, activity: false, color: None },
         ],
         active: 0,
         hover: None,
@@ -241,7 +241,7 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
         .iter()
         .map(|h| nterm_render::HintView { start: (h.start.line.0 as usize, h.start.column.0), end: (h.end.line.0 as usize, h.end.column.0), label: h.label.clone(), typed: 0 })
         .collect();
-    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints, copy_cursor: None, header: None, scrollbar: None, broadcast: false };
+    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints, copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 };
     let ui = frame(&term, pane, base_status("QUICK SELECT  type a label to copy it · Shift+label types it · Esc"));
     save(dir, "quickselect.png", &r.render_to_rgba(&ui)?)?;
     drop(ui);
@@ -289,7 +289,7 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
     let s = l.scale;
     let track = nterm_render::Rect { x: l.content.x + l.content.w - 8.0 * s, y: l.grid.y, w: (4.0 * s).round(), h: l.grid.h };
     let scrollbar = Some(nterm_render::ScrollbarView { track, thumb: ((history - 14.0) / total, l.lines as f32 / total), marks: sb_marks, alpha: 1.0 });
-    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks, hints: Vec::new(), copy_cursor, header, scrollbar, broadcast: false };
+    let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks, hints: Vec::new(), copy_cursor, header, scrollbar, broadcast: false, flash: 0.0 };
     let ui = frame(&term, pane, base_status("COPY MODE  arrows/hjkl w b e · v select · V lines · y copy · Esc"));
     save(dir, "scrollback.png", &r.render_to_rgba(&ui)?)?;
     Ok(())
@@ -310,11 +310,11 @@ fn render_themes(dir: &Path) -> Result<()> {
         let muted = nterm_render::palette::mix(p.chrome, p.foreground, 0.6);
         let scene = Ui {
             tabs: vec![
-                TabView { title: name, claude: None, dot: p.accent, progress: None, exited: false, activity: false },
+                TabView { title: name, claude: None, dot: p.accent, progress: None, exited: false, activity: false, color: None },
             ],
             active: 0,
             hover: None,
-            panes: vec![PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false }],
+            panes: vec![PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 }],
             dividers: Vec::new(),
             cursor: CursorView::default(),
             link: None,
@@ -501,7 +501,7 @@ pub fn run(dir: &Path) -> Result<()> {
         let mut scene = ui(&r, base(0.3));
         // The git pane's finished command gets its ✓ mark in the gutter.
         let marks = |i: usize| if i == 2 { vec![(0, 0)] } else { Vec::new() };
-        scene.panes = terms.iter().enumerate().map(|(i, (t, grid, lines, focused))| PaneView { term: t, grid: *grid, lines: *lines, focused: *focused, marks: marks(i), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false }).collect();
+        scene.panes = terms.iter().enumerate().map(|(i, (t, grid, lines, focused))| PaneView { term: t, grid: *grid, lines: *lines, focused: *focused, marks: marks(i), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 }).collect();
         scene.dividers = dividers.iter().map(|d| d.rect).collect();
         save(dir, "panes.png", &r.render_to_rgba(&scene)?)?;
     }

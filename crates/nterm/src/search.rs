@@ -34,6 +34,11 @@ pub struct SearchState {
     pending: bool,
     generation: Arc<AtomicU64>,
     pub flash: Option<&'static str>,
+    /// The query is a regular expression (Alt+R).
+    pub regex_mode: bool,
+    /// Match whole words only (Alt+W).
+    pub whole_word: bool,
+    invalid: bool,
 }
 
 impl SearchState {
@@ -51,6 +56,9 @@ impl SearchState {
             pending: false,
             generation: Arc::new(AtomicU64::new(0)),
             flash: None,
+            regex_mode: false,
+            whole_word: false,
+            invalid: false,
         }
     }
 
@@ -68,7 +76,13 @@ impl SearchState {
         self.current = None;
         self.total = 0;
         self.index = None;
-        self.regex = (!self.query.is_empty()).then(|| RegexSearch::new(&escape(&self.query)).ok()).flatten();
+        self.regex = None;
+        self.invalid = false;
+        if !self.query.is_empty() {
+            let pattern = pattern(&self.query, self.regex_mode, self.whole_word);
+            self.regex = RegexSearch::new(&pattern).ok();
+            self.invalid = self.regex.is_none();
+        }
         let Some(regex) = self.regex.as_mut() else { return };
 
         let start = Point::new(term.topmost_line(), Column(0));
@@ -182,6 +196,8 @@ impl SearchState {
                 (false, n) if n >= HISTORY_LIMIT => format!("{n}+ lines"),
                 (false, n) => format!("{n} lines"),
             }
+        } else if self.invalid {
+            "invalid regex".into()
         } else {
             match (self.total, self.index) {
                 (0, _) if !self.query.is_empty() => "no matches".into(),
@@ -191,6 +207,9 @@ impl SearchState {
             }
         };
 
+        // Which options are on, in front of the count.
+        let options: Vec<&str> = [(self.regex_mode, ".* regex"), (self.whole_word, "\\b word")].iter().filter(|(on, _)| *on && !self.history_mode).map(|(_, l)| *l).collect();
+        let status = if options.is_empty() { status } else { format!("{}  {status}", options.join(" · ")) };
         let now = chrono::Utc::now().timestamp_millis() as u64;
         let results = self
             .hits
@@ -210,6 +229,12 @@ impl SearchState {
             context,
         }
     }
+}
+
+/// The regex for a query: literal unless `regex`, wrapped in word boundaries for `word`.
+fn pattern(query: &str, regex: bool, word: bool) -> String {
+    let body = if regex { query.to_string() } else { escape(query) };
+    if word { format!("\\b(?:{body})\\b") } else { body }
 }
 
 /// Treat the query as literal text.
@@ -245,6 +270,13 @@ fn format_when(ts: u64, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patterns() {
+        assert_eq!(pattern("a.b", false, false), "a\\.b");
+        assert_eq!(pattern("a.b", true, false), "a.b");
+        assert_eq!(pattern("err", false, true), "\\b(?:err)\\b");
+    }
 
     fn term_with(text: &str) -> Term<alacritty_terminal::event::VoidListener> {
         use alacritty_terminal::vte::ansi::Processor;
@@ -301,3 +333,4 @@ mod tests {
         assert!(format_when(now - 3 * 86_400_000, now).ends_with("3d ago"));
     }
 }
+

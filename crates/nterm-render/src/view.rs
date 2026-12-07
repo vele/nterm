@@ -229,6 +229,8 @@ pub struct TabView<'a> {
     pub exited: bool,
     /// Output arrived while the tab was in the background.
     pub activity: bool,
+    /// A color you gave the tab: it tints the tab and replaces the profile dot.
+    pub color: Option<Rgba>,
 }
 
 pub enum Segment {
@@ -347,6 +349,8 @@ pub struct PaneView<'a, T: EventListener> {
     pub scrollbar: Option<ScrollbarView>,
     /// Typing goes to every pane in the tab.
     pub broadcast: bool,
+    /// The visual bell, fading from 1 to 0.
+    pub flash: f32,
 }
 
 /// A quick select target: screen (line, column) of its first and last cells.
@@ -813,10 +817,15 @@ fn paint_title_bar<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCache
         let hovered = matches!(hover, Some(Hit::Tab(j)) | Some(Hit::TabClose(j)) if j == i);
         let pill = layout.tab_pill(*r);
         let radius = (8.0 * s).round();
-        if active {
-            rrect(&mut layers.chrome_bg, pill, mix(chrome, fg, 0.10), radius);
-        } else if hovered {
-            rrect(&mut layers.chrome_bg, pill, mix(chrome, fg, 0.05), radius);
+        match tab.color {
+            Some(c) => rrect(&mut layers.chrome_bg, pill, mix(chrome, c, if active { 0.30 } else if hovered { 0.20 } else { 0.13 }), radius),
+            None if active => rrect(&mut layers.chrome_bg, pill, mix(chrome, fg, 0.10), radius),
+            None if hovered => rrect(&mut layers.chrome_bg, pill, mix(chrome, fg, 0.05), radius),
+            None => {}
+        }
+        if let (Some(c), true) = (tab.color, active) {
+            let h = (2.0 * s).round().max(2.0);
+            rrect(&mut layers.chrome_fg, Rect { x: pill.x + radius, y: pill.y + pill.h - h, w: pill.w - 2.0 * radius, h }, c, h / 2.0);
         }
 
         let pad = (12.0 * s).round();
@@ -830,7 +839,7 @@ fn paint_title_bar<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCache
             claude_mark(&mut layers.chrome_fg, &mut layers.chrome_bg, cache, x, ty, layout.cell_w, mark, palette, ui.time, focus);
             x += layout.cell_w + (6.0 * s).round();
         } else {
-            let dot_color = if tab.exited { palette.colors[1] } else { tab.dot };
+            let dot_color = if tab.exited { palette.colors[1] } else { tab.color.unwrap_or(tab.dot) };
             rrect(&mut layers.chrome_fg, dot, with_alpha(dot_color, if active || tab.activity { focus } else { 0.55 * focus }), d);
             if tab.activity && !active {
                 rrect(&mut layers.chrome_bg, dot.inset(-3.0 * s, -3.0 * s), with_alpha(dot_color, 0.25), d);
@@ -1075,7 +1084,7 @@ fn paint_search(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, 
     let mut qx = bar.x + pad;
     qx += text(&mut layers.overlay_fg, cache, qx, ty, "⌕ ", palette.accent, false, cw * 2.0);
     if search.query.is_empty() {
-        text(&mut layers.overlay_fg, cache, qx, ty, "search…  Tab: history", mix(panel, fg, 0.3), false, query_max);
+        text(&mut layers.overlay_fg, cache, qx, ty, "search…  Tab: history · Alt+R regex · Alt+W word", mix(panel, fg, 0.3), false, query_max);
     } else {
         // Show the end of long queries.
         let n = (query_max / cw) as usize;
@@ -1489,6 +1498,10 @@ fn paint_pane_extras<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCac
             rect(&mut layers.chrome_bg, Rect { x: sb.track.x - s, y, w: sb.track.w + 2.0 * s, h: (2.0 * s).round().max(2.0) }, with_alpha(color, a));
         }
         rrect(&mut layers.chrome_bg, sb.thumb_rect(), with_alpha(fg, 0.35 * a), sb.track.w / 2.0);
+    }
+
+    if pane.flash > 0.0 {
+        rect(&mut layers.chrome_bg, g.inset(-4.0 * s, -4.0 * s), with_alpha(palette.foreground, 0.10 * pane.flash));
     }
 
     if pane.broadcast {

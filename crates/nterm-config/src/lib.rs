@@ -132,11 +132,13 @@ pub struct WindowConfig {
     /// A key that shows nterm from anywhere, and hides it again (Windows), e.g.
     /// "Win+`" or "Ctrl+Alt+T". Empty turns it off.
     pub global_hotkey: String,
+    /// Flash the pane on the terminal bell.
+    pub visual_bell: bool,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1280, height: 800, padding: 12.0, intro: true, restore_session: true, restore_claude: true, global_hotkey: "Win+`".into() }
+        Self { width: 1280, height: 800, padding: 12.0, intro: true, restore_session: true, restore_claude: true, global_hotkey: "Win+`".into(), visual_bell: true }
     }
 }
 
@@ -428,6 +430,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # restore_session = true   # reopen the last window's tabs, splits and directories
 # restore_claude = true    # ...and resume the Claude Code sessions running in them
 # global_hotkey = "Win+`"  # show / hide nterm from anywhere (Windows); "" turns it off
+# visual_bell = true       # flash the pane on the bell
 
 [cursor]
 # blink = true

@@ -94,9 +94,14 @@ pub fn visible<T: EventListener>(term: &Term<T>, signals: &Signals, lines: usize
 /// The output of the last command that finished: from the line after it was typed
 /// to the line before the next prompt.
 pub fn last_output<T: EventListener>(term: &Term<T>, signals: &Signals) -> Option<String> {
-    let grid = term.grid();
     let all = prompts(term);
     let i = all.iter().rposition(|&(_, n)| signals.exit_code(n).is_some())?;
+    output_of(term, &all, i)
+}
+
+/// The output of the command at `all[i]` (from [`prompts`]).
+fn output_of<T: EventListener>(term: &Term<T>, all: &[(Line, u64)], i: usize) -> Option<String> {
+    let grid = term.grid();
     let (first, n) = all[i];
     let cols = grid.columns();
     // The command line: the prompt's last line, plus any lines it wrapped onto.
@@ -115,6 +120,23 @@ pub fn last_output<T: EventListener>(term: &Term<T>, signals: &Signals) -> Optio
     let text = term.bounds_to_string(Point::new(start, Column(0)), Point::new(end, Column(cols - 1)));
     let text = text.trim_end().to_string();
     (!text.is_empty()).then_some(text)
+}
+
+/// A command and what it printed, as one block (Warp's blocks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub prompt: u64,
+    pub line: Line,
+    pub command: Option<String>,
+    pub output: Option<String>,
+}
+
+/// The block that `line` is in: its prompt, or the output under it.
+pub fn block_at<T: EventListener>(term: &Term<T>, line: Line) -> Option<Block> {
+    let all = prompts(term);
+    let i = all.iter().rposition(|&(l, _)| l <= line)?;
+    let (first, prompt) = all[i];
+    Some(Block { prompt, line: first, command: command_text(term, first), output: output_of(term, &all, i) })
 }
 
 /// The line the prompt numbered `n` starts on, searching up from the bottom.
@@ -293,6 +315,16 @@ mod tests {
         assert_eq!((h.command.as_str(), h.code, h.prompt), ("make", Some(2), 1));
         term.scroll_display(Scroll::Top);
         assert_eq!(header(&term, &signals), None);
+    }
+
+    #[test]
+    fn blocks() {
+        let raw = format!("{}ls\nCargo.toml\nsrc\n{}false\n{}", prompt(None), prompt(Some(0)), prompt(Some(1)));
+        let (term, _) = session(&raw, 10);
+        let b = block_at(&term, Line(2)).unwrap();
+        assert_eq!((b.prompt, b.command.as_deref(), b.output.as_deref()), (1, Some("ls"), Some("Cargo.toml\nsrc")));
+        let b = block_at(&term, Line(3)).unwrap();
+        assert_eq!((b.command.as_deref(), b.output), (Some("false"), None));
     }
 
     #[test]

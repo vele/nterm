@@ -134,6 +134,8 @@ struct Slot {
     seen_exit: u64,
     /// Every prompt in the scrollback for the scrollbar, and what it was computed from.
     prompt_marks: Option<(PromptKey, Vec<PromptMark>)>,
+    /// Typing and pasting are ignored (Windows Terminal's read-only panes).
+    read_only: bool,
 }
 
 /// Prompts, exits, scrollback size, and when: the scrollbar's marks are redone when these change.
@@ -143,7 +145,7 @@ type PromptMark = (f32, Option<i32>);
 
 impl Slot {
     fn new(pane: Pane) -> Self {
-        Self { pane, exit_code: None, git_cwd: None, claude: None, pending: None, seen_exit: 0, prompt_marks: None }
+        Self { pane, exit_code: None, git_cwd: None, claude: None, pending: None, seen_exit: 0, prompt_marks: None, read_only: false }
     }
 }
 
@@ -161,12 +163,46 @@ struct Tab {
     name: Option<String>,
     /// Typing goes to every pane.
     broadcast: bool,
+    /// Index into [`TAB_COLORS`].
+    color: Option<usize>,
 }
+
+/// Colors a tab can be given (right-click it).
+const TAB_COLORS: [(&str, u32); 8] = [
+    ("red", 0xe5534b),
+    ("orange", 0xe8913a),
+    ("yellow", 0xd9b44a),
+    ("green", 0x57ab5a),
+    ("teal", 0x39c5bb),
+    ("blue", 0x539bf5),
+    ("purple", 0xb083f0),
+    ("pink", 0xe275ad),
+];
+
+fn hex_color(hex: u32) -> Rgba {
+    [((hex >> 16) & 0xff) as f32 / 255.0, ((hex >> 8) & 0xff) as f32 / 255.0, (hex & 0xff) as f32 / 255.0, 1.0]
+}
+
+/// Tabs closed this session, newest last, for "Reopen closed tab".
+const MAX_CLOSED: usize = 10;
 
 impl Tab {
     fn new(slot: Slot) -> Self {
         let tree = Node::Leaf(slot.pane.id);
-        Self { slots: vec![slot], focus: 0, tree, zoomed: false, activity: false, name: None, broadcast: false }
+        Self { slots: vec![slot], focus: 0, tree, zoomed: false, activity: false, name: None, broadcast: false, color: None }
+    }
+
+    /// How to bring this tab back.
+    fn saved(&self, with_claude: bool) -> SavedTab {
+        let mut order = Vec::new();
+        leaf_ids(&self.tree, &mut order);
+        SavedTab {
+            name: self.name.clone(),
+            zoomed: self.zoomed,
+            focus: order.iter().position(|&id| id == self.pane().id).unwrap_or(0),
+            color: self.color.map(|i| TAB_COLORS[i].0.to_string()),
+            tree: saved_node(self, &self.tree, with_claude),
+        }
     }
 
     /// Send typed input to the focused pane, or to every pane while broadcasting.
@@ -313,6 +349,8 @@ enum Prompt {
     Paste,
     /// Pick a command typed earlier.
     Recent,
+    /// Pick the active tab's color.
+    TabColor,
 }
 
 /// A right-click menu: label, shortcut hint, and what picking it does (None = disabled).
@@ -376,6 +414,10 @@ struct WindowState {
     scrolled_at: Option<Instant>,
     /// A scrollbar being dragged: the pane's slot.
     scroll_drag: Option<usize>,
+    /// Tabs closed this session: where they were, and how to bring them back.
+    closed: Vec<(usize, SavedTab)>,
+    /// The last bell, for the visual flash.
+    bell: Option<(PaneId, Instant)>,
 }
 
 pub struct App {
@@ -498,6 +540,13 @@ impl App {
         let Some(state) = self.state.as_mut() else { return };
         if index >= state.tabs.len() {
             return;
+        }
+        if state.tabs.len() > 1 {
+            let saved = state.tabs[index].saved(self.config.window.restore_claude);
+            if state.closed.len() >= MAX_CLOSED {
+                state.closed.remove(0);
+            }
+            state.closed.push((index, saved));
         }
         let removed = state.tabs.remove(index);
         for slot in &removed.slots {
@@ -641,20 +690,7 @@ impl App {
         }
         let (width, height) = self.normal_size.unwrap_or((self.config.window.width as f64, self.config.window.height as f64));
         let with_claude = self.config.window.restore_claude;
-        let tabs = state
-            .tabs
-            .iter()
-            .map(|tab| {
-                let mut order = Vec::new();
-                leaf_ids(&tab.tree, &mut order);
-                SavedTab {
-                    name: tab.name.clone(),
-                    zoomed: tab.zoomed,
-                    focus: order.iter().position(|&id| id == tab.pane().id).unwrap_or(0),
-                    tree: saved_node(tab, &tab.tree, with_claude),
-                }
-            })
-            .collect();
+        let tabs = state.tabs.iter().map(|tab| tab.saved(with_claude)).collect();
         Some(Session { running, active: state.active, maximized, width, height, tabs })
     }
 
@@ -670,21 +706,10 @@ impl App {
     /// Reopen a saved window's tabs.
     fn restore_session(&mut self, session: Session) {
         for saved in session.tabs {
-            let mut slots = Vec::new();
-            let Some(tree) = self.restore_node(&saved.tree, &mut slots) else { continue };
-            let n = slots.len();
-            let tab = Tab {
-                focus: saved.focus.min(n - 1),
-                slots,
-                tree,
-                zoomed: saved.zoomed && n > 1,
-                activity: false,
-                name: saved.name,
-                broadcast: false,
-            };
-            if let Some(state) = self.state.as_mut() {
-                state.tabs.push(tab);
-            }
+            if let Some(tab) = self.restore_tab(saved)
+                && let Some(state) = self.state.as_mut() {
+                    state.tabs.push(tab);
+                }
         }
         let Some(state) = self.state.as_mut() else { return };
         if state.tabs.is_empty() {
@@ -692,6 +717,73 @@ impl App {
         }
         state.active = session.active.min(state.tabs.len() - 1);
         log::info!("restored {} tab(s)", state.tabs.len());
+        self.relayout();
+        self.after_tabs_changed();
+    }
+
+    /// Start a saved tab's panes.
+    fn restore_tab(&mut self, saved: SavedTab) -> Option<Tab> {
+        let mut slots = Vec::new();
+        let tree = self.restore_node(&saved.tree, &mut slots)?;
+        let n = slots.len();
+        Some(Tab {
+            focus: saved.focus.min(n - 1),
+            slots,
+            tree,
+            zoomed: saved.zoomed && n > 1,
+            activity: false,
+            name: saved.name,
+            broadcast: false,
+            color: saved.color.and_then(|c| TAB_COLORS.iter().position(|(name, _)| *name == c)),
+        })
+    }
+
+    /// Bring back the tab closed most recently, where it was.
+    fn reopen_tab(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some((at, saved)) = state.closed.pop() else {
+            self.toast("No closed tabs to reopen");
+            return;
+        };
+        let Some(tab) = self.restore_tab(saved) else { return };
+        let Some(state) = self.state.as_mut() else { return };
+        let at = at.min(state.tabs.len());
+        state.tabs.insert(at, tab);
+        state.active = at;
+        self.relayout();
+        self.after_tabs_changed();
+    }
+
+    /// Close every tab but the active one (`right_only`: just those after it).
+    fn close_other_tabs(&mut self, event_loop: &ActiveEventLoop, right_only: bool) {
+        let Some(state) = self.state.as_ref() else { return };
+        let active = state.active;
+        for i in (0..state.tabs.len()).rev() {
+            if i > active || (!right_only && i < active) {
+                self.close_tab(event_loop, i);
+            }
+        }
+    }
+
+    /// Take the focused pane out of its split into a tab of its own.
+    fn pane_to_tab(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get_mut(state.active) else { return };
+        if tab.slots.len() < 2 {
+            self.toast("This pane is the whole tab already");
+            return;
+        }
+        let id = tab.pane().id;
+        let next = tab.tree.remove(id);
+        let slot = tab.slots.remove(tab.focus);
+        tab.zoomed = false;
+        tab.focus = next.and_then(|n| tab.index_of(n)).unwrap_or(0);
+        if tab.slots.len() < 2 {
+            tab.broadcast = false;
+        }
+        let at = state.active + 1;
+        state.tabs.insert(at, Tab::new(slot));
+        state.active = at;
         self.relayout();
         self.after_tabs_changed();
     }
@@ -1067,6 +1159,10 @@ impl App {
                 );
             }
             TermEvent::Bell => {
+                if self.config.window.visual_bell && is_active {
+                    state.bell = Some((id, Instant::now()));
+                    state.window.request_redraw();
+                }
                 if !state.focused || !is_active {
                     state.window.request_user_attention(Some(UserAttentionType::Informational));
                 }
@@ -1110,6 +1206,10 @@ impl App {
 
     fn paste_text(&mut self, text: &str) {
         let Some(state) = self.state.as_mut() else { return };
+        if state.tabs.get(state.active).is_some_and(|t| t.slot().read_only) {
+            self.toast("This pane is read-only (right-click to change)");
+            return;
+        }
         if let Some(tab) = state.tabs.get(state.active) {
             let pane = tab.pane();
             let mode = *pane.term.lock().mode();
@@ -1209,6 +1309,14 @@ impl App {
                 }
                 changed = true;
             }
+            _ if mods.alt_key() && !mods.control_key() && input::physical_char(event.physical_key) == Some('r') => {
+                search.regex_mode = !search.regex_mode;
+                changed = true;
+            }
+            _ if mods.alt_key() && !mods.control_key() && input::physical_char(event.physical_key) == Some('w') => {
+                search.whole_word = !search.whole_word;
+                changed = true;
+            }
             _ if mods.control_key() && input::physical_char(event.physical_key) == Some('v') => {
                 if let Some(text) = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
                     search.query.push_str(text.lines().next().unwrap_or_default());
@@ -1247,6 +1355,15 @@ impl App {
                 let one_line = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
                 out.push(Command::new(format!("Paste {n} lines (each one runs)"), "Enter", Action::PasteText(text)));
                 out.push(Command::new("Paste as one line", "", Action::PasteText(one_line)));
+                return out;
+            }
+            Some((Prompt::TabColor, _)) => {
+                let current = state.tabs.get(state.active).and_then(|t| t.color);
+                for (i, (name, hex)) in TAB_COLORS.iter().enumerate() {
+                    let hint = if current == Some(i) { "current" } else { "" };
+                    out.push(Command { dot: Some(hex_color(*hex)), ..Command::new(format!("Color the tab {name}"), hint, Action::SetTabColor(Some(i))) });
+                }
+                out.push(Command::new("No color", "", Action::SetTabColor(None)));
                 return out;
             }
             Some((Prompt::Recent, _)) => {
@@ -1754,6 +1871,32 @@ impl App {
             Action::ToggleBroadcast => self.toggle_broadcast(),
             Action::RecentCommands => self.show_recent(),
             Action::SaveScrollback => self.save_scrollback(),
+            Action::PickTabColor => {
+                state.commands = Some(PaletteState { prompt: Some(Prompt::TabColor), ..PaletteState::default() });
+            }
+            Action::SetTabColor(c) => {
+                if let Some(tab) = state.tabs.get_mut(state.active) {
+                    tab.color = c;
+                }
+            }
+            Action::ReopenTab => self.reopen_tab(),
+            Action::CloseOtherTabs => self.close_other_tabs(event_loop, false),
+            Action::CloseTabsRight => self.close_other_tabs(event_loop, true),
+            Action::PaneToTab => self.pane_to_tab(),
+            Action::ToggleReadOnly => {
+                if let Some(tab) = state.tabs.get_mut(state.active) {
+                    let slot = &mut tab.slots[tab.focus];
+                    slot.read_only = !slot.read_only;
+                    let msg = if slot.read_only { "Pane is read-only: typing and pasting are ignored" } else { "Pane is writable again" };
+                    self.toast(msg);
+                }
+            }
+            Action::RunCommand(cmd) => {
+                if let Some(tab) = state.tabs.get(state.active) {
+                    tab.pane().scroll(Scroll::Bottom);
+                    tab.write_input(format!("{cmd}\r").into_bytes());
+                }
+            }
             Action::SetTheme(name) => {
                 self.config.theme.name = name.clone();
                 state.renderer.set_theme(&self.config.theme.resolve());
@@ -1773,6 +1916,7 @@ impl App {
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) {
         if event.state != ElementState::Pressed {
+            self.key_release(&event);
             return;
         }
         let Some(state) = self.state.as_mut() else { return };
@@ -2087,8 +2231,15 @@ impl App {
             self.close_pane(event_loop, t, f);
             return;
         }
+        if tab.slot().read_only {
+            if !matches!(event.logical_key, Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super)) {
+                self.toast("This pane is read-only (right-click to change)");
+            }
+            return;
+        }
         let mode = *tab.pane().term.lock().mode();
-        if let Some(bytes) = input::encode_key(&event.logical_key, key_char, event.text.as_deref(), mods, mode) {
+        let kind = if event.repeat { input::KeyKind::Repeat } else { input::KeyKind::Press };
+        if let Some(bytes) = input::encode_key_event(&event.logical_key, key_char, event.text.as_deref(), mods, mode, kind) {
             {
                 let mut term = tab.pane().term.lock();
                 term.selection = None;
@@ -2103,6 +2254,21 @@ impl App {
                     }
                 }
             }
+            tab.write_input(bytes);
+        }
+    }
+
+    /// Key releases, for programs that asked for them (kitty keyboard protocol).
+    fn key_release(&mut self, event: &KeyEvent) {
+        let Some(state) = self.state.as_ref() else { return };
+        let busy = state.commands.is_some() || state.search.is_some() || state.menu.is_some() || state.agents.is_some() || state.context.is_some() || state.quick.is_some() || state.copy_mode.is_some();
+        let Some(tab) = state.tabs.get(state.active).filter(|_| !busy) else { return };
+        let mode = *tab.pane().term.lock().mode();
+        if !mode.contains(TermMode::REPORT_EVENT_TYPES) {
+            return;
+        }
+        let key_char = input::physical_char(event.physical_key);
+        if let Some(bytes) = input::encode_key_event(&event.logical_key, key_char, None, state.modifiers, mode, input::KeyKind::Release) {
             tab.write_input(bytes);
         }
     }
@@ -2215,6 +2381,10 @@ impl App {
                 (Hit::NewTab, MouseButton::Left) => {
                     let i = self.config.default_profile_index(&self.profiles);
                     self.open_tab(i);
+                }
+                (Hit::Tab(i) | Hit::TabClose(i), MouseButton::Right) => {
+                    self.select_tab(i);
+                    self.open_tab_menu(x, y);
                 }
                 (Hit::ProfileMenu, _) | (Hit::NewTab, MouseButton::Right) => {
                     state.menu = Some(Menu { selected: self.config.default_profile_index(&self.profiles) });
@@ -2341,9 +2511,18 @@ impl App {
                 };
                 if let Some(tab) = state.tabs.get(state.active) {
                     let mut term = tab.pane().term.lock();
+                    // Double-clicking a URL or path selects all of it (iTerm2's smart selection).
+                    let smart = (clicks == 2)
+                        .then(|| crate::links::link_at(&term, point).filter(|l| !l.url.starts_with("nterm:")).map(|l| (l.start, l.end)).or_else(|| crate::links::path_at(&term, point).map(|(a, b, _)| (a, b))))
+                        .flatten();
                     // Shift+click extends the selection there is.
-                    match term.selection.as_mut() {
-                        Some(sel) if clicks == 1 && state.modifiers.shift_key() => sel.update(point, side),
+                    match (term.selection.as_mut(), smart) {
+                        (_, Some((a, b))) => {
+                            let mut sel = Selection::new(SelectionType::Simple, a, Side::Left);
+                            sel.update(b, Side::Right);
+                            term.selection = Some(sel);
+                        }
+                        (Some(sel), None) if clicks == 1 && state.modifiers.shift_key() => sel.update(point, side),
                         _ => term.selection = Some(Selection::new(ty, point, side)),
                     }
                 }
@@ -2551,6 +2730,23 @@ impl App {
         }
         let split = state.tabs.get(state.active).is_some_and(|t| t.slots.len() > 1);
         let marked = state.tabs.get(state.active).is_some_and(|t| t.pane().signals.lock().prompts > 0);
+        // The command under the mouse, with what it printed (shell integration).
+        if marked {
+            let (point, ..) = Self::grid_point(state);
+            let tab = &state.tabs[state.active];
+            let (block, idle) = {
+                let term = tab.pane().term.lock();
+                let signals = tab.pane().signals.lock();
+                (crate::marks::block_at(&term, point.line), signals.at_prompt() && signals.command_started.is_none() && !term.mode().contains(TermMode::ALT_SCREEN))
+            };
+            if let Some(cmd) = block.as_ref().and_then(|b| b.command.clone()) {
+                items.push(("Copy command".into(), middle_truncate(&cmd, 28), Some(Action::CopyText(cmd.clone()))));
+                let output = block.as_ref().and_then(|b| b.output.clone());
+                let lines = output.as_ref().map_or(String::new(), |o| format!("{} lines", o.lines().count()));
+                items.push(("Copy its output".into(), lines, output.map(Action::CopyText)));
+                items.push(("Run it again".into(), String::new(), idle.then_some(Action::RunCommand(cmd))));
+            }
+        }
         items.extend([
             ("Copy".to_string(), "Ctrl+C".to_string(), has_selection.then_some(Action::Copy)),
             ("Paste".into(), "Ctrl+V".into(), has_text.then_some(Action::Paste)),
@@ -2561,11 +2757,34 @@ impl App {
             ("Search…".into(), "Ctrl+Shift+F".into(), Some(Action::Search)),
             ("Split right".into(), "Alt+Shift+=".into(), Some(Action::SplitRight)),
             ("Split down".into(), "Alt+Shift+-".into(), Some(Action::SplitDown)),
+            (if state.tabs.get(state.active).is_some_and(|t| t.slot().read_only) { "Make pane writable" } else { "Make pane read-only" }.into(), String::new(), Some(Action::ToggleReadOnly)),
             (if split { "Close pane" } else { "Close tab" }.into(), "Ctrl+Shift+W".into(), Some(Action::ClosePane)),
             ("Save output to a file".into(), String::new(), Some(Action::SaveScrollback)),
             ("Clear scrollback".into(), String::new(), Some(Action::ClearScrollback)),
         ]);
         state.link = None;
+        state.context = Some(ContextMenu { x, y, items, selected: None });
+        state.window.request_redraw();
+    }
+
+    /// Right-click on a tab: what you can do with it.
+    fn open_tab_menu(&mut self, x: f32, y: f32) {
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let split = tab.slots.len() > 1;
+        let n = state.tabs.len();
+        let items: Vec<(String, String, Option<Action>)> = vec![
+            ("Rename tab".into(), "double-click".into(), Some(Action::RenameTab)),
+            ("Color…".into(), String::new(), Some(Action::PickTabColor)),
+            ("Duplicate tab".into(), "Ctrl+Shift+D".into(), Some(Action::DuplicateTab)),
+            ("Split right".into(), "Alt+Shift+=".into(), Some(Action::SplitRight)),
+            ("Move pane to a new tab".into(), String::new(), split.then_some(Action::PaneToTab)),
+            ("Broadcast to all panes".into(), "Ctrl+Shift+B".into(), split.then_some(Action::ToggleBroadcast)),
+            ("Close tabs to the right".into(), String::new(), (state.active + 1 < n).then_some(Action::CloseTabsRight)),
+            ("Close other tabs".into(), String::new(), (n > 1).then_some(Action::CloseOtherTabs)),
+            ("Reopen closed tab".into(), String::new(), (!state.closed.is_empty()).then_some(Action::ReopenTab)),
+            ("Close tab".into(), "middle-click".into(), Some(Action::CloseTab)),
+        ];
         state.context = Some(ContextMenu { x, y, items, selected: None });
         state.window.request_redraw();
     }
@@ -2679,6 +2898,9 @@ impl App {
         let tree = pane.pid.and_then(|pid| snap.trees.get(&pid));
         if let Some(fg) = tree.and_then(|t| t.foreground.clone()).filter(|_| status.badge.is_none()) {
             left.push(format!("▶ {fg}"));
+        }
+        if slot.read_only {
+            left.push("read-only".into());
         }
         if let Some(code) = slot.exit_code.filter(|_| pane.exited) {
             left.push(format!("exited with code {code}, press any key to close"));
@@ -2820,6 +3042,7 @@ impl App {
                 progress: *p,
                 exited: t.pane().exited,
                 activity: t.activity,
+                color: t.color.map(|i| hex_color(TAB_COLORS[i].1)),
             })
             .collect();
         let menu = state.menu.as_ref().map(|m| MenuView {
@@ -2897,6 +3120,7 @@ impl App {
                 Some(Prompt::Agent) => "What should Claude work on? It gets its own git worktree and tab…",
                 Some(Prompt::Paste) => "This shell runs each pasted line as it arrives. Paste anyway?",
                 Some(Prompt::Recent) => "Recent commands: Enter types it at the prompt (without running it)…",
+                Some(Prompt::TabColor) => "A color for this tab…",
                 None => PALETTE_PLACEHOLDER,
             };
             CommandsView { query, placeholder, items, selected }
@@ -2942,7 +3166,8 @@ impl App {
                     let hints = state.quick.as_ref().filter(|_| focused).map(|q| hint_views(q, t, g.lines)).unwrap_or_default();
                     let copy_cursor = state.copy_mode.as_ref().filter(|_| focused).and_then(|c| c.screen_cursor(t, g.lines));
                     let header = if hints.is_empty() { crate::marks::header(t, &signals).map(|h| header_view(&h, &signals)) } else { None };
-                    PaneView { term: t, grid: g.grid, lines: g.lines, focused, marks, hints, copy_cursor, header, scrollbar, broadcast: tab.broadcast }
+                    let flash = state.bell.filter(|(id, _)| *id == tab.slots[g.slot].pane.id).map_or(0.0, |(_, at)| (1.0 - at.elapsed().as_secs_f32() / 0.2).max(0.0));
+                    PaneView { term: t, grid: g.grid, lines: g.lines, focused, marks, hints, copy_cursor, header, scrollbar, broadcast: tab.broadcast, flash }
                 })
                 .collect(),
             dividers: dividers.iter().map(|d| d.rect).collect(),
@@ -2972,7 +3197,11 @@ impl App {
 
         // Animations redraw on a timer rather than every vsync: smooth ones at ~60 fps,
         // the rest (caret, spinners, pulsing Claude marks, blinking) slower.
-        state.next_frame = if intro.is_some() || gliding || toast.is_some() || scrollbar_fading {
+        let flashing = state.bell.is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(220));
+        if !flashing {
+            state.bell = None;
+        }
+        state.next_frame = if intro.is_some() || gliding || toast.is_some() || scrollbar_fading || flashing {
             Some(Duration::from_millis(16))
         } else if blinking || state.search.is_some() || state.commands.is_some() {
             Some(Duration::from_millis(33))
@@ -3374,6 +3603,8 @@ impl ApplicationHandler<UserEvent> for App {
             copy_mode: None,
             scrolled_at: None,
             scroll_drag: None,
+            closed: Vec::new(),
+            bell: None,
         });
         self.register_hotkey();
         if let Some(session) = restore {
