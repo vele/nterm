@@ -16,8 +16,9 @@ use nterm_render::{CLAUDE_COLOR, Rgba, SideHit, SideItem};
 use crate::claude::ago;
 use crate::usage::{Usage, resets};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
+    #[default]
     Agents,
     Git,
     Ci,
@@ -86,14 +87,25 @@ pub enum Do {
     /// Ask for a Telegram login step or a message.
     TgAsk(crate::telegram::Ask),
     TgOpen(i64),
+    /// Load the open chat's earlier messages.
+    TgOlder,
     TgClose,
     TgLogOut,
+    /// Put the keyboard in the message box.
+    TgType,
 }
 
+#[derive(Default)]
 pub struct SidePanel {
     pub tab: Tab,
     pub scroll: usize,
     pub hover: Option<SideHit>,
+    /// Typing goes to the chat's message box instead of the pane.
+    pub typing: bool,
+    /// The chat list's scroll, kept while a chat is open.
+    pub list_scroll: usize,
+    /// The newest message when last drawn, to keep the view still when more arrive.
+    pub newest: Option<i32>,
 }
 
 /// Rows plus what each row and button does.
@@ -102,6 +114,14 @@ pub struct Content {
     pub items: Vec<SideItem>,
     pub rows: Vec<Option<Do>>,
     pub buttons: Vec<Vec<Option<Do>>>,
+    /// Items pinned at the top.
+    pub header: usize,
+    /// Anchored to the bottom, like a chat.
+    pub from_bottom: bool,
+    /// A message box at the bottom, with this placeholder.
+    pub composer: Option<String>,
+    /// The message each item shows, in a chat.
+    pub msg: Vec<Option<i32>>,
 }
 
 impl Content {
@@ -109,6 +129,15 @@ impl Content {
         self.items.push(item);
         self.rows.push(action);
         self.buttons.push(Vec::new());
+        self.msg.push(None);
+    }
+
+    /// Items after the last one showing message `id` (all of them if it's gone).
+    pub fn after(&self, id: i32) -> usize {
+        match self.msg.iter().rposition(|m| *m == Some(id)) {
+            Some(i) => self.items.len() - 1 - i,
+            None => 0,
+        }
     }
 
     fn line(&mut self, indent: u8, spans: Vec<(String, Rgba, bool)>, action: Option<Do>) {
@@ -120,6 +149,7 @@ impl Content {
         self.items.push(SideItem::Buttons(bs.iter().map(|(l, a)| (l.to_string(), a.is_some())).collect()));
         self.rows.push(None);
         self.buttons.push(bs.into_iter().map(|(_, a)| a).collect());
+        self.msg.push(None);
     }
 
     /// What a click on `hit` does.
@@ -127,6 +157,7 @@ impl Content {
         match hit {
             SideHit::Row(i) => self.rows.get(i).cloned().flatten(),
             SideHit::Button(i, j) => self.buttons.get(i).and_then(|b| b.get(j)).cloned().flatten(),
+            SideHit::Composer => self.composer.as_ref().map(|_| Do::TgType),
             _ => None,
         }
     }
@@ -850,21 +881,55 @@ pub fn telegram(p: &Palette, v: &crate::telegram::View, cols: usize) -> Content 
         }
         Stage::Ready => match &v.open {
             Some((_, name)) => {
-                c.line(0, vec![s("↩ ", p.accent), s("chats", muted)], Some(Do::TgClose));
-                c.line(0, vec![b(name.clone(), fg)], None);
-                c.buttons(vec![("Reply", Some(Do::TgAsk(Ask::Message)))]);
-                if v.messages.is_empty() {
-                    say(&mut c, if v.busy { "Loading…" } else { "No messages." });
-                }
-                for m in &v.messages {
-                    let who = if m.me { p.accent } else { CLAUDE_COLOR };
-                    c.line(0, vec![b(m.from.clone(), who), s(format!("  {}", clock(m.at)), muted)], None);
-                    for l in wrap(&m.text, cols.saturating_sub(2)) {
-                        c.line(2, vec![s(l, fg)], None);
+                // Pinned: the way back and who you're talking to.
+                c.items.clear();
+                c.rows.clear();
+                c.buttons.clear();
+                c.msg.clear();
+                c.line(0, vec![s("← ", p.accent), b(name.clone(), fg), s("  all chats", muted)], Some(Do::TgClose));
+                c.push(SideItem::Gap, None);
+                if let Some(e) = &v.error {
+                    for l in wrap(e, cols).into_iter().take(3) {
+                        c.line(0, vec![s(l, p.colors[3])], Some(Do::Refresh));
                     }
                 }
-                if v.messages.len() > 4 {
-                    c.buttons(vec![("Reply", Some(Do::TgAsk(Ask::Message)))]);
+                c.header = c.items.len();
+                c.from_bottom = true;
+                c.composer = Some("Message… (Enter sends, Shift+Enter new line, Esc back to the terminal)".into());
+                if v.loading_older {
+                    c.line(0, vec![s("Loading earlier messages…", muted)], None);
+                } else if v.more {
+                    c.line(0, vec![s("↑ earlier messages", p.accent)], Some(Do::TgOlder));
+                } else if !v.messages.is_empty() {
+                    c.line(0, vec![s("The start of the chat.", muted)], None);
+                }
+                if v.messages.is_empty() {
+                    say(&mut c, if v.busy { "Loading…" } else { "No messages yet. Say hi." });
+                }
+                let mut prev: Option<&crate::telegram::Message> = None;
+                for m in &v.messages {
+                    let new_day = prev.is_none_or(|p| day(p.at) != day(m.at));
+                    if new_day {
+                        c.push(SideItem::Gap, None);
+                        let label = format!(" {} ", day_label(m.at));
+                        let side = cols.saturating_sub(label.chars().count()) / 2;
+                        c.line(0, vec![s(format!("{}{label}{}", "─".repeat(side), "─".repeat(side)), muted)], None);
+                    }
+                    // A name and time only where the sender changes or a while has passed.
+                    let grouped = !new_day && prev.is_some_and(|p| p.from == m.from && m.at - p.at < 5 * 60);
+                    if !grouped {
+                        if !new_day {
+                            c.push(SideItem::Gap, None);
+                        }
+                        let who = if m.me { p.accent } else { CLAUDE_COLOR };
+                        c.line(0, vec![b(m.from.clone(), who), s(format!("  {}", hm(m.at)), muted)], None);
+                        c.msg[c.items.len() - 1] = Some(m.id);
+                    }
+                    for l in wrap(&m.text, cols.saturating_sub(2)) {
+                        c.line(2, vec![s(l, fg)], None);
+                        c.msg[c.items.len() - 1] = Some(m.id);
+                    }
+                    prev = Some(m);
                 }
             }
             None => {
@@ -891,6 +956,32 @@ pub fn telegram(p: &Palette, v: &crate::telegram::View, cols: usize) -> Content 
         },
     }
     c
+}
+
+fn local(at: i64) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(at, 0).single()
+}
+
+fn day(at: i64) -> Option<chrono::NaiveDate> {
+    local(at).map(|t| t.date_naive())
+}
+
+fn hm(at: i64) -> String {
+    local(at).map(|t| t.format("%H:%M").to_string()).unwrap_or_default()
+}
+
+/// Today, Yesterday, or the date.
+fn day_label(at: i64) -> String {
+    let Some(d) = day(at) else { return String::new() };
+    let today = chrono::Local::now().date_naive();
+    if d == today {
+        "Today".into()
+    } else if today.pred_opt() == Some(d) {
+        "Yesterday".into()
+    } else {
+        local(at).map(|t| t.format("%a %b %d").to_string()).unwrap_or_default()
+    }
 }
 
 /// Today's messages by time, older ones by date.
@@ -1061,6 +1152,27 @@ fn repos_in(dir: &str, distro: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_view() {
+        use crate::telegram::{Message, Stage, View};
+        let p = Palette::from_theme(&nterm_config::Theme::default());
+        let now = chrono::Local::now().timestamp();
+        let m = |id, from: &str, at| Message { id, from: from.into(), me: from == "You", text: format!("msg {id}"), at };
+        let mut v = View { stage: Stage::Ready, open: Some((1, "Maria".into())), more: true, ..View::default() };
+        v.messages = vec![m(1, "Maria", now - 600), m(2, "Maria", now - 590), m(3, "You", now - 500)];
+        let c = telegram(&p, &v, 40);
+        assert!(c.from_bottom && c.composer.is_some());
+        // The way back is pinned; earlier messages load from the first scrolling row.
+        assert_eq!(c.rows[0], Some(Do::TgClose));
+        assert_eq!(c.rows[c.header], Some(Do::TgOlder));
+        // Maria's two messages share one name line.
+        let names = c.items.iter().filter(|i| matches!(i, SideItem::Line { spans, .. } if spans[0].0 == "Maria")).count();
+        assert_eq!(names, 1);
+        assert_eq!(c.after(3), 0);
+        assert_eq!(c.after(2), 3);
+        assert_eq!(c.action(SideHit::Composer), Some(Do::TgType));
+    }
 
     #[test]
     fn ci_runs() {

@@ -380,7 +380,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     };
     let content = crate::sidepanel::agents(&p, &usage, &rows, now);
     let pane = PaneView { term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() };
-    let side = |items, active| nterm_render::SidePanelView { tabs: crate::sidepanel::Tab::labels(), active, items, scroll: 0, hover: None };
+    let side = |items, active| nterm_render::SidePanelView { tabs: crate::sidepanel::Tab::labels(), active, items, ..Default::default() };
     let mut ui = Ui {
         tabs: vec![TabView { title: "~/src/nterm", claude: Some(ClaudeMark::Working), dot: rgb(WSL), progress: None, exited: false, activity: false, color: None }],
         active: 0,
@@ -583,15 +583,27 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         ],
         open: Some((1, "Maria".into())),
         messages: vec![
-            TgMessage { from: "Maria".into(), me: false, text: "did the API release go out?".into(), at: t(9) },
-            TgMessage { from: "You".into(), me: true, text: "yes, 0.9.2 is on staging. CI was red for a bit because of a flaky test, re-ran it from the panel".into(), at: t(7) },
-            TgMessage { from: "Maria".into(), me: false, text: "the deploy looks good, merging?".into(), at: t(2) },
+            TgMessage { id: 1, from: "Maria".into(), me: false, text: "morning! are we still on for the release today?".into(), at: t(26 * 60) },
+            TgMessage { id: 2, from: "You".into(), me: true, text: "yes, after lunch".into(), at: t(26 * 60 - 3) },
+            TgMessage { id: 3, from: "Maria".into(), me: false, text: "did the API release go out?".into(), at: t(9) },
+            TgMessage { id: 4, from: "Maria".into(), me: false, text: "staging looks quiet".into(), at: t(8) },
+            TgMessage { id: 5, from: "You".into(), me: true, text: "yes, 0.9.2 is on staging. CI was red for a bit because of a flaky test, re-ran it from the panel".into(), at: t(7) },
+            TgMessage { id: 6, from: "Maria".into(), me: false, text: "the deploy looks good, merging?".into(), at: t(2) },
         ],
+        more: true,
+        loading_older: false,
         error: None,
         busy: false,
     };
     let content = crate::sidepanel::telegram(&p, &tg, 50);
-    ui.side_panel = Some(nterm_render::SidePanelView { tabs: crate::sidepanel::Tab::ALL.iter().map(|t| if *t == crate::sidepanel::Tab::Chat { "Chat 2".to_string() } else { t.label().to_string() }).collect(), ..side(content.items, 5) });
+    let composer = content.composer.clone().map(|placeholder| nterm_render::Composer { text: "go for it, I'll watch the CI tab".into(), placeholder, focused: true });
+    ui.side_panel = Some(nterm_render::SidePanelView {
+        tabs: crate::sidepanel::Tab::ALL.iter().map(|t| if *t == crate::sidepanel::Tab::Chat { "Chat 2".to_string() } else { t.label().to_string() }).collect(),
+        header: content.header,
+        from_bottom: content.from_bottom,
+        composer,
+        ..side(content.items, 5)
+    });
     save(dir, "chatpanel.png", &r.render_to_rgba(&ui)?)?;
     drop(ui);
     r.set_side_panel(0);

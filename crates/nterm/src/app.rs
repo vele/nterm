@@ -1,5 +1,6 @@
 //! The window, its tabs, and routing of input and terminal events.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -482,6 +483,8 @@ pub struct App {
     telegram: crate::telegram::TelegramWatcher,
     /// Log out of Telegram needs a second click.
     tg_logout_confirm: Option<Instant>,
+    /// What's typed in each Telegram chat's message box.
+    tg_drafts: HashMap<i64, String>,
     actions: nterm_git::actions::ActionsWatcher,
     /// The git panel's data for the focused pane's repository.
     git_panel: std::sync::Arc<std::sync::Mutex<GitPanel>>,
@@ -577,6 +580,7 @@ impl App {
             masked: Vec::new(),
             telegram,
             tg_logout_confirm: None,
+            tg_drafts: HashMap::new(),
             git_panel: Default::default(),
         }
     }
@@ -1499,9 +1503,9 @@ impl App {
                 return out;
             }
             Some((Prompt::Telegram(ask), text)) => {
-                // The untrimmed text: a password or message keeps its spaces.
+                // The untrimmed text: a password keeps its spaces.
                 let raw = state.commands.as_ref().map(|p| p.query.clone()).unwrap_or_default();
-                if let Some((label, input)) = ask.submit(if matches!(ask, crate::telegram::Ask::Password | crate::telegram::Ask::Message) { &raw } else { text }) {
+                if let Some((label, input)) = ask.submit(if ask == crate::telegram::Ask::Password { &raw } else { text }) {
                     out.push(Command::new(label, "Enter", Action::Telegram(input)));
                 }
                 return out;
@@ -1638,12 +1642,16 @@ impl App {
             state.side = None;
             state.renderer.set_side_panel(0);
         } else {
+            // An open chat takes the keyboard when you switch to it.
+            let typing = tab == SideTab::Chat && self.telegram.get().open.is_some();
             match state.side.as_mut() {
                 Some(s) => {
                     s.tab = tab;
                     s.scroll = 0;
+                    s.typing = typing;
+                    s.newest = None;
                 }
-                None => state.side = Some(SidePanel { tab, scroll: 0, hover: None }),
+                None => state.side = Some(SidePanel { tab, typing, ..SidePanel::default() }),
             }
             state.renderer.set_side_panel(self.config.window.side_panel_width.clamp(30, 120));
             match tab {
@@ -1855,25 +1863,140 @@ impl App {
         })
     }
 
+    /// The side panel's content and how to draw it: scroll, the chat's message box.
+    fn side_view(&self) -> Option<(crate::sidepanel::Content, nterm_render::SidePanelView)> {
+        let content = self.side_content()?;
+        let side = self.state.as_ref()?.side.as_ref()?;
+        let composer = content.composer.as_ref().map(|placeholder| {
+            let key = self.telegram.get().open.map(|(k, _)| k);
+            nterm_render::Composer {
+                text: key.and_then(|k| self.tg_drafts.get(&k).cloned()).unwrap_or_default(),
+                placeholder: placeholder.clone(),
+                focused: side.typing,
+            }
+        });
+        let max = content.items.len().saturating_sub(content.header + 1);
+        let view = nterm_render::SidePanelView {
+            tabs: self.side_labels(),
+            active: side.tab.index(),
+            items: content.items.clone(),
+            scroll: side.scroll.min(max),
+            hover: side.hover,
+            header: content.header,
+            from_bottom: content.from_bottom,
+            composer,
+        };
+        Some((content, view))
+    }
+
+    /// In a chat: stay put while new messages arrive if you've scrolled up, and
+    /// fetch earlier messages when you reach the top.
+    fn follow_chat(&mut self) {
+        let Some(content) = self.side_content().filter(|c| c.from_bottom) else {
+            if let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
+                side.newest = None;
+            }
+            return;
+        };
+        let newest = content.msg.iter().rev().find_map(|m| *m);
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(side) = state.side.as_mut() else { return };
+        if side.scroll > 0
+            && let Some(id) = side.newest
+        {
+            side.scroll += content.after(id);
+        }
+        side.newest = newest;
+        let scrolled = side.scroll > 0;
+        let layout = state.renderer.layout();
+        if scrolled
+            && let Some((_, view)) = self.side_view()
+            && layout.side_panel_items(&view).iter().any(|(_, h)| *h == nterm_render::SideHit::Row(content.header))
+        {
+            self.telegram.older();
+        }
+    }
+
+    /// Typing into the chat's message box; false if the key isn't for it.
+    fn composer_key(&mut self, event: &KeyEvent) -> bool {
+        let Some(state) = self.state.as_mut() else { return false };
+        if !state.side.as_ref().is_some_and(|s| s.typing && s.tab == SideTab::Chat) {
+            return false;
+        }
+        let Some((key, _)) = self.telegram.get().open else {
+            if let Some(side) = state.side.as_mut() {
+                side.typing = false;
+            }
+            return false;
+        };
+        let mods = state.modifiers;
+        // Ctrl+Shift shortcuts (panels, tabs, splits) still work while typing.
+        if mods.control_key() && mods.shift_key() {
+            return false;
+        }
+        let draft = self.tg_drafts.entry(key).or_default();
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                if let Some(side) = state.side.as_mut() {
+                    side.typing = false;
+                }
+            }
+            Key::Named(NamedKey::Enter) if mods.shift_key() => draft.push('\n'),
+            Key::Named(NamedKey::Enter) => {
+                if !draft.trim().is_empty() {
+                    let text = std::mem::take(draft);
+                    self.telegram.input(crate::telegram::Input::Message(text.trim_end().to_string()));
+                    // Back to the newest message.
+                    if let Some(side) = state.side.as_mut() {
+                        side.scroll = 0;
+                    }
+                }
+            }
+            Key::Named(NamedKey::Backspace) if mods.control_key() => {
+                let trimmed = draft.trim_end().len();
+                draft.truncate(trimmed);
+                let cut = draft.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                draft.truncate(cut);
+            }
+            Key::Named(NamedKey::Backspace) => {
+                draft.pop();
+            }
+            _ if mods.control_key() && input::physical_char(event.physical_key) == Some('v') => {
+                if let Some(text) = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+                    draft.push_str(&text.replace("\r\n", "\n"));
+                }
+            }
+            _ if mods.control_key() && input::physical_char(event.physical_key) == Some('u') => draft.clear(),
+            _ => {
+                if let Some(text) = event.text.as_deref().filter(|_| !mods.control_key() || mods.alt_key()) {
+                    let printable: String = text.chars().filter(|c| !c.is_control()).collect();
+                    draft.push_str(&printable);
+                }
+            }
+        }
+        state.window.request_redraw();
+        true
+    }
+
     /// A click in the side panel; true if it was in the panel.
     fn side_click(&mut self, event_loop: &ActiveEventLoop) -> bool {
         let Some(state) = self.state.as_ref() else { return false };
-        let Some(side) = state.side.as_ref() else { return false };
+        let Some(tab) = state.side.as_ref().map(|s| s.tab) else { return false };
         let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
         let layout = state.renderer.layout();
         if !layout.side.contains(x, y) {
             return false;
         }
-        let Some(content) = self.side_content() else { return true };
-        let view = nterm_render::SidePanelView { tabs: Vec::new(), active: 0, items: content.items.clone(), scroll: side.scroll, hover: None };
-        let view = nterm_render::SidePanelView { tabs: self.side_labels(), ..view };
+        let Some((content, view)) = self.side_view() else { return true };
         let hit = layout.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h);
+        if hit != Some(nterm_render::SideHit::Composer)
+            && let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut())
+        {
+            side.typing = false;
+        }
         match hit {
             Some(nterm_render::SideHit::Tab(i)) => self.toggle_side(SideTab::ALL[i.min(SideTab::ALL.len() - 1)]),
-            Some(nterm_render::SideHit::Close) => {
-                let tab = side.tab;
-                self.toggle_side(tab);
-            }
+            Some(nterm_render::SideHit::Close) => self.toggle_side(tab),
             Some(h) => {
                 if let Some(action) = content.action(h) {
                     self.side_do(event_loop, action);
@@ -1970,10 +2093,26 @@ impl App {
             SideDo::TgOpen(key) => {
                 self.telegram.open(key);
                 if let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
+                    side.list_scroll = side.scroll;
                     side.scroll = 0;
+                    side.newest = None;
+                    side.typing = true;
                 }
             }
-            SideDo::TgClose => self.telegram.close(),
+            SideDo::TgClose => {
+                self.telegram.close();
+                if let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
+                    side.scroll = side.list_scroll;
+                    side.newest = None;
+                    side.typing = false;
+                }
+            }
+            SideDo::TgOlder => self.telegram.older(),
+            SideDo::TgType => {
+                if let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
+                    side.typing = true;
+                }
+            }
             SideDo::TgLogOut => {
                 if self.tg_logout_confirm.take().is_some_and(|at| at.elapsed() < Duration::from_secs(4)) {
                     self.telegram.log_out();
@@ -2767,6 +2906,11 @@ impl App {
             state.window.request_redraw();
             return;
         }
+        // The chat's message box has the keyboard while you type in it.
+        if self.composer_key(&event) {
+            return;
+        }
+        let Some(state) = self.state.as_mut() else { return };
 
         // Agents panel.
         if let Some(selected) = state.agents {
@@ -3134,6 +3278,9 @@ impl App {
         if pressed && button == MouseButton::Left && state.side.is_some() && state.commands.is_none() && self.side_click(event_loop) {
             return;
         }
+        if pressed && let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
+            side.typing = false;
+        }
         let Some(state) = self.state.as_mut() else { return };
         // Outside the theme builder's panel, the terminal works as usual.
         if state.theme_builder.is_some() && state.commands.is_none() && button == MouseButton::Left && self.theme_builder_click(event_loop, pressed) {
@@ -3406,14 +3553,9 @@ impl App {
         // Hovering the side panel highlights what a click would do.
         let layout_now = state.renderer.layout();
         if state.side.is_some() && layout_now.side.contains(x, y) {
-            let content = self.side_content();
-            let labels = self.side_labels();
+            let hover = self.side_view().and_then(|(_, view)| layout_now.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h));
             let Some(state) = self.state.as_mut() else { return };
             let Some(side) = state.side.as_mut() else { return };
-            let hover = content.and_then(|c| {
-                let view = nterm_render::SidePanelView { tabs: labels, active: 0, items: c.items, scroll: side.scroll, hover: None };
-                layout_now.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h)
-            });
             if hover != side.hover {
                 side.hover = hover;
                 state.window.request_redraw();
@@ -3678,12 +3820,17 @@ impl App {
         let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
         // Over the theme builder, the wheel scrolls its theme list.
         let layout = state.renderer.layout();
-        if layout.side.contains(x, y)
-            && let Some(side) = state.side.as_mut() {
-                side.scroll = (side.scroll as i32 - lines.signum() * 3).max(0) as usize;
+        if layout.side.contains(x, y) && state.side.is_some() {
+            let (from_bottom, max) = self.side_content().map_or((false, 0), |c| (c.from_bottom, c.items.len().saturating_sub(c.header + 1)));
+            let Some(state) = self.state.as_mut() else { return };
+            if let Some(side) = state.side.as_mut() {
+                // In a chat the wheel goes back in time: up scrolls away from the bottom.
+                let step = if from_bottom { lines.signum() * 3 } else { -lines.signum() * 3 };
+                side.scroll = (side.scroll as i32 + step).clamp(0, max as i32) as usize;
                 state.window.request_redraw();
-                return;
             }
+            return;
+        }
         if let Some(tb) = state.theme_builder.as_mut() {
             let r = layout.theme_builder_rects(tb.names.len());
             if r.panel.contains(x, y) {
@@ -3911,18 +4058,8 @@ impl App {
         self.a32.set_active(side_tab == Some(SideTab::A32));
         self.secrets.set_active(side_tab == Some(SideTab::Vault));
         self.take_secrets();
-        let labels = self.side_labels();
-        let side_view = self.side_content().and_then(|c| {
-            let side = self.state.as_ref()?.side.as_ref()?;
-            let max = c.items.len().saturating_sub(1);
-            Some(nterm_render::SidePanelView {
-                tabs: labels,
-                active: side.tab.index(),
-                items: c.items,
-                scroll: side.scroll.min(max),
-                hover: side.hover,
-            })
-        });
+        self.follow_chat();
+        let side_view = self.side_view().map(|(_, v)| v);
         let time = self.start.elapsed().as_secs_f32();
         let commands_list = if self.state.as_ref().is_some_and(|s| s.commands.is_some()) { self.command_list() } else { Vec::new() };
         let Some(state) = self.state.as_mut() else { return };

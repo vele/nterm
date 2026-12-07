@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const CHATS: usize = 40;
-const MESSAGES: usize = 30;
+/// Messages fetched when a chat opens, and each time you scroll past the oldest.
+const MESSAGES: usize = 50;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Stage {
@@ -48,6 +49,8 @@ pub struct Chat {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
+    /// Telegram's id, increasing within a chat.
+    pub id: i32,
     pub from: String,
     pub me: bool,
     pub text: String,
@@ -61,7 +64,12 @@ pub struct View {
     pub chats: Vec<Chat>,
     /// The chat shown: its key and name.
     pub open: Option<(i64, String)>,
+    /// The open chat's messages, oldest first.
     pub messages: Vec<Message>,
+    /// The open chat has messages older than `messages`.
+    pub more: bool,
+    /// Fetching those.
+    pub loading_older: bool,
     pub error: Option<String>,
     pub busy: bool,
 }
@@ -80,7 +88,6 @@ pub enum Ask {
     Phone,
     Code,
     Password,
-    Message,
 }
 
 impl Ask {
@@ -96,7 +103,6 @@ impl Ask {
             Ask::Phone => "Your phone number, with the country code: +359…",
             Ask::Code => "The login code Telegram sent you…",
             Ask::Password => "Your Telegram 2FA password…",
-            Ask::Message => "Message…",
         }
     }
 
@@ -113,7 +119,6 @@ impl Ask {
             Ask::Phone => (format!("Send a login code to {t}"), Input::Phone(t.into())),
             Ask::Code => ("Log in with this code".into(), Input::Code(t.into())),
             Ask::Password => ("Log in with this password".into(), Input::Password(text.into())),
-            Ask::Message => ("Send".into(), Input::Message(text.into())),
         })
     }
 }
@@ -132,6 +137,8 @@ pub enum Input {
 enum Cmd {
     Input(Input),
     Open(i64),
+    /// Fetch messages older than those shown.
+    Older,
     Close,
     Refresh,
     LogOut,
@@ -167,6 +174,20 @@ impl TelegramWatcher {
 
     pub fn open(&self, key: i64) {
         let _ = self.tx.send(Cmd::Open(key));
+    }
+
+    /// Fetch the open chat's earlier messages (once at a time).
+    pub fn older(&self) {
+        let start = self.view.lock().is_ok_and(|mut v| {
+            let go = v.open.is_some() && v.more && !v.loading_older;
+            if go {
+                v.loading_older = true;
+            }
+            go
+        });
+        if start {
+            let _ = self.tx.send(Cmd::Older);
+        }
     }
 
     pub fn close(&self) {
@@ -332,7 +353,8 @@ async fn session(view: &Mutex<View>, rx: &mut UnboundedReceiver<Cmd>, notify: &N
                     break Ended::LoggedOut;
                 }
                 Some(Cmd::Refresh) => load_chats(view, notify, &client, &mut peers).await,
-                Some(Cmd::Close) => set(view, notify, |v| { v.open = None; v.messages.clear(); }),
+                Some(Cmd::Close) => set(view, notify, |v| { v.open = None; v.messages.clear(); v.more = false; }),
+                Some(Cmd::Older) => older(view, notify, &client, &peers).await,
                 Some(Cmd::Open(key)) => open_chat(view, notify, &client, &peers, key).await,
                 Some(Cmd::Input(Input::Message(text))) => {
                     let open = view.lock().ok().and_then(|v| v.open.clone());
@@ -340,7 +362,9 @@ async fn session(view: &Mutex<View>, rx: &mut UnboundedReceiver<Cmd>, notify: &N
                     let Some(peer) = peers.get(&key).copied() else { continue };
                     match client.send_message(peer, text.as_str()).await {
                         Ok(m) => set(view, notify, |v| {
-                            v.messages.push(Message { from: "You".into(), me: true, text: text.clone(), at: m.date().as_second() });
+                            if !v.messages.iter().any(|x| x.id == m.id()) {
+                                v.messages.push(Message { id: m.id(), from: "You".into(), me: true, text: text.clone(), at: m.date().as_second() });
+                            }
                             if let Some(c) = v.chats.iter_mut().find(|c| c.key == key) {
                                 c.last = format!("You: {text}");
                                 c.last_at = m.date().as_second();
@@ -377,7 +401,7 @@ async fn session(view: &Mutex<View>, rx: &mut UnboundedReceiver<Cmd>, notify: &N
                             }
                         }
                         v.chats.sort_by_key(|c| std::cmp::Reverse(c.last_at));
-                        if open {
+                        if open && !v.messages.iter().any(|x| x.id == msg.id) {
                             v.messages.push(msg);
                             read = true;
                         }
@@ -512,6 +536,8 @@ async fn open_chat(view: &Mutex<View>, notify: &Notify, client: &Client, peers: 
     set(view, notify, |v| {
         v.open = Some((key, title));
         v.messages.clear();
+        v.more = false;
+        v.loading_older = false;
         v.busy = true;
     });
     let mut out = Vec::new();
@@ -523,12 +549,49 @@ async fn open_chat(view: &Mutex<View>, notify: &Notify, client: &Client, peers: 
     let _ = client.mark_as_read(peer).await;
     set(view, notify, |v| {
         if v.open.as_ref().is_some_and(|(k, _)| *k == key) {
+            v.more = out.len() >= MESSAGES;
             v.messages = out;
         }
         if let Some(c) = v.chats.iter_mut().find(|c| c.key == key) {
             c.unread = 0;
         }
         v.busy = false;
+    });
+}
+
+/// The page of messages before the oldest one shown.
+async fn older(view: &Mutex<View>, notify: &Notify, client: &Client, peers: &HashMap<i64, PeerRef>) {
+    let Some((key, oldest)) = view.lock().ok().and_then(|v| Some((v.open.as_ref()?.0, v.messages.first()?.id))) else {
+        set(view, notify, |v| v.loading_older = false);
+        return;
+    };
+    let Some(peer) = peers.get(&key).copied() else { return };
+    let mut out = Vec::new();
+    let mut it = client.iter_messages(peer).offset_id(oldest).limit(MESSAGES);
+    let mut error = None;
+    loop {
+        match it.next().await {
+            Ok(Some(m)) => out.push(message(&m)),
+            Ok(None) => break,
+            Err(e) => {
+                error = Some(format!("Telegram: {e}"));
+                break;
+            }
+        }
+    }
+    out.reverse();
+    set(view, notify, |v| {
+        v.loading_older = false;
+        if error.is_some() {
+            v.error = error;
+            return;
+        }
+        if v.open.as_ref().is_some_and(|(k, _)| *k == key) && v.messages.first().is_some_and(|m| m.id == oldest) {
+            v.more = out.len() >= MESSAGES;
+            out.retain(|m| m.id < oldest);
+            out.append(&mut v.messages);
+            v.messages = out;
+        }
     });
 }
 
@@ -556,7 +619,7 @@ fn message(m: &grammers_client::message::Message) -> Message {
         text = format!("[media] {text}");
     }
     let from = if me { "You".to_string() } else { m.sender().map(name).unwrap_or_default() };
-    Message { from, me, text, at: m.date().as_second() }
+    Message { id: m.id(), from, me, text, at: m.date().as_second() }
 }
 
 fn preview(m: &Message) -> String {
@@ -645,7 +708,7 @@ mod tests {
 
     #[test]
     fn previews() {
-        let m = Message { from: "You".into(), me: true, text: "hi\nthere".into(), at: 0 };
+        let m = Message { id: 1, from: "You".into(), me: true, text: "hi\nthere".into(), at: 0 };
         assert_eq!(preview(&m), "You: hi");
     }
 }

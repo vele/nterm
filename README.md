@@ -75,7 +75,9 @@ so you can search back through days of output.
   clears it after 30 seconds; **Env** opens a tab with it in a variable. Every secret nterm
   hands out is drawn as dots wherever it appears in a pane and kept out of the history logs.
   The **Chat** tab is Telegram as your own account (MTProto, no extra software): your
-  chats with unread counts, open one to read it and Reply from the palette. Logging in
+  chats with unread counts; open one and it reads like a chat, newest at the bottom with a
+  message box under it (type, Enter sends, Shift+Enter for a new line, Esc back to the
+  terminal; scrolling up loads earlier messages and new ones don't move you). Logging in
   takes an API id from [my.telegram.org](https://my.telegram.org/apps), your phone number,
   the code Telegram sends and your 2FA password; the session is stored encrypted for your
   Windows user (DPAPI), and Log out in the tab ends it.

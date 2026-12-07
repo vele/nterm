@@ -125,42 +125,99 @@ impl Layout {
         }
         out.push((Rect { x: r.x + r.w - pad - head_h, y: r.y, w: head_h, h: head_h }, SideHit::Close));
         let mut y = r.y + head_h + (6.0 * s).round();
-        let bottom = r.y + r.h - (6.0 * s).round();
+        let mut bottom = r.y + r.h - (6.0 * s).round();
         let inner = r.w - 2.0 * pad;
-        for (i, item) in view.items.iter().enumerate().skip(view.scroll) {
-            let h = match item {
-                SideItem::Section(_) => (ch * 1.9).round(),
-                SideItem::Bar { .. } => (ch * 1.5).round(),
-                SideItem::Gap => (ch * 0.5).round(),
-                SideItem::Buttons(bs) => {
-                    // Pills that wrap onto as many rows as they need.
-                    let bh = (ch * 1.6).round();
-                    let gap = (6.0 * s).round();
-                    let (mut bx, mut by) = (r.x + pad, y);
-                    for (j, (label, _)) in bs.iter().enumerate() {
-                        let w = (label.chars().count() as f32 + 2.0) * cw;
-                        if bx + w > r.x + pad + inner && bx > r.x + pad {
-                            bx = r.x + pad;
-                            by += bh + gap;
-                        }
-                        if by + bh <= bottom {
-                            out.push((Rect { x: bx, y: by, w, h: bh }, SideHit::Button(i, j)));
-                        }
-                        bx += w + gap;
-                    }
-                    by + bh + gap - y
+        if let Some(c) = &view.composer {
+            let rect = self.composer_rect(c);
+            bottom = rect.y - (6.0 * s).round();
+            out.push((rect, SideHit::Composer));
+        }
+        let (bh, gap) = ((ch * 1.6).round(), (6.0 * s).round());
+        // Pills that wrap onto as many rows as they need: each one's rect, from (0, 0).
+        let pills = |bs: &[(String, bool)]| {
+            let (mut bx, mut by) = (0.0, 0.0);
+            let mut rects = Vec::new();
+            for (label, _) in bs {
+                let w = (label.chars().count() as f32 + 2.0) * cw;
+                if bx + w > inner && bx > 0.0 {
+                    bx = 0.0;
+                    by += bh + gap;
                 }
-                SideItem::Line { .. } => ch,
-            };
+                rects.push(Rect { x: bx, y: by, w, h: bh });
+                bx += w + gap;
+            }
+            (rects, by + bh + gap)
+        };
+        let height = |item: &SideItem| match item {
+            SideItem::Section(_) => (ch * 1.9).round(),
+            SideItem::Bar { .. } => (ch * 1.5).round(),
+            SideItem::Gap => (ch * 0.5).round(),
+            SideItem::Buttons(bs) => pills(bs).1,
+            SideItem::Line { .. } => ch,
+        };
+        let place = |out: &mut Vec<(Rect, SideHit)>, i: usize, item: &SideItem, y: f32, h: f32| match item {
+            SideItem::Buttons(bs) => {
+                for (j, b) in pills(bs).0.into_iter().enumerate() {
+                    if y + b.y + bh <= bottom {
+                        out.push((Rect { x: r.x + pad + b.x, y: y + b.y, ..b }, SideHit::Button(i, j)));
+                    }
+                }
+            }
+            _ => out.push((Rect { x: r.x + pad, y, w: inner, h }, SideHit::Row(i))),
+        };
+        let header = view.header.min(view.items.len());
+        for (i, item) in view.items.iter().enumerate().take(header) {
+            let h = height(item);
             if y + h > bottom {
+                return out;
+            }
+            place(&mut out, i, item, y, h);
+            y += h;
+        }
+        if !view.from_bottom {
+            for (i, item) in view.items.iter().enumerate().skip(header + view.scroll) {
+                let h = height(item);
+                if y + h > bottom {
+                    break;
+                }
+                place(&mut out, i, item, y, h);
+                y += h;
+            }
+            return out;
+        }
+        // From the bottom: the last shown item sits on the bottom edge, and as many
+        // before it as fit above, like a chat.
+        let n = view.items.len();
+        let end = n.saturating_sub(view.scroll.min(n.saturating_sub(header + 1)));
+        let mut start = end;
+        let mut used = 0.0;
+        while start > header {
+            let h = height(&view.items[start - 1]);
+            if used + h > bottom - y {
                 break;
             }
-            if !matches!(item, SideItem::Buttons(_)) {
-                out.push((Rect { x: r.x + pad, y, w: inner, h }, SideHit::Row(i)));
-            }
+            used += h;
+            start -= 1;
+        }
+        let mut y = bottom - used;
+        for (i, item) in view.items.iter().enumerate().take(end).skip(start) {
+            let h = height(item);
+            place(&mut out, i, item, y, h);
             y += h;
         }
         out
+    }
+
+    /// Where the side panel's composer goes: on the bottom edge, as tall as its text.
+    pub fn composer_rect(&self, c: &Composer) -> Rect {
+        let s = self.scale;
+        let r = self.side;
+        let pad = (14.0 * s).round();
+        let inner = r.w - 2.0 * pad;
+        let cols = ((inner / self.cell_w).floor() as usize).saturating_sub(2);
+        let lines = composer_lines(&c.text, cols).len().clamp(1, COMPOSER_LINES);
+        let h = (lines as f32 * self.cell_h + self.cell_h).round();
+        Rect { x: r.x + pad, y: r.y + r.h - (8.0 * s).round() - h, w: inner, h }
     }
 
     pub fn title_bar(&self, n: usize) -> TitleBarRects {
@@ -521,17 +578,55 @@ pub enum SideHit {
     Row(usize),
     /// A button: (item index, button index).
     Button(usize, usize),
+    /// The text box pinned to the bottom.
+    Composer,
 }
 
 /// The docked side panel: agents and usage, or git.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SidePanelView {
     pub tabs: Vec<String>,
     pub active: usize,
     pub items: Vec<SideItem>,
-    /// Items scrolled past.
+    /// Items scrolled past: from the top, or with `from_bottom` from the end.
     pub scroll: usize,
     pub hover: Option<SideHit>,
+    /// The first this many items stay put at the top; the rest scroll.
+    pub header: usize,
+    /// Fill from the bottom up and count `scroll` from the end, like a chat.
+    pub from_bottom: bool,
+    /// A text box pinned to the bottom, e.g. a chat's message box.
+    pub composer: Option<Composer>,
+}
+
+/// A text box at the bottom of the side panel.
+#[derive(Debug, Clone, Default)]
+pub struct Composer {
+    pub text: String,
+    /// Shown while `text` is empty.
+    pub placeholder: String,
+    /// Typing goes here: draws the cursor and an accent border.
+    pub focused: bool,
+}
+
+/// The most lines the composer grows to; longer text shows its end.
+const COMPOSER_LINES: usize = 6;
+
+/// `text` broken into lines of at most `cols` characters, at newlines and
+/// then wherever a line is full.
+pub fn composer_lines(text: &str, cols: usize) -> Vec<String> {
+    let cols = cols.max(1);
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let chars: Vec<char> = para.chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+        }
+        for chunk in chars.chunks(cols) {
+            out.push(chunk.iter().collect());
+        }
+    }
+    out
 }
 
 /// Where the theme builder's parts go (see [`Layout::theme_builder_rects`]).
@@ -1814,6 +1909,32 @@ fn paint_side_panel(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palet
                 let gw = text_width(cache, "×");
                 text(&mut layers.chrome_fg, cache, rr.x + (rr.w - gw) / 2.0, text_y(rr, ch), "×", if hovered { fg } else { muted }, false, rr.w);
             }
+            SideHit::Composer => {
+                let Some(c) = &view.composer else { continue };
+                let border = if c.focused { palette.accent } else if hovered { mix(bg, fg, 0.3) } else { mix(bg, fg, 0.16) };
+                rrect(&mut layers.chrome_bg, rr.inset(-1.0, -1.0), border, (6.0 * s).round() + 1.0);
+                rrect(&mut layers.chrome_bg, rr, mix(bg, fg, 0.05), (6.0 * s).round());
+                let cols = ((rr.w / cw).floor() as usize).saturating_sub(2);
+                let x = rr.x + cw;
+                let top = rr.y + (ch * 0.5).round();
+                if c.text.is_empty() {
+                    text(&mut layers.chrome_fg, cache, x, top, &c.placeholder, muted, false, rr.w - 2.0 * cw);
+                    if c.focused {
+                        rect(&mut layers.chrome_fg, Rect { x, y: top, w: (2.0 * s).round().max(1.0), h: ch }, palette.accent);
+                    }
+                    continue;
+                }
+                let lines = composer_lines(&c.text, cols);
+                let shown = &lines[lines.len().saturating_sub(COMPOSER_LINES)..];
+                for (k, l) in shown.iter().enumerate() {
+                    text(&mut layers.chrome_fg, cache, x, top + k as f32 * ch, l, fg, false, rr.w - 2.0 * cw);
+                }
+                if c.focused {
+                    let last = shown.last().map_or(0, |l| l.chars().count()).min(cols);
+                    let cy = top + (shown.len() - 1) as f32 * ch;
+                    rect(&mut layers.chrome_fg, Rect { x: x + last as f32 * cw, y: cy, w: (2.0 * s).round().max(1.0), h: ch }, palette.accent);
+                }
+            }
             SideHit::Button(i, j) => {
                 let SideItem::Buttons(bs) = &view.items[i] else { continue };
                 let (label, enabled) = &bs[j];
@@ -2025,5 +2146,63 @@ mod block_tests {
                 assert!(x >= 0.0 && y >= 0.0 && x + w <= 1.0 && y + h <= 1.0 && a > 0.0 && w > 0.0 && h > 0.0, "{u:x}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod side_tests {
+    use super::*;
+
+    fn layout() -> Layout {
+        let m = CellMetrics { width: 10.0, height: 20.0, baseline: 15.0, font_px: 16.0 };
+        Layout::new(1200.0, 800.0, &m, 8.0, false, 1.0, 50)
+    }
+
+    fn line(t: &str) -> SideItem {
+        SideItem::Line { spans: vec![(t.into(), [1.0; 4], false)], indent: 0, clickable: false }
+    }
+
+    fn rows(hits: &[(Rect, SideHit)]) -> Vec<usize> {
+        hits.iter().filter_map(|(_, h)| if let SideHit::Row(i) = h { Some(*i) } else { None }).collect()
+    }
+
+    #[test]
+    fn chat_sits_on_the_bottom_and_scrolls_back() {
+        let l = layout();
+        let mut items = vec![line("header")];
+        items.extend((0..100).map(|i| line(&i.to_string())));
+        let composer = Composer { text: "hi".into(), placeholder: String::new(), focused: true };
+        let view = SidePanelView { items, header: 1, from_bottom: true, composer: Some(composer.clone()), ..Default::default() };
+        let hits = l.side_panel_items(&view);
+        let shown = rows(&hits);
+        // The header, then the newest messages down to the last one.
+        assert_eq!(shown[0], 0);
+        assert_eq!(*shown.last().unwrap(), 100);
+        assert!(!shown.contains(&1));
+        let (last, _) = hits.iter().find(|(_, h)| *h == SideHit::Row(100)).unwrap();
+        let (bx, _) = hits.iter().find(|(_, h)| *h == SideHit::Composer).unwrap();
+        assert!(last.y + last.h <= bx.y && bx.y - (last.y + last.h) < 10.0);
+        // Scrolled back 10 items, the last shown is 90; all the way back, the first.
+        let back = SidePanelView { scroll: 10, ..view.clone() };
+        assert_eq!(*rows(&l.side_panel_items(&back)).last().unwrap(), 90);
+        let top = SidePanelView { scroll: 1000, ..view };
+        assert!(rows(&l.side_panel_items(&top)).contains(&1));
+    }
+
+    #[test]
+    fn short_chat_still_sits_on_the_bottom() {
+        let l = layout();
+        let view = SidePanelView { items: vec![line("header"), line("a"), line("b")], header: 1, from_bottom: true, composer: Some(Composer::default()), ..Default::default() };
+        let hits = l.side_panel_items(&view);
+        let (a, _) = hits.iter().find(|(_, h)| *h == SideHit::Row(1)).unwrap();
+        let (head, _) = hits.iter().find(|(_, h)| *h == SideHit::Row(0)).unwrap();
+        assert!(a.y > head.y + 200.0);
+    }
+
+    #[test]
+    fn composer_wraps_and_breaks_lines() {
+        assert_eq!(composer_lines("abcdef", 4), ["abcd", "ef"]);
+        assert_eq!(composer_lines("a\n\nb", 4), ["a", "", "b"]);
+        assert_eq!(composer_lines("", 4), [""]);
     }
 }
