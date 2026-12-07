@@ -19,7 +19,7 @@ nterm-config = { version = "0.14.0", path = "../nterm-config" }
 nterm-render = { version = "0.14.0", path = "../nterm-render" }
 nterm-sysmon = { version = "0.14.0", path = "../nterm-sysmon" }
 nterm-term = { version = "0.14.0", path = "../nterm-term" }
-parking_lot = "0.14.0"
+parking_lot = "0.13.0"
 png = "0.18.1"
 regex = "1"
 pollster = "1.0.3"

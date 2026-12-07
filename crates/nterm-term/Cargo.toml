@@ -11,5 +11,5 @@ anyhow = "1.0.105"
 dirs = "7.0.0"
 log = "0.4.35"
 nterm-config = { version = "0.14.0", path = "../nterm-config" }
-parking_lot = "0.14.0"
+parking_lot = "0.13.0"
 polling = "3"
