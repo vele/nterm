@@ -45,6 +45,31 @@ impl FileTarget {
     }
 }
 
+/// The path in a `file://host/path` URI (percent-decoded; `/C:/x` becomes `C:/x`).
+pub fn file_uri_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let path = &rest[rest.find('/')?..];
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%' && i + 2 < bytes.len()).then(|| std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        match hex {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    let path = String::from_utf8(out).ok()?;
+    let b = path.as_bytes();
+    Some(if b.len() > 2 && b[2] == b':' && b[1].is_ascii_alphabetic() { path[1..].to_string() } else { path })
+}
+
 /// Find `file` on disk, relative to the pane's directory. `posix` is true for shells
 /// that use / paths (WSL, Git Bash, Unix); `distro` maps WSL paths to the host.
 pub fn resolve_file(file: &FileRef, cwd: Option<&str>, posix: bool, distro: Option<&str>) -> Option<FileTarget> {
@@ -355,6 +380,13 @@ mod tests {
         // Candidates only: the app keeps the ones that exist.
         assert_eq!(paths("v0.3.0 is 1.5 times faster"), vec![]);
         assert!(paths("https://github.com/vele/nterm and / and ..").is_empty());
+    }
+
+    #[test]
+    fn file_uris() {
+        assert_eq!(file_uri_path("file://box/home/me/my%20app/x.rs").as_deref(), Some("/home/me/my app/x.rs"));
+        assert_eq!(file_uri_path("file:///C:/src/a.rs").as_deref(), Some("C:/src/a.rs"));
+        assert_eq!(file_uri_path("https://x"), None);
     }
 
     #[test]

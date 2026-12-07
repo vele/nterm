@@ -1949,11 +1949,16 @@ impl App {
                 None => (None, if file_paths { crate::links::path_at(&term, point) } else { None }),
             }
         };
-        if url.is_some() {
-            return url;
-        }
-        let (start, end, file) = candidate?;
         let cwd = pane.signals.lock().cwd.clone();
+        // file:// hyperlinks open like paths printed in the output.
+        let candidate = match url {
+            Some(l) => match crate::links::file_uri_path(&l.url) {
+                Some(path) => Some((l.start, l.end, crate::links::FileRef { path, line: None, col: None })),
+                None => return Some(l),
+            },
+            None => candidate,
+        };
+        let (start, end, file) = candidate?;
         let posix = matches!(pane.profile.kind, ProfileKind::Wsl | ProfileKind::GitBash | ProfileKind::Unix) || (!cfg!(windows) && pane.profile.kind == ProfileKind::User);
         let distro = wsl_distro(&pane.profile);
         let key = (file.path.clone(), cwd.clone());
