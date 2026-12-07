@@ -36,6 +36,15 @@ pub struct Config {
     pub status_bar: StatusBarConfig,
     pub history: HistoryConfig,
     pub notifications: NotificationsConfig,
+    pub panels: PanelsConfig,
+}
+
+/// `[panels]`: what the side panel's tabs show.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PanelsConfig {
+    /// GitHub repositories the CI tab always shows ("owner/repo"), besides those open in panes.
+    pub ci_repos: Vec<String>,
 }
 
 /// Desktop notifications (Windows toasts, notify-send, macOS Notification Center).
@@ -90,6 +99,7 @@ impl Default for Config {
             status_bar: StatusBarConfig::default(),
             history: HistoryConfig::default(),
             notifications: NotificationsConfig::default(),
+            panels: PanelsConfig::default(),
         }
     }
 }
@@ -437,7 +447,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # restore_claude = true    # ...and resume the Claude Code sessions running in them
 # global_hotkey = "Win+`"  # show / hide nterm from anywhere (Windows); "" turns it off
 # visual_bell = true       # flash the pane on the bell
-# side_panel_width = 52    # cells; the agents (Ctrl+Shift+A) and git (Ctrl+Shift+G) panel
+# side_panel_width = 52    # cells; the side panel (agents, git, CI, ...)
 
 [cursor]
 # blink = false
@@ -459,6 +469,9 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # enabled = true
 # refresh_ms = 1000
 # claude_usage = true   # weekly Claude plan usage, read with Claude Code's own login
+
+[panels]
+# ci_repos = ["owner/repo"]   # the CI tab always shows these, besides the repos open in panes
 
 [history]
 # enabled = true    # keep a searchable text log of every pane (Ctrl+Shift+F, then Tab)

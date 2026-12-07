@@ -204,6 +204,28 @@ impl GitHubClient {
         self.get_json(path)
     }
 
+    /// POST to an API path with an empty body, e.g. to re-run or cancel a workflow run.
+    pub(crate) fn post(&mut self, path: &str) -> Result<(), ApiError> {
+        let Some(token) = self.token().map(str::to_owned) else { return Err(ApiError::Unauthorized) };
+        let mut response = self
+            .agent
+            .post(format!("{API}{path}"))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Authorization", format!("Bearer {token}"))
+            .send_empty()
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        let status = response.status().as_u16();
+        let body = response.body_mut().read_to_string().unwrap_or_default();
+        match status {
+            200..=299 => Ok(()),
+            401 => Err(ApiError::Unauthorized),
+            403 | 409 | 422 => Err(ApiError::Forbidden(error_message(&body))),
+            404 => Err(ApiError::NotFound { authenticated: true }),
+            other => Err(ApiError::Status(other)),
+        }
+    }
+
     fn get_json<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, ApiError> {
         if let Some(until) = self.backoff_until {
             if Instant::now() < until {

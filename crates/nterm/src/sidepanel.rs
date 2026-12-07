@@ -1,11 +1,14 @@
 //! The docked side panel: Claude Code sessions and their agents with your plan
-//! usage (Ctrl+Shift+A), or the git state of the focused pane's repository with
-//! buttons for the usual git commands (Ctrl+Shift+G).
+//! usage (Ctrl+Shift+A), the git state of the focused pane's repository with
+//! buttons for the usual git commands (Ctrl+Shift+G), and GitHub Actions runs
+//! and deployments for the repositories open in panes.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use nterm_claude::{ClaudeSession, Status};
+use nterm_git::GitHubRepo;
+use nterm_git::actions::{RunState, Snapshot as Actions};
 use nterm_git::cli::Snapshot;
 use nterm_render::palette::{Palette, mix};
 use nterm_render::{CLAUDE_COLOR, Rgba, SideHit, SideItem};
@@ -17,6 +20,27 @@ use crate::usage::{Usage, resets};
 pub enum Tab {
     Agents,
     Git,
+    Ci,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 3] = [Tab::Agents, Tab::Git, Tab::Ci];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Agents => "Agents",
+            Tab::Git => "Git",
+            Tab::Ci => "CI",
+        }
+    }
+
+    pub fn labels() -> Vec<String> {
+        Self::ALL.iter().map(|t| t.label().to_string()).collect()
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
 }
 
 /// What clicking a row or button does.
@@ -33,6 +57,9 @@ pub enum Do {
     PickRepo(String),
     /// Back to the pane's own directory.
     Unpin,
+    /// Re-run a workflow run (only its failed jobs, or all).
+    Rerun { repo: GitHubRepo, id: u64, failed_only: bool },
+    CancelRun { repo: GitHubRepo, id: u64 },
 }
 
 pub struct SidePanel {
@@ -336,6 +363,146 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
     c
 }
 
+/// GitHub Actions runs and deployments of `actions.repos`.
+pub fn ci(p: &Palette, actions: &Actions, now: SystemTime) -> Content {
+    let fg = p.foreground;
+    let muted = mix(p.chrome, fg, 0.5);
+    let (green, red, yellow) = (p.colors[2], p.colors[1], p.colors[3]);
+    let mut c = Content::default();
+    let mark = |st: RunState| match st {
+        RunState::Success => ("✓", green),
+        RunState::Failure => ("✕", red),
+        RunState::Running => ("●", yellow),
+        RunState::Waiting => ("○", yellow),
+        RunState::Queued => ("○", muted),
+        RunState::Cancelled => ("✕", muted),
+        RunState::Skipped => ("–", muted),
+    };
+    let took = |from: Option<SystemTime>, to: SystemTime| from.and_then(|f| to.duration_since(f).ok()).map(ago);
+
+    if actions.repos.is_empty() {
+        c.push(SideItem::Section("CI / CD".into()), None);
+        if actions.busy {
+            c.line(0, vec![s("Asking GitHub…", muted)], None);
+        } else {
+            c.line(0, vec![s("No GitHub repository open in a pane.", muted)], None);
+            c.line(0, vec![s("cd into one, or list repos under [panels] ci_repos.", muted)], None);
+        }
+        return c;
+    }
+    if let Some(n) = &actions.note {
+        c.line(0, vec![s(n.clone(), p.accent)], None);
+    }
+
+    // Everything running, across repositories, first.
+    let running: Vec<_> = actions.repos.iter().flat_map(|r| r.runs.iter().filter(|x| x.state.active()).map(move |x| (r, x))).collect();
+    let deploying: Vec<_> = actions.repos.iter().flat_map(|r| r.deployments.iter().filter(|d| matches!(d.state.as_str(), "in_progress" | "queued" | "pending")).map(move |d| (r, d))).collect();
+    if !running.is_empty() || !deploying.is_empty() {
+        c.push(SideItem::Section(format!("IN PROGRESS ({})", running.len() + deploying.len())), None);
+        for (repo, run) in &running {
+            let (g, color) = mark(run.state);
+            let open = Some(Do::OpenUrl(run.url.clone()));
+            c.line(0, vec![b(format!("{g} "), color), b(format!("{} #{}", run.workflow, run.number), fg), s(format!("  {}", repo.repo.repo), muted)], open.clone());
+            c.line(2, vec![s(run.title.clone(), fg)], open.clone());
+            let mut facts = vec![run.branch.clone(), run.event.clone()];
+            if let Some(t) = took(run.started_at, now) {
+                facts.push(t);
+            }
+            if run.state == RunState::Waiting {
+                facts.push("waiting for approval".into());
+            }
+            c.line(2, vec![s(facts.join(" · "), muted)], open.clone());
+            for job in &run.jobs {
+                let (g, color) = mark(job.state);
+                let mut spans = vec![s(format!("{g} "), color), s(job.name.clone(), if job.state.active() { fg } else { muted })];
+                if job.state.active() || job.state == RunState::Failure {
+                    if let Some(step) = &job.step {
+                        spans.push(s(format!(" · {step}"), muted));
+                    }
+                    if job.steps > 0 && job.state.active() {
+                        spans.push(s(format!(" ({}/{})", job.steps_done, job.steps), muted));
+                    }
+                }
+                c.line(4, spans, open.clone());
+            }
+            c.buttons(vec![("Cancel", Some(Do::CancelRun { repo: repo.repo.clone(), id: run.id })), ("Open", open)]);
+        }
+        for (repo, d) in &deploying {
+            c.line(0, vec![b("● ", yellow), b(format!("deploy {}", d.environment), fg), s(format!("  {}", repo.repo.repo), muted)], d.url.clone().map(Do::OpenUrl));
+            let mut facts = vec![format!("{}@{}", d.reference, d.sha), d.state.replace('_', " ")];
+            if let Some(t) = took(d.created_at, now) {
+                facts.push(t);
+            }
+            c.line(2, vec![s(facts.join(" · "), muted)], d.url.clone().map(Do::OpenUrl));
+        }
+        c.push(SideItem::Gap, None);
+    }
+
+    for repo in &actions.repos {
+        c.push(SideItem::Section(repo.slug().to_uppercase()), Some(Do::OpenUrl(format!("https://github.com/{}/actions", repo.slug()))));
+        if let Some(e) = &repo.error {
+            c.line(0, vec![s(e.clone(), yellow)], Some(Do::Refresh));
+        }
+        let done: Vec<_> = repo.runs.iter().filter(|r| !r.state.active()).collect();
+        if done.is_empty() && repo.error.is_none() && !repo.runs.iter().any(|r| r.state.active()) {
+            c.line(0, vec![s("No workflow runs.", muted)], None);
+        }
+        let mut offered = Vec::new();
+        for run in done.iter().take(6) {
+            let (g, color) = mark(run.state);
+            let open = Some(Do::OpenUrl(run.url.clone()));
+            c.line(0, vec![b(format!("{g} "), color), b(run.workflow.clone(), fg), s(format!("  {}", run.title), muted)], open.clone());
+            let mut facts = vec![run.branch.clone()];
+            if let Some(t) = took(run.updated_at, now) {
+                facts.push(format!("{t} ago"));
+            }
+            if let Some(t) = run.updated_at.and_then(|z| took(run.started_at, z)) {
+                facts.push(format!("took {t}"));
+            }
+            c.line(2, vec![s(facts.join(" · "), muted)], open.clone());
+            // A re-run for the newest run of each workflow, when it failed.
+            let key = (run.workflow.clone(), run.branch.clone());
+            if !offered.contains(&key) {
+                if matches!(run.state, RunState::Failure | RunState::Cancelled) {
+                    let rerun = |failed_only| Some(Do::Rerun { repo: repo.repo.clone(), id: run.id, failed_only });
+                    let mut bs = vec![("Re-run", rerun(false))];
+                    if run.state == RunState::Failure {
+                        bs.insert(0, ("Re-run failed", rerun(true)));
+                    }
+                    c.buttons(bs);
+                }
+                offered.push(key);
+            }
+        }
+        if !repo.deployments.is_empty() {
+            c.line(0, vec![b("Deployments", muted)], None);
+            for d in &repo.deployments {
+                let color = match d.state.as_str() {
+                    "success" => green,
+                    "failure" | "error" => red,
+                    "inactive" => muted,
+                    _ => yellow,
+                };
+                let g = if d.state == "inactive" { "○" } else { "●" };
+                let mut facts = vec![format!("{}@{}", d.reference, d.sha), d.state.replace('_', " ")];
+                if let Some(t) = took(d.created_at, now) {
+                    facts.push(format!("{t} ago"));
+                }
+                c.line(2, vec![s(format!("{g} "), color), b(d.environment.clone(), fg), s(format!("  {}", facts.join(" · ")), muted)], d.url.clone().map(Do::OpenUrl));
+            }
+        }
+        c.push(SideItem::Gap, None);
+    }
+    let checked = actions.repos.iter().filter_map(|r| r.fetched_at).min();
+    let footer = match (actions.busy, checked) {
+        (true, _) => "Asking GitHub…".to_string(),
+        (false, Some(at)) => format!("checked {} ago · click to refresh", since(now, at)),
+        (false, None) => "click to refresh".into(),
+    };
+    c.line(0, vec![s(footer, muted)], Some(Do::Refresh));
+    c
+}
+
 /// A path with the home directory as ~.
 fn short(path: &str) -> String {
     for prefix in ["/home/", "/Users/"] {
@@ -449,6 +616,38 @@ fn repos_in(dir: &str, distro: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ci_runs() {
+        use nterm_git::actions::{Job, RepoActions, Run};
+        let p = Palette::from_theme(&nterm_config::Theme::default());
+        let repo = GitHubRepo { owner: "vele".into(), repo: "nterm".into() };
+        let run = |id, state| Run {
+            id,
+            workflow: "CI".into(),
+            title: "0.9.3".into(),
+            branch: "main".into(),
+            event: "push".into(),
+            actor: "vele".into(),
+            number: id,
+            state,
+            url: format!("https://x/{id}"),
+            started_at: None,
+            updated_at: None,
+            jobs: vec![Job { name: "build".into(), state, step: Some("cargo build".into()), steps_done: 2, steps: 5 }],
+        };
+        let actions = Actions {
+            repos: vec![RepoActions { repo: repo.clone(), runs: vec![run(9, RunState::Running), run(8, RunState::Failure), run(7, RunState::Failure)], deployments: Vec::new(), error: None, fetched_at: None }],
+            busy: false,
+            note: None,
+        };
+        let c = ci(&p, &actions, SystemTime::now());
+        let buttons: Vec<Do> = c.buttons.iter().flatten().flatten().cloned().collect();
+        // Cancel for the running one; re-runs only for the newest failure.
+        assert!(buttons.contains(&Do::CancelRun { repo: repo.clone(), id: 9 }));
+        assert!(buttons.contains(&Do::Rerun { repo: repo.clone(), id: 8, failed_only: true }));
+        assert!(!buttons.iter().any(|b| matches!(b, Do::Rerun { id: 7, .. })));
+    }
 
     #[test]
     fn folder_of_repos() {

@@ -380,7 +380,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     };
     let content = crate::sidepanel::agents(&p, &usage, &rows, now);
     let pane = PaneView { term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 };
-    let side = |items, active| nterm_render::SidePanelView { tabs: vec!["Agents".into(), "Git".into()], active, items, scroll: 0, hover: None };
+    let side = |items, active| nterm_render::SidePanelView { tabs: crate::sidepanel::Tab::labels(), active, items, scroll: 0, hover: None };
     let mut ui = Ui {
         tabs: vec![TabView { title: "~/src/nterm", claude: Some(ClaudeMark::Working), dot: rgb(WSL), progress: None, exited: false, activity: false, color: None }],
         active: 0,
@@ -428,6 +428,60 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     let content = crate::sidepanel::git(&p, &crate::sidepanel::GitInfo { status: None, snap: Some(&snap), ready: true, loading: false, dir: Some("/home/you/src/nterm"), pinned: false, repos: &[] });
     ui.side_panel = Some(nterm_render::SidePanelView { hover: Some(nterm_render::SideHit::Button(4, 1)), ..side(content.items, 1) });
     save(dir, "gitpanel.png", &r.render_to_rgba(&ui)?)?;
+
+    use nterm_git::actions::{Deployment, Job, RepoActions, Run, RunState};
+    let run = |id: u64, workflow: &str, title: &str, branch: &str, state, started: u64, took: u64, jobs| Run {
+        id,
+        workflow: workflow.into(),
+        title: title.into(),
+        branch: branch.into(),
+        event: "push".into(),
+        actor: "you".into(),
+        number: id,
+        state,
+        url: String::new(),
+        started_at: Some(ago(started)),
+        updated_at: Some(ago(started.saturating_sub(took))),
+        jobs,
+    };
+    let job = |name: &str, state, step: &str, done, steps| Job { name: name.into(), state, step: Some(step.into()), steps_done: done, steps };
+    let actions = nterm_git::actions::Snapshot {
+        repos: vec![
+            RepoActions {
+                repo: nterm_git::GitHubRepo { owner: "you".into(), repo: "nterm".into() },
+                runs: vec![
+                    run(
+                        212,
+                        "Release",
+                        "0.9.4: CI/CD panel",
+                        "v0.9.4",
+                        RunState::Running,
+                        95,
+                        95,
+                        vec![job("windows", RunState::Running, "cargo build --release", 4, 9), job("linux", RunState::Success, "upload", 9, 9), job("macos", RunState::Queued, "set up job", 0, 8)],
+                    ),
+                    run(211, "CI", "0.9.4: CI/CD panel", "main", RunState::Success, 600, 312, Vec::new()),
+                    run(210, "CI", "fix: wrap long lines in the panel", "side-panel", RunState::Failure, 3600, 141, Vec::new()),
+                    run(209, "CI", "0.9.3: git panel for WSL dirs", "main", RunState::Success, 7200, 298, Vec::new()),
+                ],
+                deployments: vec![Deployment { id: 1, environment: "github-pages".into(), reference: "main".into(), sha: "b67a644".into(), creator: "you".into(), created_at: Some(ago(7000)), state: "success".into(), url: None }],
+                error: None,
+                fetched_at: Some(ago(4)),
+            },
+            RepoActions {
+                repo: nterm_git::GitHubRepo { owner: "you".into(), repo: "api".into() },
+                runs: vec![run(88, "Deploy", "Bump the API version", "main", RunState::Success, 5400, 410, Vec::new())],
+                deployments: vec![Deployment { id: 2, environment: "production".into(), reference: "main".into(), sha: "3f9a1c2".into(), creator: "you".into(), created_at: Some(ago(5000)), state: "success".into(), url: None }],
+                error: None,
+                fetched_at: Some(ago(4)),
+            },
+        ],
+        busy: false,
+        note: None,
+    };
+    let content = crate::sidepanel::ci(&p, &actions, now);
+    ui.side_panel = Some(side(content.items, 2));
+    save(dir, "cipanel.png", &r.render_to_rgba(&ui)?)?;
     drop(ui);
     r.set_side_panel(0);
     Ok(())

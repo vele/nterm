@@ -457,6 +457,7 @@ pub struct App {
     hotkey: String,
     /// Claude plan usage, polled in the background.
     usage: crate::usage::UsageWatcher,
+    actions: nterm_git::actions::ActionsWatcher,
     /// The git panel's data for the focused pane's repository.
     git_panel: std::sync::Arc<std::sync::Mutex<GitPanel>>,
 }
@@ -493,6 +494,11 @@ impl App {
             let _ = usage_proxy.send_event(UserEvent::Git);
         });
 
+        let actions_proxy = proxy.clone();
+        let actions = nterm_git::actions::ActionsWatcher::new(move || {
+            let _ = actions_proxy.send_event(UserEvent::Git);
+        });
+
         // Poll the config file for changes once a second.
         let tick = proxy.clone();
         std::thread::Builder::new()
@@ -521,6 +527,7 @@ impl App {
             normal_size: None,
             hotkey: String::new(),
             usage,
+            actions,
             git_panel: Default::default(),
         }
     }
@@ -1572,12 +1579,44 @@ impl App {
             match tab {
                 SideTab::Agents => self.usage.refresh(),
                 SideTab::Git => self.refresh_git_panel(true),
+                SideTab::Ci => {
+                    self.actions.set_repos(self.ci_repos());
+                    self.actions.set_active(true);
+                }
             }
         }
         self.relayout();
         if let Some(state) = self.state.as_ref() {
             state.window.request_redraw();
         }
+    }
+
+    /// GitHub repositories for the CI tab: the focused pane's, the other panes',
+    /// then the configured ones.
+    fn ci_repos(&self) -> Vec<nterm_git::GitHubRepo> {
+        let mut out: Vec<nterm_git::GitHubRepo> = Vec::new();
+        if let Some(state) = self.state.as_ref() {
+            let focused = state.tabs.get(state.active).map(|t| t.pane().id);
+            let mut panes: Vec<_> = state.tabs.iter().flat_map(|t| t.slots.iter().map(|s| s.pane.id)).collect();
+            panes.sort_by_key(|id| Some(*id) != focused);
+            for id in panes {
+                if let Some(remote) = self.git.get(id).and_then(|r| r.remote)
+                    && !out.contains(&remote)
+                {
+                    out.push(remote);
+                }
+            }
+        }
+        for slug in &self.config.panels.ci_repos {
+            let slug = slug.trim().trim_start_matches("https://github.com/").trim_end_matches('/');
+            if let Some((owner, repo)) = slug.split_once('/') {
+                let r = nterm_git::GitHubRepo { owner: owner.into(), repo: repo.trim_end_matches(".git").into() };
+                if !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+        }
+        out
     }
 
     /// The focused pane's directory and WSL distro, for the git panel.
@@ -1636,6 +1675,7 @@ impl App {
                     .collect();
                 crate::sidepanel::agents(palette, &self.usage.get(), &rows, SystemTime::now())
             }
+            SideTab::Ci => crate::sidepanel::ci(palette, &self.actions.get(), SystemTime::now()),
             SideTab::Git => {
                 let g = self.git_panel.lock().ok()?;
                 // The pane's repo status (PR, checks) only describes the pane's own folder.
@@ -1667,11 +1707,10 @@ impl App {
         }
         let Some(content) = self.side_content() else { return true };
         let view = nterm_render::SidePanelView { tabs: Vec::new(), active: 0, items: content.items.clone(), scroll: side.scroll, hover: None };
-        let view = nterm_render::SidePanelView { tabs: vec!["Agents".into(), "Git".into()], ..view };
+        let view = nterm_render::SidePanelView { tabs: SideTab::labels(), ..view };
         let hit = layout.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h);
         match hit {
-            Some(nterm_render::SideHit::Tab(0)) => self.toggle_side(SideTab::Agents),
-            Some(nterm_render::SideHit::Tab(_)) => self.toggle_side(SideTab::Git),
+            Some(nterm_render::SideHit::Tab(i)) => self.toggle_side(SideTab::ALL[i.min(SideTab::ALL.len() - 1)]),
             Some(nterm_render::SideHit::Close) => {
                 let tab = side.tab;
                 self.toggle_side(tab);
@@ -1694,6 +1733,7 @@ impl App {
                 let tab = self.state.as_ref().and_then(|s| s.side.as_ref()).map(|s| s.tab);
                 match tab {
                     Some(SideTab::Git) => self.refresh_git_panel(true),
+                    Some(SideTab::Ci) => self.actions.refresh(),
                     _ => self.usage.refresh(),
                 }
                 self.toast("Refreshing…");
@@ -1722,6 +1762,14 @@ impl App {
                     g.pinned = Some((base, dir));
                 }
                 self.refresh_git_panel(true);
+            }
+            SideDo::Rerun { repo, id, failed_only } => {
+                self.actions.rerun(repo, id, failed_only);
+                self.toast(if failed_only { "Re-running the failed jobs…" } else { "Re-running…" });
+            }
+            SideDo::CancelRun { repo, id } => {
+                self.actions.cancel(repo, id);
+                self.toast("Cancelling…");
             }
             SideDo::Unpin => {
                 if let Ok(mut g) = self.git_panel.lock() {
@@ -2247,6 +2295,7 @@ impl App {
             }
             Action::Agents => self.toggle_side(SideTab::Agents),
             Action::GitPanel => self.toggle_side(SideTab::Git),
+            Action::CiPanel => self.toggle_side(SideTab::Ci),
             Action::NewAgent => self.ask_agent_task(),
             Action::StartAgent(task) => self.start_agent(&task),
             Action::OpenGitHub => {
@@ -3119,7 +3168,7 @@ impl App {
             let Some(state) = self.state.as_mut() else { return };
             let Some(side) = state.side.as_mut() else { return };
             let hover = content.and_then(|c| {
-                let view = nterm_render::SidePanelView { tabs: vec!["Agents".into(), "Git".into()], active: 0, items: c.items, scroll: side.scroll, hover: None };
+                let view = nterm_render::SidePanelView { tabs: SideTab::labels(), active: 0, items: c.items, scroll: side.scroll, hover: None };
                 layout_now.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h)
             });
             if hover != side.hover {
@@ -3607,15 +3656,20 @@ impl App {
             None => return,
         };
         // The side panel: keep the git data current while it shows, and build its rows.
-        if self.state.as_ref().and_then(|s| s.side.as_ref()).is_some_and(|s| s.tab == SideTab::Git) {
+        let side_tab = self.state.as_ref().and_then(|s| s.side.as_ref()).map(|s| s.tab);
+        if side_tab == Some(SideTab::Git) {
             self.refresh_git_panel(false);
         }
+        if side_tab == Some(SideTab::Ci) {
+            self.actions.set_repos(self.ci_repos());
+        }
+        self.actions.set_active(side_tab == Some(SideTab::Ci));
         let side_view = self.side_content().and_then(|c| {
             let side = self.state.as_ref()?.side.as_ref()?;
             let max = c.items.len().saturating_sub(1);
             Some(nterm_render::SidePanelView {
-                tabs: vec!["Agents".into(), "Git".into()],
-                active: if side.tab == SideTab::Agents { 0 } else { 1 },
+                tabs: SideTab::labels(),
+                active: side.tab.index(),
                 items: c.items,
                 scroll: side.scroll.min(max),
                 hover: side.hover,
