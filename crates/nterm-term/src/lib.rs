@@ -205,4 +205,46 @@ mod tests {
         assert!(super::is_exe_path(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"));
         assert!(!super::is_exe_path("vim README.md"));
     }
+
+    /// A real shell on a real PTY: output reaches the grid through the OSC scanner,
+    /// prompt marks land on the prompt's cells, and exit codes are recorded.
+    #[cfg(unix)]
+    #[test]
+    fn shell_output_and_prompt_marks_reach_the_grid() {
+        use super::*;
+        use alacritty_terminal::index::{Column, Line, Point};
+        use std::time::{Duration, Instant};
+
+        let profile = Profile {
+            name: "sh".into(),
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r"printf '\033]133;A\007$ \033]133;B\007'; echo hello; printf '\033]133;D;3\007\033]133;A\007$ '; sleep 5".into(),
+            ],
+            ..Default::default()
+        };
+        let size = GridSize { cols: 40, lines: 10, cell_width: 8, cell_height: 16 };
+        let pane = Pane::spawn(1, &profile, size, 100, false, Arc::new(|_, _| {})).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let done = {
+                let term = pane.term.lock();
+                let row = |l: i32| (0..10).map(|c| term.grid()[Point::new(Line(l), Column(c))].c).collect::<String>();
+                (row(0).starts_with("$ hello") && row(1).starts_with("$ "), format!("{:?} / {:?}", row(0), row(1)))
+            };
+            if done.0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell output never arrived: {}", done.1);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let term = pane.term.lock();
+        let uri = |l: i32, c: usize| term.grid()[Point::new(Line(l), Column(c))].hyperlink().map(|h| h.uri().to_string());
+        assert_eq!(uri(0, 0).as_deref(), Some("nterm:prompt/1"));
+        assert_eq!(uri(0, 2), None, "the mark ends with the prompt");
+        assert_eq!(uri(1, 0).as_deref(), Some("nterm:prompt/2"));
+        let signals = pane.signals.lock();
+        assert_eq!((signals.prompts, signals.exit_code(1)), (2, Some(3)));
+    }
 }
