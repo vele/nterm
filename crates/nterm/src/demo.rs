@@ -119,6 +119,8 @@ fn ui<'a>(r: &Renderer, scene: Scene<'a>) -> Ui<'a, VoidListener> {
         menu: None,
         search: scene.search,
         agents: scene.agents,
+        tooltip: None,
+        context_menu: None,
         maximized: false,
         focused: true,
         time: scene.time,
@@ -216,6 +218,8 @@ fn render_themes(dir: &Path) -> Result<()> {
             menu: None,
             search: None,
             agents: None,
+            tooltip: None,
+            context_menu: None,
             maximized: false,
             focused: true,
             time: 0.3,
@@ -257,6 +261,39 @@ pub fn run(dir: &Path) -> Result<()> {
     let hero = ui(&r, Scene { link, ..base(0.3) });
     save(dir, "hero.png", &r.render_to_rgba(&hero)?)?;
     drop(hero);
+
+    // Hovering the PR link shows where it goes; a right-click menu next to it.
+    {
+        let l = r.layout();
+        let mut scene = ui(&r, Scene { link: None, ..base(0.3) });
+        if let Some((start, _)) = link {
+            let anchor = nterm_render::Rect { x: l.grid.x + start.column.0 as f32 * l.cell_w, y: l.grid.y + start.line.0 as f32 * l.cell_h, w: l.cell_w, h: l.cell_h };
+            scene.tooltip = Some(nterm_render::TooltipView {
+                anchor,
+                text: "https://github.com/vele/nterm/pull/42".into(),
+                hint: "Ctrl+click to open · right-click for more".into(),
+            });
+        }
+        let items = [
+            ("Open link", "Ctrl+click", true),
+            ("Copy link address", "", true),
+            ("Copy", "Ctrl+C", false),
+            ("Paste", "Ctrl+V", true),
+            ("Select all", "", true),
+            ("Search…", "Ctrl+Shift+F", true),
+            ("Split right", "Alt+Shift+=", true),
+            ("Split down", "Alt+Shift+-", true),
+            ("Close tab", "Ctrl+Shift+W", true),
+            ("Clear scrollback", "", true),
+        ];
+        scene.context_menu = Some(nterm_render::ContextMenuView {
+            x: l.grid.x + 70.0 * l.cell_w,
+            y: l.grid.y + 12.0 * l.cell_h,
+            items: items.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), *c)).collect(),
+            selected: Some(1),
+        });
+        save(dir, "links.png", &r.render_to_rgba(&scene)?)?;
+    }
 
     let agents = AgentsView {
         selected: 0,
@@ -371,7 +408,7 @@ pub fn run(dir: &Path) -> Result<()> {
     let still = ui(&r, Scene { intro: Some(1.6), ..base(1.6) });
     save(dir, "intro-still.png", &r.render_to_rgba(&still)?)?;
     render_themes(dir)?;
-    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, themes.png, intro.png, intro-still.png to {}", dir.display());
+    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, links.png, themes.png, intro.png, intro-still.png to {}", dir.display());
     Ok(())
 }
 

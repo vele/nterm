@@ -24,6 +24,7 @@ pub struct Config {
     pub window: WindowConfig,
     pub cursor: CursorConfig,
     pub clipboard: ClipboardConfig,
+    pub links: LinksConfig,
     /// Lines of scrollback history per pane.
     pub scrollback: usize,
     /// Name of the profile opened in new tabs. Defaults to the first detected profile.
@@ -59,6 +60,7 @@ impl Default for Config {
             window: WindowConfig::default(),
             cursor: CursorConfig::default(),
             clipboard: ClipboardConfig::default(),
+            links: LinksConfig::default(),
             scrollback: 10_000,
             default_profile: None,
             detect_profiles: true,
@@ -122,11 +124,37 @@ pub struct ClipboardConfig {
     pub ctrl_v_paste: bool,
     /// Drop the trailing newline from a single-line paste, so it doesn't run right away.
     pub trim_paste: bool,
+    /// Ask before pasting several lines into a shell that would run each one (one
+    /// without bracketed paste, such as PowerShell or cmd).
+    pub warn_multiline: bool,
+    /// Right-click: "menu" (a context menu) or "copy-paste" (copy the selection if
+    /// there is one, else paste, like the Windows console).
+    pub right_click: String,
 }
 
 impl Default for ClipboardConfig {
     fn default() -> Self {
-        Self { copy_on_select: false, ctrl_v_paste: true, trim_paste: true }
+        Self { copy_on_select: false, ctrl_v_paste: true, trim_paste: true, warn_multiline: true, right_click: "menu".into() }
+    }
+}
+
+/// Links in the output: URLs, `OSC 8` hyperlinks and file paths.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LinksConfig {
+    /// Show where a link goes when the mouse rests on it.
+    pub preview: bool,
+    /// Treat file paths that exist (`src/app.rs:12:5`) as links.
+    pub file_paths: bool,
+    /// Opens files: empty picks VS Code when it's installed, else the system's default
+    /// app. Otherwise a command with `{file}`, `{line}` and `{col}`, such as
+    /// `"subl {file}:{line}:{col}"`.
+    pub editor: String,
+}
+
+impl Default for LinksConfig {
+    fn default() -> Self {
+        Self { preview: true, file_paths: true, editor: String::new() }
     }
 }
 
@@ -382,6 +410,13 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # copy_on_select = false
 # ctrl_v_paste = true   # Ctrl+V pastes text; Ctrl+Shift+V always does
 # trim_paste = true     # a single pasted line doesn't run until you press Enter
+# warn_multiline = true # ask before pasting several lines into PowerShell or cmd
+# right_click = "menu"  # or "copy-paste": copy the selection, else paste
+
+[links]
+# preview = true       # show where a link goes when the mouse rests on it
+# file_paths = true    # paths like src/app.rs:12:5 are links too (when the file exists)
+# editor = ""          # "" = VS Code if installed, else the default app; or "subl {file}:{line}:{col}"
 
 [status_bar]
 # enabled = true

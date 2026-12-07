@@ -31,7 +31,11 @@ so you can search back through days of output.
   bar. WSL distros, PowerShell, Git Bash and cmd are detected automatically.
 - **Live resources.** CPU and memory for each tab's process tree, the whole system and
   the WSL VM; `OSC 9;4` progress bars on tabs.
-- Ctrl+click links (plain URLs and `OSC 8`), a cursor that glides and blinks, true color,
+- **Links that go somewhere.** URLs, `OSC 8` hyperlinks and file paths in the output
+  (`src/app.rs:120:5`, as compilers and Claude print them) are links: rest the mouse on one
+  to see where it goes, Ctrl+click to open it (files open in VS Code at that line, WSL
+  files included), or right-click to copy it.
+- A cursor that glides and blinks, true color,
   ligature-free JetBrains Mono bundled, and shortcuts that work on any keyboard layout.
 
 | | |
@@ -104,8 +108,9 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Shift+click | Extend the selection (Shift also selects in apps that take the mouse) |
 | Ctrl+C with a selection, Ctrl+Shift+C | Copy (without a selection, Ctrl+C interrupts as usual) |
 | Ctrl+V, Ctrl+Shift+V, Shift+Insert, middle-click | Paste |
-| Right-click | Copy if something is selected, otherwise paste |
-| Ctrl+click | Open a link |
+| Right-click | Menu: open or copy the link under the mouse, copy, paste, select all, search, split |
+| Ctrl+click | Open a link, or a file path in VS Code at that line (folders open in Explorer) |
+| Rest the mouse on a link | Preview where it goes |
 | Drop a file on the window | Type its path, quoted, in the shell's own syntax (`/mnt/c/…` in WSL) |
 | Shift+PageUp / PageDown, mouse wheel | Scroll |
 | Ctrl+Shift+↑ / ↓, Ctrl+Shift+Home / End | Scroll a line, or to the top / bottom |
@@ -116,8 +121,15 @@ Shortcuts go by key position, so they work the same on Cyrillic and other layout
 
 Ctrl+V pastes only when the clipboard holds text; otherwise the key reaches the program,
 so Claude Code can still paste images. Pasting a single line doesn't press Enter for you,
-even if the copied text ended with a newline. Set `copy_on_select = true` under
-`[clipboard]` to copy as soon as you finish selecting, as Hyper can.
+even if the copied text ended with a newline. Pasting several lines into a shell that
+would run each one as it arrives (PowerShell, cmd) asks first, and offers to paste them as
+one line. Set `copy_on_select = true` under `[clipboard]` to copy as soon as you finish
+selecting, as Hyper can, and `right_click = "copy-paste"` for the Windows console's
+right-click (copy the selection, else paste) instead of the menu.
+
+File paths become links only when the file exists, looked up from the tab's directory
+(`a/` and `b/` from `git diff` are understood). Without VS Code they open in the default
+app; set `editor` under `[links]` to use another, e.g. `"subl {file}:{line}:{col}"`.
 
 ### Search and history
 

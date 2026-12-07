@@ -10,7 +10,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::Rgb;
 use nterm_config::{Config, Profile, ProfileKind};
-use nterm_render::{AgentsView, CLAUDE_COLOR, CommandsView, CursorView, Hit, INTRO_SECONDS, Layout, MenuView, PaneView, Palette, Rect, Renderer, Rgba, Segment, StatusView, TabView, Ui};
+use nterm_render::{AgentsView, CLAUDE_COLOR, CommandsView, ContextMenuView, CursorView, Hit, INTRO_SECONDS, Layout, MenuView, PaneView, Palette, Rect, Renderer, Rgba, Segment, StatusView, TabView, TooltipView, Ui};
 use nterm_git::{CheckState, GitWatcher, RepoStatus};
 use nterm_sysmon::{Monitor, human_bytes};
 use nterm_term::{GridSize, Pane, PaneId, Progress};
@@ -23,7 +23,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, UserAttentionType, 
 
 use crate::input::{self, MouseButton as TermButton};
 use crate::commands::{Action, Command};
-use crate::links::Link;
+use crate::links::{FileTarget, Link};
 use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
 use crate::session::{SavedNode, SavedTab, Session};
@@ -248,6 +248,9 @@ fn start_in(profile: &mut Profile, cwd: &str) {
     }
 }
 
+/// A file path as printed and the directory it was printed in.
+type FileKey = (String, Option<String>);
+
 struct Menu {
     selected: usize,
 }
@@ -258,6 +261,8 @@ struct PaletteState {
     selected: usize,
     /// Asking for some text instead of a command.
     prompt: Option<Prompt>,
+    /// The text waiting on a paste confirmation.
+    paste: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +271,16 @@ enum Prompt {
     Rename,
     /// The task for a new Claude agent.
     Agent,
+    /// Confirm pasting several lines into a shell that would run each one.
+    Paste,
+}
+
+/// A right-click menu: label, shortcut hint, and what picking it does (None = disabled).
+struct ContextMenu {
+    x: f32,
+    y: f32,
+    items: Vec<(String, String, Option<Action>)>,
+    selected: Option<usize>,
 }
 
 struct WindowState {
@@ -289,6 +304,11 @@ struct WindowState {
     tab_drag: Option<usize>,
     /// The theme drawn while the palette's selection is on it.
     theme_preview: Option<String>,
+    /// When the mouse came to rest on the current link (for its preview).
+    link_since: Instant,
+    /// The last file path looked up on disk: (path, cwd) and what was found.
+    file_cache: Option<(FileKey, Option<FileTarget>)>,
+    context: Option<ContextMenu>,
     menu: Option<Menu>,
     search: Option<SearchState>,
     /// The Claude agents panel, with its selected row.
@@ -679,7 +699,7 @@ impl App {
     fn start_rename(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
         let query = state.tabs.get(state.active).and_then(|t| t.name.clone()).unwrap_or_default();
-        state.commands = Some(PaletteState { query, selected: 0, prompt: Some(Prompt::Rename) });
+        state.commands = Some(PaletteState { query, selected: 0, prompt: Some(Prompt::Rename), paste: None });
         state.window.request_redraw();
     }
 
@@ -691,7 +711,7 @@ impl App {
             return;
         }
         let Some(state) = self.state.as_mut() else { return };
-        state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Agent) });
+        state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Agent), paste: None });
         state.window.request_redraw();
     }
 
@@ -892,14 +912,26 @@ impl App {
         let Some(text) = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()).filter(|t| !t.is_empty()) else { return false };
         // A single line with a trailing newline would run straight away.
         let trimmed = text.trim_end_matches(['\r', '\n']);
-        let text = if self.config.clipboard.trim_paste && !trimmed.contains('\n') { trimmed } else { text.as_str() };
+        let text = if self.config.clipboard.trim_paste && !trimmed.contains('\n') { trimmed.to_string() } else { text };
+        // Without bracketed paste the shell runs every line as it arrives: ask first.
+        let bracketed = state.tabs.get(state.active).is_some_and(|t| t.pane().term.lock().mode().contains(TermMode::BRACKETED_PASTE));
+        if self.config.clipboard.warn_multiline && !bracketed && text.trim_end().contains('\n') {
+            state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Paste), paste: Some(text) });
+            state.window.request_redraw();
+            return true;
+        }
+        self.paste_text(&text);
+        true
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        let Some(state) = self.state.as_mut() else { return };
         if let Some(tab) = state.tabs.get(state.active) {
             let pane = tab.pane();
             let mode = *pane.term.lock().mode();
             pane.scroll(Scroll::Bottom);
             pane.write(input::paste_bytes(text, mode));
         }
-        true
     }
 
     /// Type a dropped file's path into the pane under the mouse, as its shell spells it.
@@ -1023,6 +1055,14 @@ impl App {
             Some((Prompt::Rename, name)) => {
                 let label = if name.is_empty() { "Use the program's title".to_string() } else { format!("Rename tab to \u{201c}{name}\u{201d}") };
                 out.push(Command::new(label, "Enter", Action::NameTab(Some(name.to_string()).filter(|n| !n.is_empty()))));
+                return out;
+            }
+            Some((Prompt::Paste, _)) => {
+                let text = state.commands.as_ref().and_then(|p| p.paste.clone()).unwrap_or_default();
+                let n = text.lines().count();
+                let one_line = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+                out.push(Command::new(format!("Paste {n} lines (each one runs)"), "Enter", Action::PasteText(text)));
+                out.push(Command::new("Paste as one line", "", Action::PasteText(one_line)));
                 return out;
             }
             Some((Prompt::Agent, task)) => {
@@ -1234,6 +1274,15 @@ impl App {
                 self.toast("Installing Claude Code hooks…");
             }
             Action::ReplayIntro => state.intro = Some(Instant::now()),
+            Action::OpenUrl(url) => open_url(&url),
+            Action::OpenFile(target) => self.open_file(&target),
+            Action::CopyText(text) => {
+                if let Some(cb) = state.clipboard.as_mut() {
+                    let _ = cb.set_text(text);
+                }
+                self.toast("Copied");
+            }
+            Action::PasteText(text) => self.paste_text(&text),
             Action::SetTheme(name) => {
                 self.config.theme.name = name.clone();
                 state.renderer.set_theme(&self.config.theme.resolve());
@@ -1268,6 +1317,37 @@ impl App {
             return;
         }
 
+        // The right-click menu has the keyboard while open.
+        if let Some(menu) = state.context.as_mut() {
+            let n = menu.items.len();
+            let enabled = |i: usize| menu.items[i].2.is_some();
+            let step = |from: Option<usize>, d: usize| {
+                let mut i = from.unwrap_or(if d == 1 { n - 1 } else { 0 });
+                for _ in 0..n {
+                    i = (i + d) % n;
+                    if enabled(i) {
+                        return Some(i);
+                    }
+                }
+                None
+            };
+            match &event.logical_key {
+                Key::Named(NamedKey::ArrowDown) => menu.selected = step(menu.selected, 1),
+                Key::Named(NamedKey::ArrowUp) => menu.selected = step(menu.selected, n - 1),
+                Key::Named(NamedKey::Enter) => {
+                    let action = menu.selected.and_then(|i| menu.items[i].2.clone());
+                    state.context = None;
+                    if let Some(action) = action {
+                        self.run_action(event_loop, action);
+                    }
+                }
+                _ => state.context = None,
+            }
+            if let Some(s) = self.state.as_ref() {
+                s.window.request_redraw();
+            }
+            return;
+        }
         // Command palette has the keyboard while open.
         if state.commands.is_some() {
             self.handle_palette_key(event_loop, &event);
@@ -1586,6 +1666,10 @@ impl App {
         if !pressed && button == MouseButton::Left && (state.drag.take().is_some() | state.tab_drag.take().is_some()) {
             return;
         }
+        if state.context.is_some() {
+            self.context_menu_click(event_loop, pressed);
+            return;
+        }
         if state.commands.is_some() || state.agents.is_some() {
             if pressed {
                 state.commands = None;
@@ -1685,7 +1769,10 @@ impl App {
         // Ctrl+click opens links, even in apps that take the mouse.
         if pressed && button == MouseButton::Left && state.modifiers.control_key()
             && let Some(link) = state.link.clone() {
-                open_url(&link.url);
+                match &link.file {
+                    Some(target) => self.open_file(target),
+                    None => open_url(&link.url),
+                }
                 let short: String = link.url.chars().take(60).collect();
                 self.toast(format!("Opening {short}{}", if link.url.chars().count() > 60 { "…" } else { "" }));
                 return;
@@ -1738,12 +1825,13 @@ impl App {
                     self.copy_selection(false);
                 }
             }
-            // Right click: copy if there's a selection, else paste (Windows console behavior).
-            (MouseButton::Right, true) => {
+            (MouseButton::Right, true) if self.config.clipboard.right_click == "copy-paste" => {
+                // Copy if there's a selection, else paste (Windows console behavior).
                 if !self.copy() {
                     self.paste();
                 }
             }
+            (MouseButton::Right, true) => self.open_context_menu(x, y),
             (MouseButton::Middle, true) => {
                 self.paste();
             }
@@ -1761,6 +1849,19 @@ impl App {
         if hover != state.hover {
             state.hover = hover;
             state.window.request_redraw();
+        }
+        if let Some(menu) = state.context.as_mut() {
+            let (_, rows) = layout.context_menu_rects(menu.x, menu.y, menu.items.len());
+            let hover = rows.iter().position(|r| r.contains(x, y));
+            if hover != menu.selected {
+                menu.selected = hover;
+                state.window.request_redraw();
+            }
+            if state.cursor_icon != CursorIcon::Default {
+                state.cursor_icon = CursorIcon::Default;
+                state.window.set_cursor(CursorIcon::Default);
+            }
+            return;
         }
         if let Some(from) = state.tab_drag {
             if let Hit::Tab(to) | Hit::TabClose(to) = layout.hit(x, y, state.tabs.len())
@@ -1781,14 +1882,14 @@ impl App {
             self.relayout();
             return;
         }
-        Self::update_link(state);
+        Self::update_link(state, self.config.links.file_paths);
         let resize = if state.selecting { None } else { resize_direction(&state.window, x, y, layout.scale) };
         let divider = if state.selecting { None } else { Self::divider_at(state, x, y).map(|d| d.dir) };
         let icon = match resize {
             Some(dir) => CursorIcon::from(dir),
             None if divider == Some(Dir::Right) => CursorIcon::ColResize,
             None if divider == Some(Dir::Down) => CursorIcon::RowResize,
-            None if state.link.is_some() => CursorIcon::Pointer,
+            None if state.link.is_some() && state.modifiers.control_key() => CursorIcon::Pointer,
             None if matches!(layout.hit(x, y, state.tabs.len()), Hit::Grid) => CursorIcon::Text,
             None => CursorIcon::Default,
         };
@@ -1817,23 +1918,117 @@ impl App {
     }
 
     /// Find the link under the mouse while Ctrl is held.
-    fn update_link(state: &mut WindowState) {
+    /// What's under the mouse: a URL, an OSC 8 link, or a file path that exists.
+    fn update_link(state: &mut WindowState, file_paths: bool) {
         let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
         let over_grid = Self::focused_geom(state).is_some_and(|g| g.grid.contains(x, y));
-        let link = if state.modifiers.control_key() && over_grid && !state.selecting {
-            let (point, ..) = Self::grid_point(state);
-            state.tabs.get(state.active).and_then(|t| crate::links::link_at(&t.pane().term.lock(), point))
-        } else {
-            None
-        };
+        let busy = state.selecting || state.context.is_some() || state.commands.is_some() || state.menu.is_some() || state.agents.is_some();
+        let link = if over_grid && !busy { Self::link_under_mouse(state, file_paths) } else { None };
+        let ctrl = state.modifiers.control_key();
         if link != state.link {
             state.link = link;
-            let icon = if state.link.is_some() { CursorIcon::Pointer } else if over_grid { CursorIcon::Text } else { CursorIcon::Default };
-            if icon != state.cursor_icon {
-                state.cursor_icon = icon;
-                state.window.set_cursor(icon);
-            }
+            state.link_since = Instant::now();
             state.window.request_redraw();
+        }
+        let icon = if state.link.is_some() && ctrl { CursorIcon::Pointer } else if over_grid { CursorIcon::Text } else { state.cursor_icon };
+        if icon != state.cursor_icon && (over_grid || state.cursor_icon == CursorIcon::Pointer) {
+            state.cursor_icon = icon;
+            state.window.set_cursor(icon);
+            state.window.request_redraw();
+        }
+    }
+
+    fn link_under_mouse(state: &mut WindowState, file_paths: bool) -> Option<Link> {
+        let (point, ..) = Self::grid_point(state);
+        let tab = state.tabs.get(state.active)?;
+        let pane = tab.pane();
+        let (url, candidate) = {
+            let term = pane.term.lock();
+            match crate::links::link_at(&term, point).filter(|l| !l.url.starts_with("nterm:")) {
+                Some(l) => (Some(l), None),
+                None => (None, if file_paths { crate::links::path_at(&term, point) } else { None }),
+            }
+        };
+        if url.is_some() {
+            return url;
+        }
+        let (start, end, file) = candidate?;
+        let cwd = pane.signals.lock().cwd.clone();
+        let posix = matches!(pane.profile.kind, ProfileKind::Wsl | ProfileKind::GitBash | ProfileKind::Unix) || (!cfg!(windows) && pane.profile.kind == ProfileKind::User);
+        let distro = wsl_distro(&pane.profile);
+        let key = (file.path.clone(), cwd.clone());
+        let found = match &state.file_cache {
+            Some((k, found)) if *k == key => found.clone(),
+            _ => {
+                let found = crate::links::resolve_file(&file, cwd.as_deref(), posix, distro.as_deref());
+                state.file_cache = Some((key, found.clone()));
+                found
+            }
+        }?;
+        let target = FileTarget { line: file.line, col: file.col, ..found };
+        Some(Link { start, end, url: target.with_position(&target.shell_path), file: Some(target) })
+    }
+
+    /// Right-click: copy, paste, the link under the mouse, and pane actions.
+    fn open_context_menu(&mut self, x: f32, y: f32) {
+        let Some(state) = self.state.as_mut() else { return };
+        let has_selection = state.tabs.get(state.active).is_some_and(|t| t.pane().term.lock().selection.as_ref().is_some_and(|s| !s.is_empty()));
+        let has_text = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()).is_some_and(|t| !t.is_empty());
+        let file_paths = self.config.links.file_paths;
+        let link = Self::link_under_mouse(state, file_paths);
+        let mut items: Vec<(String, String, Option<Action>)> = Vec::new();
+        if let Some(link) = link {
+            match link.file {
+                Some(t) => {
+                    let open = if t.dir { "Open folder".to_string() } else { format!("Open in {}", editor_name(&self.config.links.editor)) };
+                    items.push((open, "Ctrl+click".into(), Some(Action::OpenFile(t.clone()))));
+                    items.push(("Copy path".into(), String::new(), Some(Action::CopyText(t.with_position(&t.shell_path)))));
+                }
+                None => {
+                    items.push(("Open link".into(), "Ctrl+click".into(), Some(Action::OpenUrl(link.url.clone()))));
+                    items.push(("Copy link address".into(), String::new(), Some(Action::CopyText(link.url.clone()))));
+                }
+            }
+        }
+        let split = state.tabs.get(state.active).is_some_and(|t| t.slots.len() > 1);
+        items.extend([
+            ("Copy".to_string(), "Ctrl+C".to_string(), has_selection.then_some(Action::Copy)),
+            ("Paste".into(), "Ctrl+V".into(), has_text.then_some(Action::Paste)),
+            ("Select all".into(), String::new(), Some(Action::SelectAll)),
+            ("Search…".into(), "Ctrl+Shift+F".into(), Some(Action::Search)),
+            ("Split right".into(), "Alt+Shift+=".into(), Some(Action::SplitRight)),
+            ("Split down".into(), "Alt+Shift+-".into(), Some(Action::SplitDown)),
+            (if split { "Close pane" } else { "Close tab" }.into(), "Ctrl+Shift+W".into(), Some(Action::ClosePane)),
+            ("Clear scrollback".into(), String::new(), Some(Action::ClearScrollback)),
+        ]);
+        state.link = None;
+        state.context = Some(ContextMenu { x, y, items, selected: None });
+        state.window.request_redraw();
+    }
+
+    /// Mouse and keys while the right-click menu is open; returns true if handled.
+    fn context_menu_click(&mut self, event_loop: &ActiveEventLoop, pressed: bool) -> bool {
+        let Some(state) = self.state.as_mut() else { return false };
+        let Some(menu) = state.context.as_ref() else { return false };
+        if !pressed {
+            return true;
+        }
+        let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
+        let (_, rows) = state.renderer.layout().context_menu_rects(menu.x, menu.y, menu.items.len());
+        let action = rows.iter().position(|r| r.contains(x, y)).and_then(|i| menu.items[i].2.clone());
+        state.context = None;
+        state.window.request_redraw();
+        if let Some(action) = action {
+            self.run_action(event_loop, action);
+        }
+        true
+    }
+
+    /// Open a file from the output in the editor (or a folder in the file manager).
+    fn open_file(&mut self, target: &FileTarget) {
+        if let Err(e) = open_file_with(target, &self.config.links.editor) {
+            log::warn!("could not open {}: {e}", target.host.display());
+            self.toast(format!("Couldn't open it: {e}"));
         }
     }
 
@@ -2093,11 +2288,29 @@ impl App {
             let placeholder = match prompt {
                 Some(Prompt::Rename) => "New name for this tab…",
                 Some(Prompt::Agent) => "What should Claude work on? It gets its own git worktree and tab…",
+                Some(Prompt::Paste) => "This shell runs each pasted line as it arrives. Paste anyway?",
                 None => PALETTE_PLACEHOLDER,
             };
             CommandsView { query, placeholder, items, selected }
         });
         let search = state.search.as_mut().map(|s| s.view(focused_term));
+        // Where the hovered link goes, once the mouse has rested on it a moment.
+        const TIP_DELAY: Duration = Duration::from_millis(450);
+        let overlay = state.commands.is_some() || state.menu.is_some() || state.agents.is_some() || state.context.is_some() || search.is_some();
+        let tip_wait = state.link.as_ref().filter(|_| self.config.links.preview && !overlay && !state.selecting).map(|_| TIP_DELAY.saturating_sub(state.link_since.elapsed()));
+        let tooltip = state.link.as_ref().filter(|_| tip_wait == Some(Duration::ZERO)).and_then(|l| {
+            let g = geoms.iter().find(|g| g.slot == focus)?;
+            let offset = focused_term?.grid().display_offset() as i32;
+            let line = (l.start.line.0 + offset) as f32;
+            let anchor = Rect { x: g.grid.x + l.start.column.0 as f32 * layout.cell_w, y: g.grid.y + line * layout.cell_h, w: layout.cell_w, h: layout.cell_h };
+            let menu = if self.config.clipboard.right_click == "menu" { " · right-click for more" } else { "" };
+            let (text, hint) = match &l.file {
+                Some(t) if t.dir => (t.shell_path.clone(), format!("Ctrl+click to open the folder{menu}")),
+                Some(_) => (l.url.clone(), format!("Ctrl+click to open in {}{menu}", editor_name(&self.config.links.editor))),
+                None => (middle_truncate(&l.url, 100), format!("Ctrl+click to open{menu}")),
+            };
+            Some(TooltipView { anchor, text, hint })
+        });
         let ui = Ui {
             tabs,
             active: state.active,
@@ -2111,7 +2324,14 @@ impl App {
                 .collect(),
             dividers: dividers.iter().map(|d| d.rect).collect(),
             cursor: CursorView { visible: true, alpha: cursor_alpha, glide },
-            link: state.link.as_ref().map(|l| (l.start, l.end)),
+            link: state.link.as_ref().filter(|_| state.modifiers.control_key()).map(|l| (l.start, l.end)),
+            tooltip,
+            context_menu: state.context.as_ref().map(|m| ContextMenuView {
+                x: m.x,
+                y: m.y,
+                items: m.items.iter().map(|(l, h, a)| (l.clone(), h.clone(), a.is_some())).collect(),
+                selected: m.selected,
+            }),
             commands,
             intro,
             toast: toast_view,
@@ -2138,6 +2358,11 @@ impl App {
         } else {
             None
         };
+        // Come back when the link preview is due.
+        if let Some(wait) = tip_wait.filter(|w| !w.is_zero()) {
+            let wait = wait + Duration::from_millis(5);
+            state.next_frame = Some(state.next_frame.map_or(wait, |n| n.min(wait)));
+        }
     }
 }
 
@@ -2188,6 +2413,85 @@ fn repo_url(repo: &RepoStatus) -> Option<String> {
 }
 
 /// Open an https URL in the default browser.
+/// "https://example.com/very/long…/end": keeps both ends of a long URL.
+fn middle_truncate(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        return s.to_string();
+    }
+    let head = max * 2 / 3;
+    let tail = max - head - 1;
+    format!("{}…{}", chars[..head].iter().collect::<String>(), chars[chars.len() - tail..].iter().collect::<String>())
+}
+
+/// VS Code's command-line launcher, if it's installed.
+fn vscode() -> Option<std::path::PathBuf> {
+    static FOUND: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let names: &[&str] = if cfg!(windows) { &["code.cmd", "code.exe"] } else { &["code"] };
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path).flat_map(|dir| names.iter().map(move |n| dir.join(n))).find(|p| p.is_file())
+        })
+        .clone()
+}
+
+/// What Ctrl+click opens files with, for hints.
+fn editor_name(configured: &str) -> String {
+    match configured.split_whitespace().next() {
+        Some(cmd) => std::path::Path::new(cmd).file_stem().map_or(cmd.to_string(), |s| s.to_string_lossy().into_owned()),
+        None if vscode().is_some() => "VS Code".into(),
+        None => "the default app".into(),
+    }
+}
+
+fn background(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console window flashing up for code.cmd and friends.
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// Open a file at its line in the configured editor, VS Code, or the default app.
+fn open_file_with(t: &FileTarget, editor: &str) -> std::io::Result<()> {
+    let host = t.host.to_string_lossy().into_owned();
+    if t.dir {
+        return open_path(&host);
+    }
+    if let Some(program) = editor.split_whitespace().next() {
+        let args: Vec<String> = editor
+            .split_whitespace()
+            .skip(1)
+            .map(|a| a.replace("{file}", &host).replace("{line}", &t.line.unwrap_or(1).to_string()).replace("{col}", &t.col.unwrap_or(1).to_string()))
+            .collect();
+        return background(std::process::Command::new(program).args(args)).spawn().map(drop);
+    }
+    if let Some(code) = vscode() {
+        let mut cmd = std::process::Command::new(code);
+        match &t.distro {
+            // WSL files open in VS Code's WSL mode, with the Linux path.
+            Some(distro) if cfg!(windows) => cmd.args(["--remote", &format!("wsl+{distro}"), "--goto", &t.with_position(&t.shell_path)]),
+            _ => cmd.args(["--goto", &t.with_position(&host)]),
+        };
+        return background(&mut cmd).spawn().map(drop);
+    }
+    open_path(&host)
+}
+
+/// Open a file or folder with whatever the system uses for it.
+fn open_path(path: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut cmd = std::process::Command::new("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(path).spawn().map(drop)
+}
+
 fn open_url(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
@@ -2328,6 +2632,9 @@ impl ApplicationHandler<UserEvent> for App {
             last_tab_click: None,
             tab_drag: None,
             theme_preview: None,
+            link_since: Instant::now(),
+            file_cache: None,
+            context: None,
             menu: None,
             search: None,
             agents: None,
@@ -2423,7 +2730,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(mods) => {
                 if let Some(state) = self.state.as_mut() {
                     state.modifiers = mods.state();
-                    Self::update_link(state);
+                    Self::update_link(state, self.config.links.file_paths);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => self.handle_key(event_loop, event),

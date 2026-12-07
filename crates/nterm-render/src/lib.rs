@@ -15,7 +15,7 @@ use winit::window::Window;
 pub use atlas::{ATLAS_SIZE, CellMetrics};
 pub use palette::{Palette, Rgba};
 pub use intro::INTRO_SECONDS;
-pub use view::{AgentSessionView, AgentsView, CLAUDE_COLOR, ClaudeMark, CommandItem, CommandsView, CursorView, Hit, HistoryRow, Layout, MenuView, PaneView, Rect, SearchView, Segment, StatusView, TabView, TitleBarRects, Ui};
+pub use view::{AgentSessionView, AgentsView, CLAUDE_COLOR, ClaudeMark, CommandItem, CommandsView, ContextMenuView, CursorView, Hit, HistoryRow, Layout, MenuView, PaneView, Rect, SearchView, Segment, StatusView, TabView, TitleBarRects, TooltipView, Ui};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]

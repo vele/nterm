@@ -37,6 +37,11 @@ pub enum Action {
     ReplayIntro,
     /// Switch to a built-in theme (previewed while selected).
     SetTheme(String),
+    OpenUrl(String),
+    OpenFile(crate::links::FileTarget),
+    CopyText(String),
+    /// Paste this text (after the multi-line warning).
+    PasteText(String),
 }
 
 #[derive(Debug, Clone)]

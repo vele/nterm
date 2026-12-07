@@ -179,6 +179,19 @@ impl Layout {
     }
 
     /// Menu panel and its rows.
+    /// A right-click menu's frame and rows, opening at (x, y) and kept inside the window.
+    pub fn context_menu_rects(&self, x: f32, y: f32, n: usize) -> (Rect, Vec<Rect>) {
+        let s = self.scale;
+        let row_h = (self.cell_h * 1.75).round();
+        let pad = (5.0 * s).round();
+        let w = (self.cell_w * 34.0).max(220.0 * s).round();
+        let h = row_h * n as f32 + 2.0 * pad;
+        let x = x.min(self.width - w - 4.0 * s).max(4.0 * s).round();
+        let y = if y + h > self.height - 4.0 * s { (y - h).max(4.0 * s) } else { y }.round();
+        let rows = (0..n).map(|i| Rect { x: x + pad, y: y + pad + row_h * i as f32, w: w - 2.0 * pad, h: row_h }).collect();
+        (Rect { x, y, w, h }, rows)
+    }
+
     pub fn menu_rects(&self, n: usize) -> (Rect, Vec<Rect>) {
         let s = self.scale;
         let row_h = (34.0 * s).max(self.cell_h * 1.6).round();
@@ -323,6 +336,23 @@ pub struct PaneView<'a, T: EventListener> {
     pub focused: bool,
 }
 
+/// A hover preview: where a link goes, near the mouse.
+pub struct TooltipView {
+    /// The hovered text's cell box, which the tooltip sits just above (or below).
+    pub anchor: Rect,
+    pub text: String,
+    pub hint: String,
+}
+
+/// A right-click menu at a point.
+pub struct ContextMenuView {
+    pub x: f32,
+    pub y: f32,
+    /// Label, shortcut hint, and whether it can be picked.
+    pub items: Vec<(String, String, bool)>,
+    pub selected: Option<usize>,
+}
+
 pub struct Ui<'a, T: EventListener> {
     pub tabs: Vec<TabView<'a>>,
     pub active: usize,
@@ -342,6 +372,8 @@ pub struct Ui<'a, T: EventListener> {
     pub menu: Option<MenuView<'a>>,
     pub search: Option<SearchView<'a>>,
     pub agents: Option<AgentsView>,
+    pub tooltip: Option<TooltipView>,
+    pub context_menu: Option<ContextMenuView>,
     pub maximized: bool,
     pub focused: bool,
     /// Seconds since start, for animations.
@@ -502,6 +534,12 @@ pub(crate) fn paint<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCach
     }
     if let Some(commands) = &ui.commands {
         paint_commands(layers, cache, palette, layout, commands, ui.time);
+    }
+    if let Some(tip) = &ui.tooltip {
+        paint_tooltip(layers, cache, palette, layout, tip);
+    }
+    if let Some(menu) = &ui.context_menu {
+        paint_context_menu(layers, cache, palette, layout, menu);
     }
     if let Some((msg, alpha)) = ui.toast {
         paint_toast(layers, cache, palette, layout, msg, alpha);
@@ -1246,6 +1284,57 @@ fn paint_commands(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette
             glyph(&mut layers.overlay_fg, cache, x + ci as f32 * cw, ty, GlyphKey { c, bold: hit, italic: false }, color);
         }
         text(&mut layers.overlay_fg, cache, r.x + r.w - pad - hw, ty, &item.hint, mix(panel, fg, 0.38), false, hw + 1.0);
+    }
+}
+
+fn paint_tooltip(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, tip: &TooltipView) {
+    let s = layout.scale;
+    let fg = palette.foreground;
+    let panel = mix(palette.chrome, fg, 0.08);
+    let pad = (10.0 * s).round();
+    let gap = (8.0 * s).round();
+    let max_w = (layout.width - 24.0 * s).max(100.0);
+    let tw = text_width(cache, &tip.text);
+    let hw = text_width(cache, &tip.hint);
+    let w = (tw.max(hw) + 2.0 * pad).min(max_w).round();
+    let line = layout.cell_h;
+    let h = (line * if tip.hint.is_empty() { 1.0 } else { 2.0 } + 2.0 * (6.0 * s)).round();
+    // Above the link if it fits, otherwise below it.
+    let above = tip.anchor.y - gap - h;
+    let y = if above >= layout.tab_bar.h { above } else { tip.anchor.y + tip.anchor.h + gap };
+    let x = tip.anchor.x.min(layout.width - w - 12.0 * s).max(12.0 * s);
+    let r = Rect { x: x.round(), y: y.round(), w, h };
+    let radius = (8.0 * s).round();
+    glow(&mut layers.overlay_bg, r.inset(-10.0 * s, -10.0 * s), [0.0, 0.0, 0.0, 0.30], 10.0 * s);
+    rrect(&mut layers.overlay_bg, r.inset(-1.0, -1.0), mix(panel, fg, 0.16), radius + 1.0);
+    rrect(&mut layers.overlay_bg, r, panel, radius);
+    let top = r.y + (6.0 * s).round();
+    text(&mut layers.overlay_fg, cache, r.x + pad, top, &tip.text, fg, false, r.w - 2.0 * pad);
+    if !tip.hint.is_empty() {
+        text(&mut layers.overlay_fg, cache, r.x + pad, top + line, &tip.hint, mix(panel, fg, 0.5), false, r.w - 2.0 * pad);
+    }
+}
+
+fn paint_context_menu(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, menu: &ContextMenuView) {
+    let s = layout.scale;
+    let (frame, rows) = layout.context_menu_rects(menu.x, menu.y, menu.items.len());
+    let fg = palette.foreground;
+    let panel = mix(palette.chrome, fg, 0.07);
+    let radius = (10.0 * s).round();
+    glow(&mut layers.overlay_bg, frame.inset(-12.0 * s, -12.0 * s), [0.0, 0.0, 0.0, 0.35], 12.0 * s);
+    rrect(&mut layers.overlay_bg, frame.inset(-1.0, -1.0), mix(panel, fg, 0.14), radius + 1.0);
+    rrect(&mut layers.overlay_bg, frame, panel, radius);
+    let pad = (12.0 * s).round();
+    for (i, ((label, hint, enabled), r)) in menu.items.iter().zip(&rows).enumerate() {
+        let selected = menu.selected == Some(i) && *enabled;
+        if selected {
+            rrect(&mut layers.overlay_bg, *r, mix(panel, palette.accent, 0.22), (7.0 * s).round());
+        }
+        let ty = text_y(*r, layout.cell_h);
+        let color = if !*enabled { mix(panel, fg, 0.35) } else if selected { fg } else { mix(panel, fg, 0.85) };
+        let hw = text_width(cache, hint);
+        text(&mut layers.overlay_fg, cache, r.x + pad, ty, label, color, false, r.w - 3.0 * pad - hw);
+        text(&mut layers.overlay_fg, cache, r.x + r.w - pad - hw, ty, hint, mix(panel, fg, 0.4), false, hw + 1.0);
     }
 }
 
