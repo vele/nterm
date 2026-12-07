@@ -37,6 +37,7 @@ pub enum Action {
     ReplayIntro,
     /// Switch to a built-in theme (previewed while selected).
     SetTheme(String),
+    CopyLastOutput,
     OpenUrl(String),
     OpenFile(crate::links::FileTarget),
     CopyText(String),
@@ -79,6 +80,9 @@ pub fn actions() -> Vec<Command> {
         Command::new("Copy selection", "Ctrl+C", Copy),
         Command::new("Paste", "Ctrl+V", Paste),
         Command::new("Select all", "", SelectAll),
+        Command::new("Copy last command's output", "", CopyLastOutput),
+        Command::new("Copy shell integration for bash (paste at the end of ~/.bashrc)", "", CopyText(crate::marks::BASH.into())),
+        Command::new("Copy shell integration for zsh (paste at the end of ~/.zshrc)", "", CopyText(crate::marks::ZSH.into())),
         Command::new("Zoom in", "Ctrl+=", ZoomIn),
         Command::new("Zoom out", "Ctrl+-", ZoomOut),
         Command::new("Reset zoom", "Ctrl+0", ZoomReset),

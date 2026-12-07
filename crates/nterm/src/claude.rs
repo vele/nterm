@@ -328,8 +328,8 @@ mod tests {
         let mut signals = nterm_term::Signals::default();
         // Split at an awkward place, as PTY reads do.
         let (a, b) = bytes.split_at(bytes.len() / 2 + 7);
-        scanner.feed(a, &mut signals);
-        scanner.feed(b, &mut signals);
+        scanner.feed(a, &mut signals, &mut Vec::new());
+        scanner.feed(b, &mut signals, &mut Vec::new());
         assert_eq!(signals.claude.len(), 3);
 
         let mut session = None;

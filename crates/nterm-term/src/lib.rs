@@ -18,7 +18,7 @@ use nterm_config::Profile;
 use parking_lot::Mutex;
 
 pub use alacritty_terminal;
-pub use osc::{Progress, Signals};
+pub use osc::{PROMPT_URI, Progress, Signals};
 
 pub type PaneId = u64;
 

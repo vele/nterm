@@ -1282,6 +1282,28 @@ impl App {
                 self.toast("Installing Claude Code hooks…");
             }
             Action::ReplayIntro => state.intro = Some(Instant::now()),
+            Action::CopyLastOutput => {
+                let text = state.tabs.get(state.active).and_then(|t| {
+                    let pane = t.pane();
+                    let term = pane.term.lock();
+                    let signals = pane.signals.lock();
+                    if signals.prompts == 0 {
+                        return Some(Err("This shell doesn't mark its prompts: see \"shell integration\" in the palette"));
+                    }
+                    crate::marks::last_output(&term, &signals).map(Ok)
+                });
+                match text {
+                    Some(Ok(text)) => {
+                        let n = text.lines().count();
+                        if let Some(cb) = state.clipboard.as_mut() {
+                            let _ = cb.set_text(text);
+                        }
+                        self.toast(format!("Copied {n} line{} of output", if n == 1 { "" } else { "s" }));
+                    }
+                    Some(Err(msg)) => self.toast(msg),
+                    None => self.toast("The last command printed nothing"),
+                }
+            }
             Action::OpenUrl(url) => open_url(&url),
             Action::OpenFile(target) => self.open_file(&target),
             Action::CopyText(text) => {
@@ -1465,14 +1487,20 @@ impl App {
                 }
                 // Scrollback, Windows Terminal style.
                 (_, Key::Named(k @ (NamedKey::Home | NamedKey::End | NamedKey::ArrowUp | NamedKey::ArrowDown))) => {
-                    let scroll = match k {
-                        NamedKey::Home => Scroll::Top,
-                        NamedKey::End => Scroll::Bottom,
-                        NamedKey::ArrowUp => Scroll::Delta(1),
-                        _ => Scroll::Delta(-1),
-                    };
                     if let Some(t) = state.tabs.get(state.active) {
-                        t.pane().scroll(scroll);
+                        let pane = t.pane();
+                        let mut term = pane.term.lock();
+                        // With shell integration, ↑/↓ go from prompt to prompt.
+                        let marked = pane.signals.lock().prompts > 0 && !term.mode().contains(TermMode::ALT_SCREEN);
+                        let scroll = match k {
+                            NamedKey::Home => Scroll::Top,
+                            NamedKey::End => Scroll::Bottom,
+                            NamedKey::ArrowUp if marked => crate::marks::jump(&term, true).unwrap_or(Scroll::Delta(0)),
+                            NamedKey::ArrowDown if marked => crate::marks::jump(&term, false).unwrap_or(Scroll::Delta(0)),
+                            NamedKey::ArrowUp => Scroll::Delta(1),
+                            _ => Scroll::Delta(-1),
+                        };
+                        term.scroll_display(scroll);
                     }
                     state.window.request_redraw();
                     return;
@@ -2004,10 +2032,12 @@ impl App {
             }
         }
         let split = state.tabs.get(state.active).is_some_and(|t| t.slots.len() > 1);
+        let marked = state.tabs.get(state.active).is_some_and(|t| t.pane().signals.lock().prompts > 0);
         items.extend([
             ("Copy".to_string(), "Ctrl+C".to_string(), has_selection.then_some(Action::Copy)),
             ("Paste".into(), "Ctrl+V".into(), has_text.then_some(Action::Paste)),
             ("Select all".into(), String::new(), Some(Action::SelectAll)),
+            ("Copy last command's output".into(), String::new(), marked.then_some(Action::CopyLastOutput)),
             ("Search…".into(), "Ctrl+Shift+F".into(), Some(Action::Search)),
             ("Split right".into(), "Alt+Shift+=".into(), Some(Action::SplitRight)),
             ("Split down".into(), "Alt+Shift+-".into(), Some(Action::SplitDown)),
@@ -2338,7 +2368,11 @@ impl App {
             panes: geoms
                 .iter()
                 .zip(&guards)
-                .map(|(g, t)| PaneView { term: t, grid: g.grid, lines: g.lines, focused: g.slot == focus })
+                .map(|(g, t)| {
+                    let signals = state.tabs[state.active].slots[g.slot].pane.signals.lock();
+                    let marks = crate::marks::visible(t, &signals, g.lines);
+                    PaneView { term: t, grid: g.grid, lines: g.lines, focused: g.slot == focus, marks }
+                })
                 .collect(),
             dividers: dividers.iter().map(|d| d.rect).collect(),
             cursor: CursorView { visible: true, alpha: cursor_alpha, glide },

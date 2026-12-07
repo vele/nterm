@@ -108,7 +108,7 @@ fn ui<'a>(r: &Renderer, scene: Scene<'a>) -> Ui<'a, VoidListener> {
         tabs: tabs(scene.claude),
         active: 0,
         hover: None,
-        panes: vec![PaneView { term: scene.term, grid: r.layout().grid, lines: r.layout().lines, focused: true }],
+        panes: vec![PaneView { term: scene.term, grid: r.layout().grid, lines: r.layout().lines, focused: true, marks: Vec::new() }],
         dividers: Vec::new(),
         cursor: CursorView::default(),
         link: scene.link,
@@ -198,7 +198,7 @@ fn render_themes(dir: &Path) -> Result<()> {
             ],
             active: 0,
             hover: None,
-            panes: vec![PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true }],
+            panes: vec![PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new() }],
             dividers: Vec::new(),
             cursor: CursorView::default(),
             link: None,
@@ -382,7 +382,9 @@ pub fn run(dir: &Path) -> Result<()> {
             })
             .collect();
         let mut scene = ui(&r, base(0.3));
-        scene.panes = terms.iter().map(|(t, grid, lines, focused)| PaneView { term: t, grid: *grid, lines: *lines, focused: *focused }).collect();
+        // The git pane's finished command gets its ✓ mark in the gutter.
+        let marks = |i: usize| if i == 2 { vec![(0, 0)] } else { Vec::new() };
+        scene.panes = terms.iter().enumerate().map(|(i, (t, grid, lines, focused))| PaneView { term: t, grid: *grid, lines: *lines, focused: *focused, marks: marks(i) }).collect();
         scene.dividers = dividers.iter().map(|d| d.rect).collect();
         save(dir, "panes.png", &r.render_to_rgba(&scene)?)?;
     }

@@ -113,7 +113,8 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Rest the mouse on a link | Preview where it goes |
 | Drop a file on the window | Type its path, quoted, in the shell's own syntax (`/mnt/c/…` in WSL) |
 | Shift+PageUp / PageDown, mouse wheel | Scroll |
-| Ctrl+Shift+↑ / ↓, Ctrl+Shift+Home / End | Scroll a line, or to the top / bottom |
+| Ctrl+Shift+↑ / ↓ | Jump to the previous / next prompt (with shell integration), else scroll a line |
+| Ctrl+Shift+Home / End | Scroll to the top / bottom |
 | Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel | Zoom |
 | F11 | Full screen |
 
@@ -130,6 +131,19 @@ right-click (copy the selection, else paste) instead of the menu.
 File paths become links only when the file exists, looked up from the tab's directory
 (`a/` and `b/` from `git diff` are understood). Without VS Code they open in the default
 app; set `editor` under `[links]` to use another, e.g. `"subl {file}:{line}:{col}"`.
+
+### Shell integration
+
+When the shell marks its prompts (`OSC 133`), nterm knows where each command starts and
+how it ended:
+- A green or red bar beside each finished command's prompt shows whether it succeeded.
+- Ctrl+Shift+↑ / ↓ jump from prompt to prompt through the scrollback.
+- "Copy last command's output" (palette or right-click) copies just that output.
+
+PowerShell tabs do this out of the box. For bash or zsh (in WSL too), pick "Copy shell
+integration for bash" (or zsh) in the palette and paste it at the end of `~/.bashrc` (or
+`~/.zshrc`). It only runs inside nterm, keeps `$?` for your own prompt (starship and
+friends still see failures), and doesn't change how the prompt looks.
 
 ### Search and history
 

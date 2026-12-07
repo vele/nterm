@@ -16,23 +16,40 @@ pub struct TeePty<P> {
     scanner: OscScanner,
     signals: Arc<Mutex<Signals>>,
     history: Option<HistoryWriter>,
+    /// Scanner output that didn't fit in the caller's buffer yet.
+    pending: Vec<u8>,
+    scratch: Vec<u8>,
 }
 
 impl<P> TeePty<P> {
     pub fn new(inner: P, signals: Arc<Mutex<Signals>>, history: Option<HistoryWriter>) -> Self {
-        Self { inner, scanner: OscScanner::default(), signals, history }
+        Self { inner, scanner: OscScanner::default(), signals, history, pending: Vec::new(), scratch: Vec::new() }
     }
 }
 
 impl<P: EventedReadWrite> Read for TeePty<P> {
+    /// Reads from the PTY and hands on the scanner's output: the same bytes, except
+    /// for shell-integration marks, which can make it a little longer or shorter. A
+    /// read that yields nothing yet (a mark split across reads) returns 0, which
+    /// alacritty treats as "nothing more for now", not end of file.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.reader().read(buf)?;
-        if n > 0 {
-            self.scanner.feed(&buf[..n], &mut self.signals.lock());
+        if self.pending.is_empty() {
+            // Leave room for marks to grow the output.
+            let limit = (buf.len() / 2).max(1);
+            let n = self.inner.reader().read(&mut buf[..limit])?;
+            if n == 0 {
+                return Ok(0);
+            }
             if let Some(h) = self.history.as_mut() {
                 h.feed(&buf[..n]);
             }
+            self.scratch.clear();
+            self.scanner.feed(&buf[..n], &mut self.signals.lock(), &mut self.scratch);
+            std::mem::swap(&mut self.pending, &mut self.scratch);
         }
+        let n = self.pending.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
         Ok(n)
     }
 }

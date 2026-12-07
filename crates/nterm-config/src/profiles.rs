@@ -13,9 +13,10 @@ fn profile(name: &str, command: impl Into<String>, args: &[&str], kind: ProfileK
 }
 
 /// Wraps whatever prompt PowerShell ends up with (the user's profile, oh-my-posh…)
-/// so it also reports the current directory to nterm (OSC 9;9), which drives the
-/// git status. Runs after the profile, via -NoExit.
-pub const POWERSHELL_PROMPT_HOOK: &str = r#"if (-not $global:__nterm) { $global:__nterm = $function:prompt; function global:prompt { $p = $executionContext.SessionState.Path.CurrentLocation; $o = & $global:__nterm; if ($p.Provider.Name -eq 'FileSystem') { "$([char]27)]9;9;`"$($p.ProviderPath)`"$([char]27)\$o" } else { $o } } }"#;
+/// so it also reports the current directory to nterm (OSC 9;9, which drives the
+/// git status) and marks each prompt and the last command's exit code (OSC 133),
+/// handing `$?` on to the wrapped prompt. Runs after the profile, via -NoExit.
+pub const POWERSHELL_PROMPT_HOOK: &str = r#"if (-not $global:__nterm) { $global:__nterm = $function:prompt; $global:__nterm_h = $null; function global:prompt { $ok = $?; $code = $global:LASTEXITCODE; $e = [char]27; $b = [char]7; $h = (Get-History -Count 1).Id; $d = ''; if ($null -ne $global:__nterm_h -and $h -ne $global:__nterm_h) { $d = if ($ok) { ';0' } elseif ($code -and $code -ne $global:__nterm_c) { ";$code" } else { ';1' } }; $global:__nterm_c = $code; $global:__nterm_h = if ($null -eq $h) { 0 } else { $h }; $p = $executionContext.SessionState.Path.CurrentLocation; $cwd = if ($p.Provider.Name -eq 'FileSystem') { "$e]9;9;`"$($p.ProviderPath)`"$e\" } else { '' }; if (-not $ok) { Write-Error '' -ErrorAction Ignore }; $o = & $global:__nterm; "$e]133;D$d$b$e]133;A$b$cwd$o$e]133;B$b" } }"#;
 
 /// A PowerShell profile with the prompt hook, passed as -EncodedCommand (base64
 /// of UTF-16LE) so no quoting can break it.

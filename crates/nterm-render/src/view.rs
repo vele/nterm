@@ -334,6 +334,9 @@ pub struct PaneView<'a, T: EventListener> {
     pub lines: usize,
     /// Has the keyboard (the cursor, link and search belong to this one).
     pub focused: bool,
+    /// Finished commands' prompts on screen: (screen line, exit code), drawn in the
+    /// gutter left of the text.
+    pub marks: Vec<(usize, i32)>,
 }
 
 /// A hover preview: where a link goes, near the mouse.
@@ -506,6 +509,15 @@ pub(crate) fn paint<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCach
         };
         let area = GridArea { origin: pane.grid, lines: pane.lines };
         paint_grid(layers, cache, palette, layout, area, pane.term, cursor, ui.focused && pane.focused, link, search);
+        // A slim green or red bar beside each finished command's prompt.
+        let s = layout.scale;
+        let w = (2.0 * s).round().max(2.0);
+        for &(line, code) in &pane.marks {
+            let color = if code == 0 { with_alpha(palette.colors[2], 0.75) } else { palette.colors[1] };
+            let y = pane.grid.y + line as f32 * layout.cell_h;
+            let r = Rect { x: (pane.grid.x - (6.0 * s).round()).max(0.0), y: (y + layout.cell_h * 0.15).round(), w, h: (layout.cell_h * 0.7).round() };
+            rrect(&mut layers.chrome_bg, r, color, w / 2.0);
+        }
         // The panes you aren't typing in recede a little.
         if split && !pane.focused {
             let bg = palette.resolve(Color::Named(NamedColor::Background), pane.term.colors());

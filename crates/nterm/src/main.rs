@@ -10,6 +10,7 @@ mod panes;
 mod input;
 mod search;
 mod session;
+mod marks;
 
 use anyhow::Result;
 use winit::event_loop::EventLoop;

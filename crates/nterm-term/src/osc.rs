@@ -4,7 +4,16 @@
 //!   Ghostty, and tools like winget and Claude Code emit it).
 //! - `OSC 7;file://host/path` — the shell's current directory, for "new tab here".
 //!
-//! The scanner sees raw PTY bytes before the parser does and never changes them.
+//! - `OSC 133;A/B/C/D` — shell integration marks (prompt start, prompt end, command
+//!   start, command finished with its exit code).
+//!
+//! The scanner sees raw PTY bytes before the parser does. It passes everything through
+//! unchanged except `OSC 133`, which alacritty ignores: a prompt's start becomes an
+//! `OSC 8` hyperlink to `nterm:prompt/<n>` that ends with the prompt, so the grid
+//! itself remembers which cells are prompts, through scrolling and reflow. Exit codes
+//! are kept here, by prompt number.
+
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
@@ -24,7 +33,24 @@ pub struct Signals {
     /// Claude Code writes these on behalf of nterm's hooks (see the nterm-claude crate).
     /// The app drains this; it's capped so a pane nobody looks at can't grow it forever.
     pub claude: Vec<String>,
+    /// Prompts marked by shell integration so far (0: the shell doesn't mark them).
+    pub prompts: u64,
+    /// Exit codes of finished commands, by the number of the prompt they were typed at.
+    pub exits: VecDeque<(u64, i32)>,
 }
+
+impl Signals {
+    pub fn exit_code(&self, prompt: u64) -> Option<i32> {
+        self.exits.iter().rev().find(|(p, _)| *p == prompt).map(|(_, c)| *c)
+    }
+}
+
+/// The URI prefix of the hyperlinks that mark prompts.
+pub const PROMPT_URI: &str = "nterm:prompt/";
+const CLOSE_LINK: &[u8] = b"\x1b]8;;\x1b\\";
+const MAX_EXITS: usize = 4096;
+/// An `OSC 133` is short; anything longer is passed through untouched.
+const MAX_HELD: usize = 256;
 
 const MAX_OSC: usize = 1024;
 /// Claude Code hook events carry JSON; it refuses sequences longer than this anyway.
@@ -44,42 +70,166 @@ enum State {
 pub struct OscScanner {
     state: State,
     buf: Vec<u8>,
+    /// Raw bytes of a sequence that might be an `OSC 133`, held back until it's known.
+    held: Vec<u8>,
+    /// Whether the current sequence's bytes are being held (rather than passed on).
+    holding: bool,
+    /// A prompt-mark hyperlink is open.
+    prompt_open: bool,
+    /// The shell marks where its prompts end (`133;B`); without that, a mark ends at
+    /// the end of the line.
+    seen_b: bool,
 }
 
 impl OscScanner {
-    /// Feed bytes; returns true if `signals` changed.
-    pub fn feed(&mut self, bytes: &[u8], signals: &mut Signals) -> bool {
+    /// Feed bytes, appending what the terminal should parse to `out` (the same bytes,
+    /// with `OSC 133` turned into prompt marks). Returns true if `signals` changed.
+    pub fn feed(&mut self, bytes: &[u8], signals: &mut Signals, out: &mut Vec<u8>) -> bool {
         let mut changed = false;
         for &b in bytes {
             self.state = match (std::mem::take(&mut self.state), b) {
-                (State::Ground, 0x1b) => State::Esc,
-                (State::Ground, 0x9d) => self.start(), // 8-bit OSC
-                (State::Ground, _) => State::Ground,
-                (State::Esc, b']') => self.start(),
-                (State::Esc, 0x1b) => State::Esc,
-                (State::Esc, _) => State::Ground,
-                (State::Osc, 0x07) | (State::Osc, 0x9c) => {
-                    changed |= self.finish(signals);
+                (State::Ground, 0x1b) => {
+                    self.hold_start(b);
+                    State::Esc
+                }
+                (State::Ground, b'\n') if self.prompt_open && !self.seen_b => {
+                    out.extend_from_slice(CLOSE_LINK);
+                    self.prompt_open = false;
+                    out.push(b);
                     State::Ground
                 }
-                (State::Osc, 0x1b) => State::OscEsc,
+                (State::Ground, b) => {
+                    out.push(b);
+                    State::Ground
+                }
+                (State::Esc, b']') => {
+                    self.held.push(b);
+                    self.start()
+                }
+                (State::Esc, 0x1b) => {
+                    out.append(&mut self.held);
+                    self.hold_start(b);
+                    State::Esc
+                }
+                (State::Esc, b) => {
+                    out.append(&mut self.held);
+                    self.holding = false;
+                    out.push(b);
+                    State::Ground
+                }
+                // Only BEL and ESC \ end an OSC: 8-bit C1 bytes (0x9c, 0x9d) also occur
+                // inside UTF-8 characters such as ✓ and ❯.
+                (State::Osc, 0x07) => {
+                    changed |= self.terminate(b, signals, out);
+                    State::Ground
+                }
+                (State::Osc, 0x1b) => {
+                    self.pass(b, out);
+                    State::OscEsc
+                }
                 (State::Osc, b) => {
+                    self.pass(b, out);
                     let cap = if self.buf.starts_with(b"777;") { MAX_OSC_777 + 16 } else { MAX_OSC };
                     if self.buf.len() < cap {
                         self.buf.push(b);
                     }
+                    // Only an OSC 133 is held back; stop holding as soon as it isn't one.
+                    if self.holding && ((self.buf.len() >= 4 && !self.buf.starts_with(b"133;")) || self.held.len() > MAX_HELD) {
+                        out.append(&mut self.held);
+                        self.holding = false;
+                    }
                     State::Osc
                 }
                 (State::OscEsc, b'\\') => {
-                    changed |= self.finish(signals);
+                    changed |= self.terminate(b, signals, out);
                     State::Ground
                 }
-                // ESC inside an OSC that isn't ST aborts it; treat this ESC as a new start.
-                (State::OscEsc, b']') => self.start(),
-                (State::OscEsc, _) => State::Ground,
+                // ESC inside an OSC that isn't ST aborts it; this ESC starts the next one.
+                (State::OscEsc, b']') => {
+                    if self.holding {
+                        let esc = self.held.pop();
+                        out.append(&mut self.held);
+                        self.held.extend(esc);
+                        self.held.push(b);
+                    } else {
+                        out.push(b);
+                    }
+                    self.start()
+                }
+                (State::OscEsc, b) => {
+                    out.append(&mut self.held);
+                    self.holding = false;
+                    out.push(b);
+                    State::Ground
+                }
             };
         }
         changed
+    }
+
+    fn hold_start(&mut self, b: u8) {
+        self.held.clear();
+        self.held.push(b);
+        self.holding = true;
+    }
+
+    fn pass(&mut self, b: u8, out: &mut Vec<u8>) {
+        if self.holding {
+            self.held.push(b);
+        } else {
+            out.push(b);
+        }
+    }
+
+    /// The sequence ended with `b` (BEL, or the `\` of ESC \).
+    fn terminate(&mut self, b: u8, signals: &mut Signals, out: &mut Vec<u8>) -> bool {
+        let (changed, replacement) = match self.prompt_mark(signals) {
+            Some(r) => (true, Some(r)),
+            None => (self.finish(signals), None),
+        };
+        match (self.holding, replacement) {
+            (true, Some(r)) => {
+                self.held.clear();
+                out.extend_from_slice(&r);
+            }
+            (true, None) => {
+                out.append(&mut self.held);
+                out.push(b);
+            }
+            (false, _) => out.push(b),
+        }
+        self.holding = false;
+        changed
+    }
+
+    /// For an `OSC 133`, what to give the terminal instead (possibly nothing).
+    fn prompt_mark(&mut self, signals: &mut Signals) -> Option<Vec<u8>> {
+        let rest = self.buf.strip_prefix(b"133;")?;
+        let mut out = Vec::new();
+        if self.prompt_open {
+            out.extend_from_slice(CLOSE_LINK);
+            self.prompt_open = false;
+        }
+        match rest.first() {
+            Some(b'A') => {
+                signals.prompts += 1;
+                let n = signals.prompts;
+                out.extend_from_slice(format!("\x1b]8;id=nterm{n};{PROMPT_URI}{n}\x1b\\").as_bytes());
+                self.prompt_open = true;
+            }
+            Some(b'B') => self.seen_b = true,
+            Some(b'D') if signals.prompts > 0 => {
+                let code = std::str::from_utf8(&rest[1..]).ok().and_then(|r| r.trim_start_matches(';').split(';').next()?.trim().parse::<i32>().ok());
+                if let Some(code) = code {
+                    if signals.exits.len() >= MAX_EXITS {
+                        signals.exits.pop_front();
+                    }
+                    signals.exits.push_back((signals.prompts, code));
+                }
+            }
+            _ => {}
+        }
+        Some(out)
     }
 
     fn start(&mut self) -> State {
@@ -165,12 +315,56 @@ mod tests {
     use super::*;
 
     fn scan(chunks: &[&[u8]]) -> Signals {
+        scan_out(chunks).0
+    }
+
+    fn scan_out(chunks: &[&[u8]]) -> (Signals, Vec<u8>) {
         let mut s = OscScanner::default();
         let mut sig = Signals::default();
+        let mut out = Vec::new();
         for c in chunks {
-            s.feed(c, &mut sig);
+            s.feed(c, &mut sig, &mut out);
         }
-        sig
+        (sig, out)
+    }
+
+    #[test]
+    fn passes_everything_else_through() {
+        let input: &[u8] = b"plain \x1b[1mbold\x1b[0m \x1b]0;title\x07 \x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ \x1b]9;4;1;5\x07 \x1b\x1b[A \xe2\x9d\xaf \xe2\x9c\x93 end";
+        for split in 0..input.len() {
+            let (a, b) = input.split_at(split);
+            assert_eq!(scan_out(&[a, b]).1, input, "split at {split}");
+        }
+        let long = format!("\x1b]52;c;{}\x07", "QUJD".repeat(1000));
+        assert_eq!(scan_out(&[long.as_bytes()]).1, long.as_bytes());
+    }
+
+    #[test]
+    fn utf8_is_never_held_back() {
+        // ❯ and ✓ contain the bytes of 8-bit OSC / ST; the prompt must show right away.
+        let (_, out) = scan_out(&["~/src ❯ ".as_bytes()]);
+        assert_eq!(out, "~/src ❯ ".as_bytes());
+        assert_eq!(scan(&["\x1b]0;✓ done\x07".as_bytes(), b"\x1b]9;4;1;5\x07"]).progress, Some(Progress::Normal(5)));
+    }
+
+    #[test]
+    fn prompt_marks() {
+        let input: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;2\x07\x1b]133;A\x1b\\$ \x1b]133;B\x07";
+        let want = "\x1b]8;id=nterm1;nterm:prompt/1\x1b\\$ \x1b]8;;\x1b\\ls\r\nout\r\n\x1b]8;id=nterm2;nterm:prompt/2\x1b\\$ \x1b]8;;\x1b\\";
+        for split in 0..input.len() {
+            let (a, b) = input.split_at(split);
+            let (sig, out) = scan_out(&[a, b]);
+            assert_eq!(String::from_utf8_lossy(&out), want, "split at {split}");
+            assert_eq!((sig.prompts, sig.exit_code(1), sig.exit_code(2)), (2, Some(2), None));
+        }
+    }
+
+    #[test]
+    fn prompt_marks_without_b_end_with_the_line() {
+        let (sig, out) = scan_out(&[b"\x1b]133;D;0\x07\x1b]133;A\x07me@box:~$ ls\r\nfile\r\n"]);
+        assert_eq!(String::from_utf8_lossy(&out), "\x1b]8;id=nterm1;nterm:prompt/1\x1b\\me@box:~$ ls\r\x1b]8;;\x1b\\\nfile\r\n");
+        // The first D has no prompt before it to belong to.
+        assert_eq!((sig.prompts, sig.exits.len()), (1, 0));
     }
 
     #[test]
