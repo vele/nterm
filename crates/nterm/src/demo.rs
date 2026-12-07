@@ -120,6 +120,7 @@ fn ui<'a>(r: &Renderer, scene: Scene<'a>) -> Ui<'a, VoidListener> {
         search: scene.search,
         agents: scene.agents,
         theme_builder: None,
+        side_panel: None,
         tooltip: None,
         context_menu: None,
         maximized: false,
@@ -229,6 +230,7 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
         search: None,
         agents: None,
         theme_builder: None,
+        side_panel: None,
         tooltip: None,
         context_menu: None,
         maximized: false,
@@ -310,14 +312,135 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
     ui.status.right.push(Segment::Badge { text: "◐ nterm".into(), color: p.accent });
     ui.theme_builder = Some(tb.view(visible, "nterm"));
     save(dir, "themebuilder.png", &r.render_to_rgba(&ui)?)?;
+    drop(ui);
     r.set_theme(&nterm_config::Theme::default());
+    render_side_panels(dir, r, &frame_term(l.cols, l.lines))?;
+    Ok(())
+}
+
+fn frame_term(cols: usize, lines: usize) -> Term<VoidListener> {
+    term_with(QUICK, cols, lines)
+}
+
+/// The side panel: Claude sessions with agents and usage, then git.
+fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -> Result<()> {
+    use nterm_claude::{ClaudeSession, Status, Subagent, ToolActivity};
+    use std::time::{Duration, SystemTime};
+    let now = SystemTime::now();
+    let ago = |s: u64| now - Duration::from_secs(s);
+    r.set_side_panel(52);
+    let l = r.layout();
+    let p = r.palette().clone();
+
+    let mut a = ClaudeSession::new(ago(3 * 3600));
+    a.title = Some("Rust terminal emulator for Windows".into());
+    a.status = Status::Working;
+    a.status_since = ago(95);
+    a.model = Some("Opus 5.5".into());
+    a.total_cost_usd = Some(4.12);
+    a.context_percent = Some(37.0);
+    a.permission_mode = Some("bypassPermissions".into());
+    a.last_prompt = Some("add a side panel for agents and git".into());
+    a.running_tools = vec![ToolActivity { name: "Bash".into(), description: "Bash: cargo test --workspace".into(), tool_use_id: None, started_at: ago(12) }];
+    let sub = |kind: &str, desc: &str, started: u64, finished: Option<u64>, bg: bool, act: Option<&str>| Subagent {
+        agent_id: None,
+        tool_use_id: None,
+        description: Some(desc.into()),
+        subagent_type: Some(kind.into()),
+        started_at: ago(started),
+        finished: finished.is_some(),
+        finished_at: finished.map(ago),
+        background: bg,
+        activity: act.map(String::from),
+        updated_at: ago(5),
+    };
+    a.subagents = vec![
+        sub("general-purpose", "Persist phase B window values", 1900, None, true, Some("Bash: kubectl get pods")),
+        sub("Explore", "Find the usage endpoint", 400, None, false, Some("Grep oauth/usage")),
+        sub("Plan", "Design the git panel", 3000, Some(2400), false, None),
+    ];
+    let mut b = ClaudeSession::new(ago(7200));
+    b.status = Status::WaitingForInput;
+    b.status_since = ago(40);
+    b.attention = Some("Permission: Bash(git push)".into());
+    b.model = Some("Sonnet 5.5".into());
+    b.total_cost_usd = Some(0.87);
+    b.context_percent = Some(12.0);
+    let rows = vec![
+        crate::sidepanel::AgentRow { pane: 1, tab: "~/src/nterm".into(), session: &a },
+        crate::sidepanel::AgentRow { pane: 2, tab: "~/src/api".into(), session: &b },
+    ];
+    let usage = crate::usage::Usage {
+        limits: vec![
+            crate::usage::Limit { label: "5 hours".into(), percent: 23.0, resets_at: Some(chrono::Local::now() + chrono::Duration::minutes(134)) },
+            crate::usage::Limit { label: "Week".into(), percent: 9.9, resets_at: Some(chrono::Local::now() + chrono::Duration::days(6)) },
+        ],
+        fetched_at: Some(ago(60)),
+        error: None,
+    };
+    let content = crate::sidepanel::agents(&p, &usage, &rows, now);
+    let pane = PaneView { term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 };
+    let side = |items, active| nterm_render::SidePanelView { tabs: vec!["Agents".into(), "Git".into()], active, items, scroll: 0, hover: None };
+    let mut ui = Ui {
+        tabs: vec![TabView { title: "~/src/nterm", claude: Some(ClaudeMark::Working), dot: rgb(WSL), progress: None, exited: false, activity: false, color: None }],
+        active: 0,
+        hover: None,
+        panes: vec![pane],
+        dividers: Vec::new(),
+        cursor: CursorView::default(),
+        link: None,
+        commands: None,
+        intro: None,
+        toast: None,
+        status: StatusView { dot: Some(rgb(WSL)), right: vec![Segment::Badge { text: "week 10%".into(), color: nterm_render::palette::mix(p.chrome, p.foreground, 0.5) }, Segment::Badge { text: "◐ nterm".into(), color: p.accent }], ..Default::default() },
+        menu: None,
+        search: None,
+        agents: None,
+        theme_builder: None,
+        side_panel: Some(side(content.items, 0)),
+        tooltip: None,
+        context_menu: None,
+        maximized: false,
+        focused: true,
+        time: 0.3,
+    };
+    save(dir, "sidepanel.png", &r.render_to_rgba(&ui)?)?;
+
+    let snap: Result<nterm_git::cli::Snapshot, String> = Ok(nterm_git::cli::Snapshot {
+        branch: "side-panel".into(),
+        upstream: Some("origin/side-panel".into()),
+        ahead: 2,
+        behind: 0,
+        changes: vec![
+            nterm_git::cli::Change { code: " M".into(), path: "crates/nterm/src/app.rs".into() },
+            nterm_git::cli::Change { code: " M".into(), path: "crates/nterm-render/src/view.rs".into() },
+            nterm_git::cli::Change { code: "A ".into(), path: "crates/nterm/src/sidepanel.rs".into() },
+            nterm_git::cli::Change { code: "??".into(), path: "crates/nterm/src/usage.rs".into() },
+        ],
+        commits: vec![
+            ("7c1e2a9".into(), "0.8.0: Hyper's look, sharper text, screenshot paste".into(), "2 hours ago".into()),
+            ("a41f0d3".into(), "0.7.2: theme builder fixes, theme in the status bar".into(), "3 hours ago".into()),
+            ("5b0c9e1".into(), "0.7.1: Hyper's pane keys".into(), "4 hours ago".into()),
+        ],
+        branches: vec!["side-panel".into(), "main".into(), "kitty-keys".into()],
+        stashes: 1,
+    });
+    let content = crate::sidepanel::git(&p, &crate::sidepanel::GitInfo { status: None, snap: Some(&snap), ready: true, loading: false });
+    ui.side_panel = Some(nterm_render::SidePanelView { hover: Some(nterm_render::SideHit::Button(4, 1)), ..side(content.items, 1) });
+    save(dir, "gitpanel.png", &r.render_to_rgba(&ui)?)?;
+    drop(ui);
+    r.set_side_panel(0);
     Ok(())
 }
 
 /// Every built-in theme, tiled 3×3.
 fn render_themes(dir: &Path) -> Result<()> {
     let gap = 16u32;
-    let (tw, th) = ((W - 2 * gap) / 3, (H - 2 * gap) / 3);
+    // As square a grid as the themes allow.
+    let n = nterm_config::themes::NAMES.len() as u32;
+    let cols = (n as f32).sqrt().ceil() as u32;
+    let rows = n.div_ceil(cols);
+    let (tw, th) = ((W - (cols - 1) * gap) / cols, (H - (rows - 1) * gap) / rows);
     let mut out = vec![0u8; (W * H * 4) as usize];
     for (k, name) in nterm_config::themes::NAMES.iter().enumerate() {
         let mut config = Config::default();
@@ -354,6 +477,7 @@ fn render_themes(dir: &Path) -> Result<()> {
             search: None,
             agents: None,
             theme_builder: None,
+        side_panel: None,
             tooltip: None,
             context_menu: None,
             maximized: false,
@@ -365,7 +489,7 @@ fn render_themes(dir: &Path) -> Result<()> {
             *a = 255;
         }
         round_corners(&mut px, tw, th, 8.0);
-        let (ox, oy) = ((k as u32 % 3) * (tw + gap), (k as u32 / 3) * (th + gap));
+        let (ox, oy) = ((k as u32 % cols) * (tw + gap), (k as u32 / cols) * (th + gap));
         for y in 0..th {
             let src = (y * tw * 4) as usize;
             let dst = (((oy + y) * W + ox) * 4) as usize;
@@ -548,7 +672,7 @@ pub fn run(dir: &Path) -> Result<()> {
     let still = ui(&r, Scene { intro: Some(1.6), ..base(1.6) });
     save(dir, "intro-still.png", &r.render_to_rgba(&still)?)?;
     render_themes(dir)?;
-    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, links.png, quickselect.png, scrollback.png, themebuilder.png, themes.png, intro.png, intro-still.png to {}", dir.display());
+    println!("wrote hero.png, agents.png, palette.png, history.png, panes.png, links.png, quickselect.png, scrollback.png, themebuilder.png, sidepanel.png, gitpanel.png, themes.png, intro.png, intro-still.png to {}", dir.display());
     Ok(())
 }
 

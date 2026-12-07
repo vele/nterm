@@ -135,11 +135,13 @@ pub struct WindowConfig {
     pub global_hotkey: String,
     /// Flash the pane on the terminal bell.
     pub visual_bell: bool,
+    /// Width of the side panel (Ctrl+Shift+A / Ctrl+Shift+G), in cells.
+    pub side_panel_width: usize,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1280, height: 800, padding: 12.0, intro: false, restore_session: true, restore_claude: true, global_hotkey: "Win+`".into(), visual_bell: true }
+        Self { width: 1280, height: 800, padding: 12.0, intro: false, restore_session: true, restore_claude: true, global_hotkey: "Win+`".into(), visual_bell: true, side_panel_width: 52 }
     }
 }
 
@@ -204,11 +206,13 @@ pub struct StatusBarConfig {
     pub enabled: bool,
     /// How often CPU/memory figures refresh, in milliseconds.
     pub refresh_ms: u64,
+    /// Show your Claude plan's weekly usage, read with Claude Code's login.
+    pub claude_usage: bool,
 }
 
 impl Default for StatusBarConfig {
     fn default() -> Self {
-        Self { enabled: true, refresh_ms: 1000 }
+        Self { enabled: true, refresh_ms: 1000, claude_usage: true }
     }
 }
 
@@ -433,6 +437,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # restore_claude = true    # ...and resume the Claude Code sessions running in them
 # global_hotkey = "Win+`"  # show / hide nterm from anywhere (Windows); "" turns it off
 # visual_bell = true       # flash the pane on the bell
+# side_panel_width = 52    # cells; the agents (Ctrl+Shift+A) and git (Ctrl+Shift+G) panel
 
 [cursor]
 # blink = false
@@ -453,6 +458,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 [status_bar]
 # enabled = true
 # refresh_ms = 1000
+# claude_usage = true   # weekly Claude plan usage, read with Claude Code's own login
 
 [history]
 # enabled = true    # keep a searchable text log of every pane (Ctrl+Shift+F, then Tab)

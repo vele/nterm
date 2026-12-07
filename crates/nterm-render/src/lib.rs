@@ -15,7 +15,7 @@ use winit::window::Window;
 pub use atlas::{ATLAS_SIZE, CellMetrics};
 pub use palette::{Palette, Rgba};
 pub use intro::INTRO_SECONDS;
-pub use view::{AgentSessionView, AgentsView, CLAUDE_COLOR, ClaudeMark, CommandItem, CommandsView, ContextMenuView, CursorView, Hit, HeaderView, HintView, HistoryRow, Layout, MenuView, PaneView, Rect, ScrollbarView, SearchView, Segment, StatusView, TabView, ThemeBuilderRects, ThemeBuilderView, ThemeCard, TitleBarRects, TooltipView, Ui};
+pub use view::{AgentSessionView, AgentsView, CLAUDE_COLOR, ClaudeMark, CommandItem, CommandsView, ContextMenuView, CursorView, Hit, HeaderView, HintView, HistoryRow, Layout, MenuView, PaneView, Rect, ScrollbarView, SearchView, Segment, StatusView, SideHit, SideItem, SidePanelView, TabView, ThemeBuilderRects, ThemeBuilderView, ThemeCard, TitleBarRects, TooltipView, Ui};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -57,6 +57,8 @@ pub struct Renderer {
     line_height: f32,
     padding: f32,
     status_bar: bool,
+    /// Width of the docked side panel in cells; 0 when it's closed.
+    side_cols: usize,
     scratch: Vec<Instance>,
 }
 
@@ -273,6 +275,7 @@ impl Renderer {
             line_height,
             padding: config.window.padding,
             status_bar: config.status_bar.enabled,
+            side_cols: 0,
             scratch: Vec::new(),
         })
     }
@@ -311,6 +314,11 @@ impl Renderer {
     }
 
     /// Draw with these colors (a theme preview) until the next config change.
+    /// Open the side panel `cols` cells wide, or close it with 0.
+    pub fn set_side_panel(&mut self, cols: usize) {
+        self.side_cols = cols;
+    }
+
     pub fn set_theme(&mut self, theme: &nterm_config::Theme) {
         self.palette = Palette::from_theme(theme);
     }
@@ -341,6 +349,7 @@ impl Renderer {
             (self.padding * self.scale).round(),
             self.status_bar,
             self.scale,
+            self.side_cols,
         )
     }
 

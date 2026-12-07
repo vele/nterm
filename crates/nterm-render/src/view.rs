@@ -63,6 +63,8 @@ pub struct Layout {
     pub grid: Rect,
     /// The space panes are laid out in (the grid before snapping to cells).
     pub content: Rect,
+    /// The docked side panel (zero width when it's closed).
+    pub side: Rect,
     pub cols: usize,
     pub lines: usize,
 }
@@ -78,10 +80,13 @@ pub struct TitleBarRects {
 }
 
 impl Layout {
-    pub(crate) fn new(width: f32, height: f32, m: &CellMetrics, padding: f32, status_bar: bool, scale: f32) -> Self {
+    pub(crate) fn new(width: f32, height: f32, m: &CellMetrics, padding: f32, status_bar: bool, scale: f32, side_cols: usize) -> Self {
         let tab_h = (38.0 * scale).max(m.height * 1.9).round();
         let status_h = if status_bar { (26.0 * scale).max(m.height * 1.5).round() } else { 0.0 };
-        let avail_w = (width - 2.0 * padding).max(m.width);
+        // The side panel takes its columns off the right, leaving the terminal at least half.
+        let side_w = if side_cols == 0 { 0.0 } else { (side_cols as f32 * m.width + 2.0 * (14.0 * scale).round()).min(width * 0.5).round() };
+        let side = Rect { x: width - side_w, y: tab_h, w: side_w, h: (height - tab_h - status_h).max(0.0) };
+        let avail_w = (width - side_w - 2.0 * padding).max(m.width);
         let avail_h = (height - tab_h - status_h - 2.0 * padding).max(m.height);
         let cols = (avail_w / m.width).floor().max(2.0) as usize;
         let lines = (avail_h / m.height).floor().max(1.0) as usize;
@@ -95,9 +100,67 @@ impl Layout {
             status: Rect { x: 0.0, y: height - status_h, w: width, h: status_h },
             grid: Rect { x: padding, y: tab_h + padding, w: cols as f32 * m.width, h: lines as f32 * m.height },
             content: Rect { x: padding, y: tab_h + padding, w: avail_w, h: avail_h },
+            side,
             cols,
             lines,
         }
+    }
+
+    /// The side panel's rows, laid out top to bottom (after `view.scroll` rows), and
+    /// what a click on each part does. Shared by painting and hit-testing.
+    pub fn side_panel_items(&self, view: &SidePanelView) -> Vec<(Rect, SideHit)> {
+        let s = self.scale;
+        let r = self.side;
+        let pad = (14.0 * s).round();
+        let ch = self.cell_h;
+        let cw = self.cell_w;
+        let mut out = Vec::new();
+        // Header: the tabs and a close button.
+        let head_h = (ch * 2.2).round();
+        let mut x = r.x + pad;
+        for (i, t) in view.tabs.iter().enumerate() {
+            let w = (t.chars().count() as f32 + 2.0) * cw;
+            out.push((Rect { x, y: r.y, w, h: head_h }, SideHit::Tab(i)));
+            x += w + (4.0 * s).round();
+        }
+        out.push((Rect { x: r.x + r.w - pad - head_h, y: r.y, w: head_h, h: head_h }, SideHit::Close));
+        let mut y = r.y + head_h + (6.0 * s).round();
+        let bottom = r.y + r.h - (6.0 * s).round();
+        let inner = r.w - 2.0 * pad;
+        for (i, item) in view.items.iter().enumerate().skip(view.scroll) {
+            let h = match item {
+                SideItem::Section(_) => (ch * 1.9).round(),
+                SideItem::Bar { .. } => (ch * 1.5).round(),
+                SideItem::Gap => (ch * 0.5).round(),
+                SideItem::Buttons(bs) => {
+                    // Pills that wrap onto as many rows as they need.
+                    let bh = (ch * 1.6).round();
+                    let gap = (6.0 * s).round();
+                    let (mut bx, mut by) = (r.x + pad, y);
+                    for (j, (label, _)) in bs.iter().enumerate() {
+                        let w = (label.chars().count() as f32 + 2.0) * cw;
+                        if bx + w > r.x + pad + inner && bx > r.x + pad {
+                            bx = r.x + pad;
+                            by += bh + gap;
+                        }
+                        if by + bh <= bottom {
+                            out.push((Rect { x: bx, y: by, w, h: bh }, SideHit::Button(i, j)));
+                        }
+                        bx += w + gap;
+                    }
+                    by + bh + gap - y
+                }
+                SideItem::Line { .. } => ch,
+            };
+            if y + h > bottom {
+                break;
+            }
+            if !matches!(item, SideItem::Buttons(_)) {
+                out.push((Rect { x: r.x + pad, y, w: inner, h }, SideHit::Row(i)));
+            }
+            y += h;
+        }
+        out
     }
 
     pub fn title_bar(&self, n: usize) -> TitleBarRects {
@@ -433,6 +496,42 @@ impl ScrollbarView {
     }
 }
 
+/// One row of the side panel.
+#[derive(Debug, Clone)]
+pub enum SideItem {
+    /// A small heading.
+    Section(String),
+    /// A line of colored spans: (text, color, bold). `indent` is in cells.
+    Line { spans: Vec<(String, Rgba, bool)>, indent: u8, clickable: bool },
+    /// A labelled meter: value 0–1.
+    Bar { label: String, value: f32, text: String, color: Rgba },
+    /// A row of buttons: (label, enabled).
+    Buttons(Vec<(String, bool)>),
+    Gap,
+}
+
+/// What a click in the side panel hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideHit {
+    Tab(usize),
+    Close,
+    /// An item, by index into [`SidePanelView::items`].
+    Row(usize),
+    /// A button: (item index, button index).
+    Button(usize, usize),
+}
+
+/// The docked side panel: agents and usage, or git.
+#[derive(Debug, Clone)]
+pub struct SidePanelView {
+    pub tabs: Vec<String>,
+    pub active: usize,
+    pub items: Vec<SideItem>,
+    /// Items scrolled past.
+    pub scroll: usize,
+    pub hover: Option<SideHit>,
+}
+
 /// Where the theme builder's parts go (see [`Layout::theme_builder_rects`]).
 #[derive(Debug, Clone)]
 pub struct ThemeBuilderRects {
@@ -529,6 +628,7 @@ pub struct Ui<'a, T: EventListener> {
     pub search: Option<SearchView<'a>>,
     pub agents: Option<AgentsView>,
     pub theme_builder: Option<ThemeBuilderView>,
+    pub side_panel: Option<SidePanelView>,
     pub tooltip: Option<TooltipView>,
     pub context_menu: Option<ContextMenuView>,
     pub maximized: bool,
@@ -687,6 +787,9 @@ pub(crate) fn paint<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCach
         rect(&mut layers.chrome_bg, r, mix(palette.background, palette.foreground, 0.16));
     }
     paint_title_bar(layers, cache, palette, layout, ui);
+    if let Some(side) = &ui.side_panel {
+        paint_side_panel(layers, cache, palette, layout, side);
+    }
     if layout.status.h > 0.0 {
         paint_status(layers, cache, palette, layout, &ui.status, ui.time);
     }
@@ -1610,6 +1713,78 @@ fn paint_pane_extras<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCac
     if pane.broadcast {
         let r = g.inset(-5.0 * s, -5.0 * s);
         outline(&mut layers.chrome_bg, r, with_alpha(palette.colors[3], 0.8), (1.5 * s).round().max(1.0));
+    }
+}
+
+fn paint_side_panel(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, layout: &Layout, view: &SidePanelView) {
+    let s = layout.scale;
+    let r = layout.side;
+    if r.w <= 0.0 {
+        return;
+    }
+    let fg = palette.foreground;
+    let bg = palette.chrome;
+    let muted = mix(bg, fg, 0.5);
+    let faint = mix(bg, fg, 0.32);
+    let ch = layout.cell_h;
+    let cw = layout.cell_w;
+    rect(&mut layers.chrome_bg, r, bg);
+    // A 1px rule against the terminal.
+    rect(&mut layers.chrome_bg, Rect { x: r.x, y: r.y, w: s.round().max(1.0), h: r.h }, mix(bg, fg, 0.14));
+    for (rr, hit) in layout.side_panel_items(view) {
+        let hovered = view.hover == Some(hit);
+        match hit {
+            SideHit::Tab(i) => {
+                let active = i == view.active;
+                let label = &view.tabs[i];
+                text(&mut layers.chrome_fg, cache, rr.x + cw, text_y(rr, ch), label, if active { fg } else if hovered { mix(bg, fg, 0.75) } else { muted }, active, rr.w);
+                if active {
+                    rect(&mut layers.chrome_fg, Rect { x: rr.x + cw, y: rr.y + rr.h - (2.0 * s).round(), w: rr.w - 2.0 * cw, h: (2.0 * s).round() }, palette.accent);
+                }
+            }
+            SideHit::Close => {
+                if hovered {
+                    rrect(&mut layers.chrome_bg, rr.inset(4.0 * s, 4.0 * s), mix(bg, fg, 0.1), (5.0 * s).round());
+                }
+                let gw = text_width(cache, "×");
+                text(&mut layers.chrome_fg, cache, rr.x + (rr.w - gw) / 2.0, text_y(rr, ch), "×", if hovered { fg } else { muted }, false, rr.w);
+            }
+            SideHit::Button(i, j) => {
+                let SideItem::Buttons(bs) = &view.items[i] else { continue };
+                let (label, enabled) = &bs[j];
+                let fill = if hovered && *enabled { mix(bg, palette.accent, 0.3) } else { mix(bg, fg, 0.08) };
+                rrect(&mut layers.chrome_bg, rr, fill, (5.0 * s).round());
+                text(&mut layers.chrome_fg, cache, rr.x + cw, text_y(rr, ch), label, if *enabled { fg } else { faint }, false, rr.w);
+            }
+            SideHit::Row(i) => match &view.items[i] {
+                SideItem::Section(t) => {
+                    text(&mut layers.chrome_fg, cache, rr.x, rr.y + rr.h - ch - (2.0 * s).round(), t, faint, true, rr.w);
+                }
+                SideItem::Line { spans, indent, clickable } => {
+                    if hovered && *clickable {
+                        rrect(&mut layers.chrome_bg, rr.inset(-4.0 * s, 0.0), mix(bg, fg, 0.08), (4.0 * s).round());
+                    }
+                    let mut x = rr.x + *indent as f32 * cw;
+                    for (t, c, bold) in spans {
+                        if x >= rr.x + rr.w {
+                            break;
+                        }
+                        x += text(&mut layers.chrome_fg, cache, x, rr.y, t, *c, *bold, rr.x + rr.w - x);
+                    }
+                }
+                SideItem::Bar { label, value, text: t, color } => {
+                    let ty = text_y(rr, ch);
+                    let lw = cw * 9.0;
+                    text(&mut layers.chrome_fg, cache, rr.x, ty, label, muted, false, lw);
+                    let tw = (t.chars().count() as f32 + 1.0) * cw;
+                    let bar = Rect { x: rr.x + lw, y: (rr.y + rr.h / 2.0 - 3.0 * s).round(), w: (rr.w - lw - tw).max(cw * 4.0), h: (6.0 * s).round() };
+                    rrect(&mut layers.chrome_bg, bar, mix(bg, fg, 0.1), bar.h / 2.0);
+                    rrect(&mut layers.chrome_fg, Rect { w: (bar.w * value.clamp(0.0, 1.0)).max(bar.h), ..bar }, *color, bar.h / 2.0);
+                    text(&mut layers.chrome_fg, cache, bar.x + bar.w + cw, ty, t, fg, false, tw);
+                }
+                SideItem::Buttons(_) | SideItem::Gap => {}
+            },
+        }
     }
 }
 

@@ -66,7 +66,7 @@ pub fn mark(session: &ClaudeSession) -> Option<ClaudeMark> {
     }
 }
 
-fn ago(d: Duration) -> String {
+pub fn ago(d: Duration) -> String {
     let s = d.as_secs();
     match s {
         0..60 => format!("{s}s"),

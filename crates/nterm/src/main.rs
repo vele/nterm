@@ -16,7 +16,9 @@ mod copymode;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hotkey;
 mod notify;
+mod sidepanel;
 mod themebuilder;
+mod usage;
 
 use anyhow::Result;
 use winit::event_loop::EventLoop;

@@ -11,8 +11,10 @@
 //! [`GitWatcher`] does all of this on one background thread; the UI only calls
 //! cheap, non-blocking methods on it.
 
+pub mod cli;
 mod config;
 mod github;
+pub mod http;
 mod remote;
 mod repo;
 mod unfurl;

@@ -25,6 +25,7 @@ use crate::input::{self, MouseButton as TermButton};
 use crate::commands::{Action, Command};
 use crate::copymode::{CopyMode, Motion};
 use crate::quickselect::{Mode as QuickMode, Pick, QuickSelect};
+use crate::sidepanel::{Do as SideDo, GitPanel, SidePanel, Tab as SideTab};
 use crate::themebuilder::{Focus as TbFocus, Input as TbInput, ThemeBuilder};
 use crate::links::{FileTarget, Link};
 use crate::panes::{Dir, Divider, Node, Toward};
@@ -357,6 +358,8 @@ enum Prompt {
     Recent,
     /// Pick the active tab's color.
     TabColor,
+    /// A commit message, from the git panel.
+    Commit,
 }
 
 /// A right-click menu: label, shortcut hint, and what picking it does (None = disabled).
@@ -425,6 +428,8 @@ struct WindowState {
     /// The last bell, for the visual flash.
     bell: Option<(PaneId, Instant)>,
     theme_builder: Option<ThemeBuilder>,
+    /// The docked side panel, when open.
+    side: Option<SidePanel>,
     /// Esc was pressed once with unsaved theme changes.
     theme_discard_warned: bool,
 }
@@ -450,6 +455,10 @@ pub struct App {
     normal_size: Option<(f64, f64)>,
     /// The global hotkey currently registered.
     hotkey: String,
+    /// Claude plan usage, polled in the background.
+    usage: crate::usage::UsageWatcher,
+    /// The git panel's data for the focused pane's repository.
+    git_panel: std::sync::Arc<std::sync::Mutex<GitPanel>>,
 }
 
 impl App {
@@ -476,6 +485,12 @@ impl App {
         let unfurl_proxy = proxy.clone();
         let unfurl = nterm_git::Unfurler::new(move || {
             let _ = unfurl_proxy.send_event(UserEvent::Git);
+        });
+
+        let usage_proxy = proxy.clone();
+        let distros: Vec<String> = profiles.iter().filter_map(wsl_distro).collect();
+        let usage = crate::usage::UsageWatcher::start(distros, move || {
+            let _ = usage_proxy.send_event(UserEvent::Git);
         });
 
         // Poll the config file for changes once a second.
@@ -505,6 +520,8 @@ impl App {
             session_tick: 0,
             normal_size: None,
             hotkey: String::new(),
+            usage,
+            git_panel: Default::default(),
         }
     }
 
@@ -1399,6 +1416,17 @@ impl App {
         let mut out = Vec::new();
         let Some(state) = self.state.as_ref() else { return out };
         match state.commands.as_ref().and_then(|p| Some((p.prompt?, p.query.trim()))) {
+            Some((Prompt::Commit, msg)) => {
+                if msg.is_empty() {
+                    return out;
+                }
+                let m = crate::sidepanel::quote(msg);
+                let m = if m.starts_with('"') { m } else { format!("\"{m}\"") };
+                out.push(Command::new(format!("Commit all changes: \u{201c}{msg}\u{201d}"), "Enter", Action::RunCommand(format!("git commit -am {m}"))));
+                out.push(Command::new("Commit staged changes only", "", Action::RunCommand(format!("git commit -m {m}"))));
+                out.push(Command::new("Stage everything (new files too) and commit", "", Action::RunCommand(format!("git add -A && git commit -m {m}"))));
+                return out;
+            }
             Some((Prompt::Rename, name)) => {
                 let label = if name.is_empty() { "Use the program's title".to_string() } else { format!("Rename tab to \u{201c}{name}\u{201d}") };
                 out.push(Command::new(label, "Enter", Action::NameTab(Some(name.to_string()).filter(|n| !n.is_empty()))));
@@ -1514,6 +1542,160 @@ impl App {
             }
         }
         state.window.request_redraw();
+    }
+
+    /// Open the side panel on `tab`, switch to it, or close it if it's showing.
+    fn toggle_side(&mut self, tab: SideTab) {
+        let Some(state) = self.state.as_mut() else { return };
+        let close = state.side.as_ref().is_some_and(|s| s.tab == tab);
+        if close {
+            state.side = None;
+            state.renderer.set_side_panel(0);
+        } else {
+            match state.side.as_mut() {
+                Some(s) => {
+                    s.tab = tab;
+                    s.scroll = 0;
+                }
+                None => state.side = Some(SidePanel { tab, scroll: 0, hover: None }),
+            }
+            state.renderer.set_side_panel(self.config.window.side_panel_width.clamp(30, 120));
+            match tab {
+                SideTab::Agents => self.usage.refresh(),
+                SideTab::Git => self.refresh_git_panel(true),
+            }
+        }
+        self.relayout();
+        if let Some(state) = self.state.as_ref() {
+            state.window.request_redraw();
+        }
+    }
+
+    /// The focused pane's directory and WSL distro, for the git panel.
+    fn git_target(&self) -> Option<(String, Option<String>)> {
+        let state = self.state.as_ref()?;
+        let pane = state.tabs.get(state.active)?.pane();
+        let cwd = pane.signals.lock().cwd.clone().or_else(|| pane.profile.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()))?;
+        Some((cwd, wsl_distro(&pane.profile)))
+    }
+
+    fn refresh_git_panel(&self, force: bool) {
+        let proxy = self.proxy.clone();
+        crate::sidepanel::refresh_git(&self.git_panel, self.git_target(), force, move || {
+            let _ = proxy.send_event(UserEvent::Git);
+        });
+    }
+
+    /// Whether the focused pane sits at a shell prompt, so a command can be typed there.
+    fn pane_ready(state: &WindowState) -> bool {
+        let Some(tab) = state.tabs.get(state.active) else { return false };
+        let slot = tab.slot();
+        if slot.read_only || slot.pane.exited {
+            return false;
+        }
+        let term = slot.pane.term.lock();
+        let signals = slot.pane.signals.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        if signals.prompts > 0 {
+            signals.at_prompt() && signals.command_started.is_none()
+        } else {
+            // No shell integration: at least don't type into Claude Code.
+            slot.claude.as_ref().is_none_or(|c| c.status == nterm_claude::Status::Ended)
+        }
+    }
+
+    /// What the side panel shows now.
+    fn side_content(&self) -> Option<crate::sidepanel::Content> {
+        let state = self.state.as_ref()?;
+        let side = state.side.as_ref()?;
+        let palette = state.renderer.palette();
+        Some(match side.tab {
+            SideTab::Agents => {
+                let rows: Vec<crate::sidepanel::AgentRow> = agent_slots(&state.tabs)
+                    .into_iter()
+                    .filter_map(|(i, si)| {
+                        let slot = &state.tabs[i].slots[si];
+                        Some(crate::sidepanel::AgentRow { pane: slot.pane.id, tab: slot.pane.display_title().to_string(), session: slot.claude.as_ref()? })
+                    })
+                    .collect();
+                crate::sidepanel::agents(palette, &self.usage.get(), &rows, SystemTime::now())
+            }
+            SideTab::Git => {
+                let g = self.git_panel.lock().ok()?;
+                let status = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
+                crate::sidepanel::git(palette, &crate::sidepanel::GitInfo { status: status.as_ref(), snap: g.snap.as_ref(), ready: Self::pane_ready(state), loading: g.busy })
+            }
+        })
+    }
+
+    /// A click in the side panel; true if it was in the panel.
+    fn side_click(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let Some(state) = self.state.as_ref() else { return false };
+        let Some(side) = state.side.as_ref() else { return false };
+        let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
+        let layout = state.renderer.layout();
+        if !layout.side.contains(x, y) {
+            return false;
+        }
+        let Some(content) = self.side_content() else { return true };
+        let view = nterm_render::SidePanelView { tabs: Vec::new(), active: 0, items: content.items.clone(), scroll: side.scroll, hover: None };
+        let view = nterm_render::SidePanelView { tabs: vec!["Agents".into(), "Git".into()], ..view };
+        let hit = layout.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h);
+        match hit {
+            Some(nterm_render::SideHit::Tab(0)) => self.toggle_side(SideTab::Agents),
+            Some(nterm_render::SideHit::Tab(_)) => self.toggle_side(SideTab::Git),
+            Some(nterm_render::SideHit::Close) => {
+                let tab = side.tab;
+                self.toggle_side(tab);
+            }
+            Some(h) => {
+                if let Some(action) = content.action(h) {
+                    self.side_do(event_loop, action);
+                }
+            }
+            None => {}
+        }
+        true
+    }
+
+    fn side_do(&mut self, event_loop: &ActiveEventLoop, action: SideDo) {
+        match action {
+            SideDo::FocusPane(id) => self.focus_pane(id),
+            SideDo::OpenUrl(url) => open_url(&url),
+            SideDo::Refresh => {
+                let tab = self.state.as_ref().and_then(|s| s.side.as_ref()).map(|s| s.tab);
+                match tab {
+                    Some(SideTab::Git) => self.refresh_git_panel(true),
+                    _ => self.usage.refresh(),
+                }
+                self.toast("Refreshing…");
+            }
+            SideDo::Run(cmd) => {
+                let Some(state) = self.state.as_ref() else { return };
+                if !Self::pane_ready(state) {
+                    self.toast("The pane is busy: git commands run at a shell prompt");
+                    return;
+                }
+                self.run_action(event_loop, Action::RunCommand(cmd));
+                // Pick up what the command changed once it's had a moment.
+                let panel = self.git_panel.clone();
+                let proxy = self.proxy.clone();
+                let target = self.git_target();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    crate::sidepanel::refresh_git(&panel, target, true, move || {
+                        let _ = proxy.send_event(UserEvent::Git);
+                    });
+                });
+            }
+            SideDo::Commit => {
+                let Some(state) = self.state.as_mut() else { return };
+                state.commands = Some(PaletteState { prompt: Some(Prompt::Commit), ..PaletteState::default() });
+                state.window.request_redraw();
+            }
+        }
     }
 
     fn open_theme_builder(&mut self) {
@@ -2024,7 +2206,8 @@ impl App {
                 search.history_mode = action == Action::SearchHistory;
                 state.search = Some(search);
             }
-            Action::Agents => state.agents = Some(0),
+            Action::Agents => self.toggle_side(SideTab::Agents),
+            Action::GitPanel => self.toggle_side(SideTab::Git),
             Action::NewAgent => self.ask_agent_task(),
             Action::StartAgent(task) => self.start_agent(&task),
             Action::OpenGitHub => {
@@ -2280,9 +2463,7 @@ impl App {
             return;
         }
         if mods.control_key() && mods.shift_key() && input::physical_char(event.physical_key) == Some('a') {
-            state.agents = Some(0);
-            state.window.request_redraw();
-            return;
+            return self.toggle_side(SideTab::Agents);
         }
 
         // Search has the keyboard while open.
@@ -2390,13 +2571,7 @@ impl App {
                     self.copy();
                     return;
                 }
-                (Some('g'), _) => {
-                    let repo = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
-                    if let Some(url) = repo.as_ref().and_then(repo_url) {
-                        open_url(&url);
-                    }
-                    return;
-                }
+                (Some('g'), _) => return self.toggle_side(SideTab::Git),
                 (Some('v'), _) => {
                     self.paste();
                     return;
@@ -2626,6 +2801,10 @@ impl App {
             self.context_menu_click(event_loop, pressed);
             return;
         }
+        if pressed && button == MouseButton::Left && state.side.is_some() && state.commands.is_none() && self.side_click(event_loop) {
+            return;
+        }
+        let Some(state) = self.state.as_mut() else { return };
         // Outside the theme builder's panel, the terminal works as usual.
         if state.theme_builder.is_some() && state.commands.is_none() && button == MouseButton::Left && self.theme_builder_click(event_loop, pressed) {
             return;
@@ -2894,6 +3073,27 @@ impl App {
             Self::drag_theme_slider(state, x);
             return;
         }
+        // Hovering the side panel highlights what a click would do.
+        let layout_now = state.renderer.layout();
+        if state.side.is_some() && layout_now.side.contains(x, y) {
+            let content = self.side_content();
+            let Some(state) = self.state.as_mut() else { return };
+            let Some(side) = state.side.as_mut() else { return };
+            let hover = content.and_then(|c| {
+                let view = nterm_render::SidePanelView { tabs: vec!["Agents".into(), "Git".into()], active: 0, items: c.items, scroll: side.scroll, hover: None };
+                layout_now.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h)
+            });
+            if hover != side.hover {
+                side.hover = hover;
+                state.window.request_redraw();
+            }
+            state.window.set_cursor(winit::window::CursorIcon::Default);
+            return;
+        }
+        if let Some(side) = state.side.as_mut().filter(|s| s.hover.is_some()) {
+            side.hover = None;
+            state.window.request_redraw();
+        }
         if let Some(d) = state.drag.clone() {
             let ratio = match d.dir {
                 Dir::Right => (x - d.span.x) / d.span.w.max(1.0),
@@ -3147,6 +3347,12 @@ impl App {
         let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
         // Over the theme builder, the wheel scrolls its theme list.
         let layout = state.renderer.layout();
+        if layout.side.contains(x, y)
+            && let Some(side) = state.side.as_mut() {
+                side.scroll = (side.scroll as i32 - lines.signum() * 3).max(0) as usize;
+                state.window.request_redraw();
+                return;
+            }
         if let Some(tb) = state.theme_builder.as_mut() {
             let r = layout.theme_builder_rects(tb.names.len());
             if r.panel.contains(x, y) {
@@ -3269,6 +3475,11 @@ impl App {
         let size = pane.size();
         let panes = if tab.slots.len() > 1 { format!("pane {}/{} · ", tab.focus + 1, tab.slots.len()) } else { String::new() };
         status.right.push(Segment::Text { text: format!("{panes}{}×{}", size.cols, size.lines), warn: false });
+        if self.config.status_bar.claude_usage
+            && let Some(week) = self.usage.get().week().cloned() {
+                let color = if week.percent >= 90.0 { palette.colors[1] } else if week.percent >= 70.0 { palette.colors[3] } else { nterm_render::palette::mix(palette.chrome, palette.foreground, 0.5) };
+                status.right.push(Segment::Badge { text: format!("week {:.0}%", week.percent), color });
+            }
         // Rightmost, so a click there is easy to find (see `theme_segment_hit`).
         status.right.push(Segment::Badge { text: theme_segment(&self.config.theme.name), color: palette.accent });
         status
@@ -3343,6 +3554,21 @@ impl App {
             Some(state) => self.status_view(state),
             None => return,
         };
+        // The side panel: keep the git data current while it shows, and build its rows.
+        if self.state.as_ref().and_then(|s| s.side.as_ref()).is_some_and(|s| s.tab == SideTab::Git) {
+            self.refresh_git_panel(false);
+        }
+        let side_view = self.side_content().and_then(|c| {
+            let side = self.state.as_ref()?.side.as_ref()?;
+            let max = c.items.len().saturating_sub(1);
+            Some(nterm_render::SidePanelView {
+                tabs: vec!["Agents".into(), "Git".into()],
+                active: if side.tab == SideTab::Agents { 0 } else { 1 },
+                items: c.items,
+                scroll: side.scroll.min(max),
+                hover: side.hover,
+            })
+        });
         let time = self.start.elapsed().as_secs_f32();
         let commands_list = if self.state.as_ref().is_some_and(|s| s.commands.is_some()) { self.command_list() } else { Vec::new() };
         let Some(state) = self.state.as_mut() else { return };
@@ -3469,6 +3695,7 @@ impl App {
                 Some(Prompt::Paste) => "This shell runs each pasted line as it arrives. Paste anyway?",
                 Some(Prompt::Recent) => "Recent commands: Enter types it at the prompt (without running it)…",
                 Some(Prompt::TabColor) => "A color for this tab…",
+                Some(Prompt::Commit) => "Commit message…",
                 None => PALETTE_PLACEHOLDER,
             };
             CommandsView { query, placeholder, items, selected }
@@ -3535,6 +3762,7 @@ impl App {
             menu,
             search,
             agents,
+            side_panel: side_view,
             theme_builder: state.theme_builder.as_ref().map(|tb| {
                 let visible = layout.theme_builder_rects(tb.names.len()).theme_rows.len();
                 tb.view(visible, &self.config.theme.name)
@@ -3967,6 +4195,7 @@ impl ApplicationHandler<UserEvent> for App {
             closed: Vec::new(),
             bell: None,
             theme_builder: None,
+            side: None,
             theme_discard_warned: false,
         });
         self.register_hotkey();

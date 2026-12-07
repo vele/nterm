@@ -51,6 +51,14 @@ so you can search back through days of output.
   types into every pane of a tab at once.
 - **Modern keyboard protocol.** Programs that ask get the kitty keyboard protocol, so
   Shift+Enter makes a new line in Claude Code and Ctrl+I is not Tab in neovim.
+- **A side panel for agents and git.** Ctrl+Shift+A docks a panel listing every Claude
+  Code session: what it's doing, its model, cost and context, its last prompt, and the
+  agents it started (running ones first, with what each is doing). Your Claude plan usage
+  sits on top: the 5-hour window and the week, read with Claude Code's own login.
+  Ctrl+Shift+G switches it to git: branch, ahead/behind, the pull request and its checks,
+  changed files (click one for its diff), branches (click to switch), recent commits, and
+  buttons for fetch, pull, push, diff, log, commit, stash. Commands run at the pane's
+  prompt, so you see them.
 - **Tabs you can organize.** Right-click a tab to color it, move a pane into a tab of
   its own, close the others, or bring back a tab you closed. Right-click a command to
   copy it, copy just its output, or run it again.
@@ -63,7 +71,8 @@ so you can search back through days of output.
 | ![History search across days](docs/history.png) | ![Split panes](docs/panes.png) |
 | ![Link preview and the right-click menu](docs/links.png) | ![The built-in themes](docs/themes.png) |
 | ![Quick select labels](docs/quickselect.png) | ![Command header, marked scrollbar and copy mode](docs/scrollback.png) |
-| ![The theme builder](docs/themebuilder.png) | |
+| ![The theme builder](docs/themebuilder.png) | ![Claude sessions, agents and plan usage](docs/sidepanel.png) |
+| ![The git panel](docs/gitpanel.png) | |
 
 These screenshots are rendered offscreen by `nterm --render-demo docs/`, from scripted
 scenes rather than a real session.
@@ -109,6 +118,8 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Ctrl+Shift+P | Command palette: actions, profiles, tabs |
 | Shift+Insert / Ctrl+Insert | Paste / copy. A screenshot on the clipboard is saved as a PNG and its path pasted, so Claude Code attaches it |
 | Ctrl+Shift+, | Theme builder: switch themes, edit colors, save your own |
+| Ctrl+Shift+A | Side panel: Claude sessions, their agents, plan usage |
+| Ctrl+Shift+G | Side panel: git status, branches, commits and git commands |
 | The ⌄ button | Profile menu: PowerShell, cmd, Git Bash, every WSL distro |
 | Ctrl+Shift+W | Close the pane (the tab, if it's the last one) |
 | Middle-click a tab, or its × | Close the tab |
@@ -125,9 +136,7 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+Alt+1…9 | Go to tab N |
 | Ctrl+Shift+F | Search the scrollback; **Tab** switches to all history on disk |
-| Ctrl+Shift+A | Claude Code sessions and their subagents, in every tab |
 | Ctrl+Shift+N | New Claude agent, in a git worktree of its own |
-| Ctrl+Shift+G | Open the current branch's PR (or the repo) on GitHub |
 | Ctrl+Shift+Space | Quick select: type a label to copy that URL, path, hash, IP or number; Shift+label types it |
 | Ctrl+Shift+O | Open a link or file on screen by its label |
 | Ctrl+Shift+M | Copy mode: arrows or hjkl, w/b/e, 0/$, PgUp/PgDn, g/G, [ and ] between prompts; v / V / Ctrl+V select; y or Enter copies |
@@ -222,7 +231,7 @@ When Claude runs in a tab:
 - The tab shows a ✳ that pulses while it works, or a yellow ● when it needs your input.
 - The status bar shows the model, what it's doing (e.g. "Edit src/app.rs"), running
   subagents, cost and context use.
-- Ctrl+Shift+A lists every session and its subagents; Enter jumps to that tab.
+- Ctrl+Shift+A opens the side panel with every session and its agents; click one to jump to it.
 - The taskbar flashes when a background session finishes or asks for something.
 
 **Parallel agents.** Ctrl+Shift+N (or "New Claude agent in its own worktree" in the
