@@ -168,6 +168,11 @@ struct Tab {
     color: Option<usize>,
 }
 
+/// The status bar's theme segment.
+fn theme_segment(name: &str) -> String {
+    format!("◐ {}", if name.is_empty() { "nterm" } else { name })
+}
+
 /// Colors a tab can be given (right-click it).
 const TAB_COLORS: [(&str, u32); 8] = [
     ("red", 0xe5534b),
@@ -1512,6 +1517,8 @@ impl App {
                 tb.base = saved.clone();
                 tb.original = tb.theme.clone();
                 tb.input = None;
+                // Back to the list, so ↑/↓ try themes again.
+                tb.focus = TbFocus::Themes;
                 self.config.theme.name = saved.clone();
                 if let Err(e) = Config::save_theme_name(&saved) {
                     log::warn!("could not save the theme choice: {e:#}");
@@ -2620,6 +2627,17 @@ impl App {
                 return;
             }
 
+        // The theme name in the status bar opens the theme builder.
+        if pressed && button == MouseButton::Left && Self::theme_segment_hit(&self.config.theme.name, state, x, y) {
+            if state.theme_builder.is_some() {
+                self.close_theme_builder();
+            } else {
+                self.open_theme_builder();
+            }
+            return;
+        }
+        let Some(state) = self.state.as_mut() else { return };
+
         // Title bar: tabs, buttons, window controls.
         let hit = layout.hit(x, y, state.tabs.len());
         if !matches!(hit, Hit::Grid | Hit::Status) {
@@ -3153,6 +3171,15 @@ impl App {
                 QuickMode::Open => "OPEN  type a label to open it · Esc",
             };
             status.badge = Some((text.into(), palette.colors[3]));
+        } else if let Some(tb) = &state.theme_builder {
+            let keys = match (&tb.input, tb.focus) {
+                (Some(_), _) => "Enter to confirm · Esc cancels",
+                (None, TbFocus::Themes) => "↑↓ preview themes · Enter use · Tab edit colors · Ctrl+S save · Esc",
+                (None, TbFocus::Colors) => "arrows pick a color · # hex · Tab sliders · Ctrl+S save · Esc",
+                (None, TbFocus::Sliders) => "↑↓ channel · ←→ adjust · Tab themes · Ctrl+S save · Esc",
+            };
+            let edited = if tb.dirty() { " (edited)" } else { "" };
+            status.badge = Some((format!("THEME {}{edited}  {keys}", tb.base), palette.colors[3]));
         } else if tab.broadcast {
             status.badge = Some((format!("BROADCAST  typing goes to all {} panes · Ctrl+Shift+B stops", tab.slots.len()), palette.colors[3]));
         }
@@ -3204,7 +3231,17 @@ impl App {
         let size = pane.size();
         let panes = if tab.slots.len() > 1 { format!("pane {}/{} · ", tab.focus + 1, tab.slots.len()) } else { String::new() };
         status.right.push(Segment::Text { text: format!("{panes}{}×{}", size.cols, size.lines), warn: false });
+        // Rightmost, so a click there is easy to find (see `theme_segment_hit`).
+        status.right.push(Segment::Badge { text: theme_segment(&self.config.theme.name), color: palette.accent });
         status
+    }
+
+    /// Whether (x, y) is on the theme's name at the right end of the status bar.
+    fn theme_segment_hit(name: &str, state: &WindowState, x: f32, y: f32) -> bool {
+        let layout = state.renderer.layout();
+        let r = layout.status;
+        let w = theme_segment(name).chars().count() as f32 * layout.cell_w;
+        r.contains(x, y) && x >= r.x + r.w - (12.0 * layout.scale).round() - w - layout.cell_w
     }
 
     /// Apply Claude Code hook events from every pane; flash the taskbar when a background

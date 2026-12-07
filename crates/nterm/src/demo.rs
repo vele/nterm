@@ -306,8 +306,8 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
     tb.keep_visible(visible);
     r.set_theme(&tb.theme);
     let pane = PaneView { term: &term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0 };
-    let mut ui = frame(&term, pane, base_status("THEME"));
-    ui.status.badge = None;
+    let mut ui = frame(&term, pane, base_status("THEME midnight (edited)  ↑↓ channel · ←→ adjust · Tab themes · Ctrl+S save · Esc"));
+    ui.status.right.push(Segment::Badge { text: "◐ nterm".into(), color: p.accent });
     ui.theme_builder = Some(tb.view(visible, "nterm"));
     save(dir, "themebuilder.png", &r.render_to_rgba(&ui)?)?;
     r.set_theme(&nterm_config::Theme::default());

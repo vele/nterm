@@ -169,14 +169,20 @@ pub fn set_name_in(config: &str, name: &str) -> String {
     let mut section = String::new();
     let mut done = false;
     let mut theme_header = None;
+    // Past a commented-out header like `# [[profiles]]`, a commented `# name = ...`
+    // belongs to that example, not to the theme.
+    let mut in_example = false;
     for l in config.lines() {
         let t = l.trim();
         if t.starts_with('[') {
             section = t.to_string();
+            in_example = false;
             if section == "[theme]" {
                 theme_header = Some(out.len());
             }
-        } else if !done && section == "[theme]" {
+        } else if t.trim_start_matches('#').trim_start().starts_with('[') {
+            in_example = true;
+        } else if !done && section == "[theme]" && !(in_example && t.starts_with('#')) {
             let key = t.trim_start_matches('#').trim_start();
             let is_name = key.strip_prefix("name").is_some_and(|r| r.trim_start().starts_with('='));
             // A commented-out `# name = ...` is replaced too, but only an uncommented one counts as set.
@@ -240,5 +246,8 @@ mod tests {
         assert_eq!(set_name_in(set, "dracula"), "[theme]\nname = \"dracula\"\nbackground = \"#000000\"\n");
         assert_eq!(set_name_in("[theme]\nbackground = \"#000000\"\n", "ember"), "[theme]\nname = \"ember\"\nbackground = \"#000000\"\n");
         assert_eq!(set_name_in("scrollback = 5\n", "ember"), "scrollback = 5\n\n[theme]\nname = \"ember\"\n");
+        // The commented profile example under [theme] is left alone.
+        let example = "[theme]\n# accent = \"#fff\"\n\n# [[profiles]]\n# name = \"My server\"\n";
+        assert_eq!(set_name_in(example, "nord"), "[theme]\nname = \"nord\"\n# accent = \"#fff\"\n\n# [[profiles]]\n# name = \"My server\"\n");
     }
 }
