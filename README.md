@@ -12,6 +12,11 @@ so you can search back through days of output.
 - **Claude Code aware.** A ✳ on the tab pulses while Claude works and turns into a yellow ●
   when it needs you. The status bar shows the model, the current tool, subagents, cost and
   context. Ctrl+Shift+A lists every session in every tab, with its subagents.
+- **Agents in their own worktrees.** Ctrl+Shift+N asks what Claude should work on, then
+  opens a tab running `claude --worktree` on it, on its own branch, so several agents can
+  work on one repo without stepping on each other.
+- **Picks up where you left off.** Tabs, splits, their directories and names come back
+  when you reopen nterm, and the Claude Code sessions in them resume.
 - **GitHub in the status bar.** Branch, the branch's PR, and its CI result, for the
   directory each tab is in, including repos inside WSL.
 - **History you can search.** Ctrl+Shift+F searches the scrollback; press Tab to search
@@ -89,6 +94,7 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Ctrl+Alt+1…9 | Go to tab N |
 | Ctrl+Shift+F | Search the scrollback; **Tab** switches to all history on disk |
 | Ctrl+Shift+A | Claude Code sessions and their subagents, in every tab |
+| Ctrl+Shift+N | New Claude agent, in a git worktree of its own |
 | Ctrl+Shift+G | Open the current branch's PR (or the repo) on GitHub |
 | Drag, double-click (word), triple-click (line), Alt+drag (block) | Select |
 | Shift+click | Extend the selection (Shift also selects in apps that take the mouse) |
@@ -141,6 +147,19 @@ When Claude runs in a tab:
   subagents, cost and context use.
 - Ctrl+Shift+A lists every session and its subagents; Enter jumps to that tab.
 - The taskbar flashes when a background session finishes or asks for something.
+
+**Parallel agents.** Ctrl+Shift+N (or "New Claude agent in its own worktree" in the
+palette) asks for a task, then opens a tab in the current repo running
+`claude --worktree <name> "<task>"`. Claude Code creates the worktree under
+`.claude/worktrees/<name>` on a branch of its own, so each agent edits its own checkout.
+The tab is named after the worktree. Leave the task empty to start Claude there and tell
+it yourself.
+
+**Sessions come back.** nterm saves its tabs, splits, directories and tab names every few
+seconds and when the window closes, and reopens them next time. A pane that was running
+Claude Code gets `claude --resume <session>` typed into it, so the conversation picks up
+where it was. Closing every tab starts the next launch fresh. Turn either part off with
+`restore_session = false` or `restore_claude = false` under `[window]`.
 
 ### GitHub
 

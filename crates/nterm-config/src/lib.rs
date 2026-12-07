@@ -99,11 +99,15 @@ pub struct WindowConfig {
     pub padding: f32,
     /// Play the logo animation at startup.
     pub intro: bool,
+    /// Reopen the last window's tabs, splits and directories at startup.
+    pub restore_session: bool,
+    /// When restoring, resume the Claude Code sessions that were running (`claude --resume`).
+    pub restore_claude: bool,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: 1280, height: 800, padding: 12.0, intro: true }
+        Self { width: 1280, height: 800, padding: 12.0, intro: true, restore_session: true, restore_claude: true }
     }
 }
 
@@ -308,6 +312,8 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # height = 800
 # padding = 12.0
 # intro = true      # logo animation at startup (any key skips it)
+# restore_session = true   # reopen the last window's tabs, splits and directories
+# restore_claude = true    # ...and resume the Claude Code sessions running in them
 
 [cursor]
 # blink = true

@@ -26,6 +26,7 @@ use crate::commands::{Action, Command};
 use crate::links::Link;
 use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
+use crate::session::{SavedNode, SavedTab, Session};
 
 /// What to open in the first tab, from the command line.
 #[derive(Default, Debug)]
@@ -113,11 +114,13 @@ struct Slot {
     git_cwd: Option<String>,
     /// Claude Code running in this pane, from its hook events.
     claude: Option<nterm_claude::ClaudeSession>,
+    /// A command to type once the shell is up (resuming Claude after a restore).
+    pending: Option<(String, Instant)>,
 }
 
 impl Slot {
     fn new(pane: Pane) -> Self {
-        Self { pane, exit_code: None, git_cwd: None, claude: None }
+        Self { pane, exit_code: None, git_cwd: None, claude: None, pending: None }
     }
 }
 
@@ -195,6 +198,37 @@ fn tab_geometry(layout: &Layout, tab: &Tab) -> (Vec<PaneGeom>, Vec<Divider>) {
     (panes, dividers)
 }
 
+/// A tab's pane ids, left to right (the order slots are restored in).
+fn leaf_ids(node: &Node, out: &mut Vec<PaneId>) {
+    match node {
+        Node::Leaf(id) => out.push(*id),
+        Node::Split { a, b, .. } => {
+            leaf_ids(a, out);
+            leaf_ids(b, out);
+        }
+    }
+}
+
+fn saved_node(tab: &Tab, node: &Node, with_claude: bool) -> SavedNode {
+    match node {
+        Node::Leaf(id) => {
+            let Some(slot) = tab.index_of(*id).map(|i| &tab.slots[i]) else {
+                return SavedNode::Pane { profile: tab.pane().profile.name.clone(), cwd: None, claude: None };
+            };
+            // Claude resumes per project, so its directory wins over the shell's.
+            let claude = slot.claude.as_ref().filter(|c| with_claude && c.status != nterm_claude::Status::Ended);
+            let cwd = claude.and_then(|c| c.cwd.clone()).or_else(|| slot.pane.signals.lock().cwd.clone());
+            SavedNode::Pane { profile: slot.pane.profile.name.clone(), cwd, claude: claude.and_then(|c| c.session_id.clone()) }
+        }
+        Node::Split { dir, ratio, a, b } => SavedNode::Split {
+            dir: (*dir).into(),
+            ratio: *ratio,
+            a: Box::new(saved_node(tab, a, with_claude)),
+            b: Box::new(saved_node(tab, b, with_claude)),
+        },
+    }
+}
+
 /// Start `profile` in `cwd` (a path as the shell reported it).
 fn start_in(profile: &mut Profile, cwd: &str) {
     if profile.kind == ProfileKind::Wsl {
@@ -222,8 +256,16 @@ struct Menu {
 struct PaletteState {
     query: String,
     selected: usize,
-    /// Asking for the active tab's new name instead of a command.
-    rename: bool,
+    /// Asking for some text instead of a command.
+    prompt: Option<Prompt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prompt {
+    /// The active tab's new name.
+    Rename,
+    /// The task for a new Claude agent.
+    Agent,
 }
 
 struct WindowState {
@@ -278,6 +320,12 @@ pub struct App {
     git: GitWatcher,
     next_pane: PaneId,
     start: Instant,
+    /// This window saves the session (no other nterm window was already doing it).
+    owns_session: bool,
+    /// Seconds since the session was last saved.
+    session_tick: u32,
+    /// The window's size when last not maximized, to restore it unmaximized.
+    normal_size: Option<(f64, f64)>,
 }
 
 impl App {
@@ -323,6 +371,9 @@ impl App {
             git,
             next_pane: 1,
             start: Instant::now(),
+            owns_session: false,
+            session_tick: 0,
+            normal_size: None,
         }
     }
 
@@ -373,6 +424,10 @@ impl App {
             self.git.remove(slot.pane.id);
         }
         if state.tabs.is_empty() {
+            // Everything was closed on purpose: next time starts fresh.
+            if self.owns_session {
+                crate::session::clear();
+            }
             event_loop.exit();
             return;
         }
@@ -496,6 +551,110 @@ impl App {
         }
     }
 
+    /// The window as it is now, for the next start.
+    fn snapshot(&mut self, running: bool) -> Option<Session> {
+        let state = self.state.as_ref()?;
+        let maximized = state.window.is_maximized();
+        if !maximized && state.window.fullscreen().is_none() {
+            let size = state.window.inner_size().to_logical::<f64>(state.window.scale_factor());
+            self.normal_size = Some((size.width, size.height));
+        }
+        let (width, height) = self.normal_size.unwrap_or((self.config.window.width as f64, self.config.window.height as f64));
+        let with_claude = self.config.window.restore_claude;
+        let tabs = state
+            .tabs
+            .iter()
+            .map(|tab| {
+                let mut order = Vec::new();
+                leaf_ids(&tab.tree, &mut order);
+                SavedTab {
+                    name: tab.name.clone(),
+                    zoomed: tab.zoomed,
+                    focus: order.iter().position(|&id| id == tab.pane().id).unwrap_or(0),
+                    tree: saved_node(tab, &tab.tree, with_claude),
+                }
+            })
+            .collect();
+        Some(Session { running, active: state.active, maximized, width, height, tabs })
+    }
+
+    fn save_session(&mut self, running: bool) {
+        if !self.owns_session || !self.config.window.restore_session {
+            return;
+        }
+        if let Some(session) = self.snapshot(running) {
+            crate::session::save(&session);
+        }
+    }
+
+    /// Reopen a saved window's tabs.
+    fn restore_session(&mut self, session: Session) {
+        for saved in session.tabs {
+            let mut slots = Vec::new();
+            let Some(tree) = self.restore_node(&saved.tree, &mut slots) else { continue };
+            let n = slots.len();
+            let tab = Tab {
+                focus: saved.focus.min(n - 1),
+                slots,
+                tree,
+                zoomed: saved.zoomed && n > 1,
+                activity: false,
+                name: saved.name,
+            };
+            if let Some(state) = self.state.as_mut() {
+                state.tabs.push(tab);
+            }
+        }
+        let Some(state) = self.state.as_mut() else { return };
+        if state.tabs.is_empty() {
+            return;
+        }
+        state.active = session.active.min(state.tabs.len() - 1);
+        log::info!("restored {} tab(s)", state.tabs.len());
+        self.relayout();
+        self.after_tabs_changed();
+    }
+
+    /// Start the panes of a saved split tree; slots come out in left-to-right order.
+    fn restore_node(&mut self, node: &SavedNode, slots: &mut Vec<Slot>) -> Option<Node> {
+        match node {
+            SavedNode::Pane { profile, cwd, claude } => {
+                let i = self.profiles.iter().position(|p| p.name == *profile).unwrap_or_else(|| self.config.default_profile_index(&self.profiles));
+                let mut profile = self.profiles.get(i)?.clone();
+                if let Some(cwd) = cwd {
+                    start_in(&mut profile, cwd);
+                }
+                let mut slot = self.spawn(&profile)?;
+                if let Some(id) = claude.as_deref().filter(|id| self.config.window.restore_claude && crate::session::valid_claude_id(id)) {
+                    slot.pending = Some((format!("claude --resume {id}\r"), Instant::now()));
+                }
+                let id = slot.pane.id;
+                slots.push(slot);
+                Some(Node::Leaf(id))
+            }
+            SavedNode::Split { dir, ratio, a, b } => {
+                let a = self.restore_node(a, slots);
+                let b = self.restore_node(b, slots);
+                match (a, b) {
+                    (Some(a), Some(b)) => Some(Node::Split { dir: (*dir).into(), ratio: ratio.clamp(0.1, 0.9), a: Box::new(a), b: Box::new(b) }),
+                    (one, None) | (None, one) => one,
+                }
+            }
+        }
+    }
+
+    /// Type queued commands once their shell is ready: it has reported its directory,
+    /// or it's had a moment to start.
+    fn send_pending(&mut self) {
+        let Some(state) = self.state.as_mut() else { return };
+        for slot in state.tabs.iter_mut().flat_map(|t| t.slots.iter_mut()) {
+            let ready = slot.pending.as_ref().is_some_and(|(_, at)| slot.pane.signals.lock().cwd.is_some() || at.elapsed() > Duration::from_millis(2500));
+            if ready && let Some((text, _)) = slot.pending.take() {
+                slot.pane.write(text.into_bytes());
+            }
+        }
+    }
+
     /// A new tab with the active pane's shell, in the same directory.
     fn duplicate_tab(&mut self) {
         let Some(state) = self.state.as_ref() else { return };
@@ -518,8 +677,58 @@ impl App {
     fn start_rename(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
         let query = state.tabs.get(state.active).and_then(|t| t.name.clone()).unwrap_or_default();
-        state.commands = Some(PaletteState { query, selected: 0, rename: true });
+        state.commands = Some(PaletteState { query, selected: 0, prompt: Some(Prompt::Rename) });
         state.window.request_redraw();
+    }
+
+    fn ask_agent_task(&mut self) {
+        let Some(state) = self.state.as_ref() else { return };
+        let in_repo = state.tabs.get(state.active).is_some_and(|t| self.git.get(t.pane().id).is_some());
+        if !in_repo {
+            self.toast("Agents start from a tab inside a git repo: cd into one first");
+            return;
+        }
+        let Some(state) = self.state.as_mut() else { return };
+        state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Agent) });
+        state.window.request_redraw();
+    }
+
+    /// Start Claude Code on `task` in a new tab, in a git worktree of its own
+    /// (`claude --worktree`), from the active pane's repo.
+    fn start_agent(&mut self, task: &str) {
+        let Some(state) = self.state.as_ref() else { return };
+        let Some(tab) = state.tabs.get(state.active) else { return };
+        let pane = tab.pane();
+        let Some(repo) = self.git.get(pane.id) else {
+            self.toast("Agents start from a tab inside a git repo: cd into one first");
+            return;
+        };
+        // Claude Code keeps worktrees in <repo>/.claude/worktrees/<name>.
+        let base = crate::claude::worktree_name(task);
+        let taken = |n: &str| repo.root.join(".claude").join("worktrees").join(n).exists();
+        let name = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base}-{i}"))).find(|n| !taken(n)).unwrap_or(base);
+
+        let mut profile = self.profiles.iter().find(|p| p.name == pane.profile.name).cloned().unwrap_or_else(|| pane.profile.clone());
+        let cwd = pane.signals.lock().cwd.clone();
+        if let Some(cwd) = cwd {
+            start_in(&mut profile, &cwd);
+        }
+        let mut command = format!("claude --worktree {name}");
+        if !task.trim().is_empty() {
+            command.push(' ');
+            command.push_str(&input::shell_quote(profile.kind, task.trim()));
+        }
+        command.push('\r');
+        let Some(mut slot) = self.spawn(&profile) else { return };
+        slot.pending = Some((command, Instant::now()));
+        let Some(state) = self.state.as_mut() else { return };
+        let at = state.active + 1;
+        let mut tab = Tab::new(slot);
+        tab.name = Some(name.clone());
+        state.tabs.insert(at, tab);
+        state.active = at;
+        self.after_tabs_changed();
+        self.toast(format!("Starting Claude in worktree {name}"));
     }
 
     /// Move tab `from` to `to`, keeping the same tab active.
@@ -808,11 +1017,22 @@ impl App {
     fn command_list(&self) -> Vec<Command> {
         let mut out = Vec::new();
         let Some(state) = self.state.as_ref() else { return out };
-        if let Some(p) = state.commands.as_ref().filter(|p| p.rename) {
-            let name = p.query.trim();
-            let label = if name.is_empty() { "Use the program's title".to_string() } else { format!("Rename tab to \u{201c}{name}\u{201d}") };
-            out.push(Command::new(label, "Enter", Action::NameTab(Some(name.to_string()).filter(|n| !n.is_empty()))));
-            return out;
+        match state.commands.as_ref().and_then(|p| Some((p.prompt?, p.query.trim()))) {
+            Some((Prompt::Rename, name)) => {
+                let label = if name.is_empty() { "Use the program's title".to_string() } else { format!("Rename tab to \u{201c}{name}\u{201d}") };
+                out.push(Command::new(label, "Enter", Action::NameTab(Some(name.to_string()).filter(|n| !n.is_empty()))));
+                return out;
+            }
+            Some((Prompt::Agent, task)) => {
+                let label = if task.is_empty() {
+                    "Start Claude in a new worktree, and tell it there".to_string()
+                } else {
+                    format!("Start Claude on \u{201c}{task}\u{201d} in worktree {}", crate::claude::worktree_name(task))
+                };
+                out.push(Command { dot: Some(CLAUDE_COLOR), ..Command::new(label, "Enter", Action::StartAgent(task.to_string())) });
+                return out;
+            }
+            None => {}
         }
         for (i, p) in self.profiles.iter().enumerate() {
             let hint = if i == self.config.default_profile_index(&self.profiles) { "Ctrl+Shift+T" } else { "" };
@@ -934,6 +1154,8 @@ impl App {
                 state.search = Some(search);
             }
             Action::Agents => state.agents = Some(0),
+            Action::NewAgent => self.ask_agent_task(),
+            Action::StartAgent(task) => self.start_agent(&task),
             Action::OpenGitHub => {
                 let repo = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
                 match repo.as_ref().and_then(repo_url) {
@@ -1129,6 +1351,10 @@ impl App {
                 }
                 (Some('d'), _) => {
                     self.duplicate_tab();
+                    return;
+                }
+                (Some('n'), _) => {
+                    self.ask_agent_task();
                     return;
                 }
                 // Scrollback, Windows Terminal style.
@@ -1406,7 +1632,10 @@ impl App {
                 }
                 (Hit::Minimize, MouseButton::Left) => state.window.set_minimized(true),
                 (Hit::Maximize, MouseButton::Left) => state.window.set_maximized(!state.window.is_maximized()),
-                (Hit::Close, MouseButton::Left) => event_loop.exit(),
+                (Hit::Close, MouseButton::Left) => {
+                    self.save_session(false);
+                    event_loop.exit();
+                }
                 (Hit::TitleBar, MouseButton::Left) => {
                     let now = Instant::now();
                     let double = state.last_title_click.is_some_and(|t| now - t < Duration::from_millis(400));
@@ -1788,7 +2017,7 @@ impl App {
         let toast = state.toast.as_ref().map(|(m, t)| (m.clone(), t.elapsed().as_secs_f32())).filter(|(_, t)| *t < 2.2);
         let toast_view = toast.as_ref().map(|(m, t)| (m.as_str(), (t / 0.15).min(1.0).min((2.2 - t) / 0.4)));
 
-        let palette_items = state.commands.as_ref().map(|p| (p.query.clone(), p.selected, p.rename));
+        let palette_items = state.commands.as_ref().map(|p| (p.query.clone(), p.selected, p.prompt));
         // Lock every visible pane once; the focused one also drives the cursor and search.
         let layout = state.renderer.layout();
         let (geoms, dividers) = state.tabs.get(state.active).map(|t| tab_geometry(&layout, t)).unwrap_or_default();
@@ -1826,10 +2055,14 @@ impl App {
             1.0
         };
 
-        let commands = palette_items.as_ref().map(|(query, selected, rename)| {
+        let commands = palette_items.as_ref().map(|(query, selected, prompt)| {
             let items: Vec<_> = crate::commands::filter(&commands_list, query).into_iter().map(|(_, item)| item).collect();
             let selected = (*selected).min(items.len().saturating_sub(1));
-            let placeholder = if *rename { "New name for this tab…" } else { PALETTE_PLACEHOLDER };
+            let placeholder = match prompt {
+                Some(Prompt::Rename) => "New name for this tab…",
+                Some(Prompt::Agent) => "What should Claude work on? It gets its own git worktree and tab…",
+                None => PALETTE_PLACEHOLDER,
+            };
             CommandsView { query, placeholder, items, selected }
         });
         let search = state.search.as_mut().map(|s| s.view(focused_term));
@@ -2006,9 +2239,16 @@ impl ApplicationHandler<UserEvent> for App {
         if self.state.is_some() {
             return;
         }
+        let wants = self.config.window.restore_session;
+        self.owns_session = wants && !crate::session::owned_elsewhere();
+        let fresh_launch = self.launch.profiles.is_empty() && self.launch.exec.is_none();
+        let restore = if self.owns_session && fresh_launch { crate::session::load() } else { None };
+        let size = restore.as_ref().map_or((self.config.window.width as f64, self.config.window.height as f64), |s| (s.width, s.height));
+        self.normal_size = Some(size);
         let attrs = Window::default_attributes()
             .with_title("nterm")
-            .with_inner_size(LogicalSize::new(self.config.window.width, self.config.window.height))
+            .with_inner_size(LogicalSize::new(size.0, size.1))
+            .with_maximized(restore.as_ref().is_some_and(|s| s.maximized))
             .with_min_inner_size(LogicalSize::new(420, 240))
             // nterm draws its own title bar: tabs and window controls live in it.
             .with_decorations(false)
@@ -2069,8 +2309,13 @@ impl ApplicationHandler<UserEvent> for App {
             focused: true,
             clipboard: arboard::Clipboard::new().ok(),
         });
-        for profile in self.launch.resolve(&self.config, &self.profiles) {
-            self.open_profile(profile);
+        if let Some(session) = restore {
+            self.restore_session(session);
+        }
+        if self.state.as_ref().is_some_and(|s| s.tabs.is_empty()) {
+            for profile in self.launch.resolve(&self.config, &self.profiles) {
+                self.open_profile(profile);
+            }
         }
         if self.state.as_ref().is_some_and(|s| s.tabs.is_empty()) {
             log::error!("no shell could be started");
@@ -2086,7 +2331,15 @@ impl ApplicationHandler<UserEvent> for App {
                     s.window.request_redraw();
                 }
             }
-            UserEvent::ConfigTick => self.reload_config(),
+            UserEvent::ConfigTick => {
+                self.reload_config();
+                self.send_pending();
+                self.session_tick += 1;
+                if self.session_tick >= crate::session::SAVE_EVERY.as_secs() as u32 {
+                    self.session_tick = 0;
+                    self.save_session(true);
+                }
+            }
             UserEvent::Toast(msg) => self.toast(msg),
             UserEvent::HistoryResults(generation, hits) => {
                 if let Some(state) = self.state.as_mut() {
@@ -2101,7 +2354,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.save_session(false);
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(state) = self.state.as_mut() {
                     state.renderer.resize(size.width, size.height);

@@ -259,6 +259,27 @@ pub fn run_installer(uninstall: bool, distros: &[String]) -> String {
     out
 }
 
+/// A git worktree / branch name for an agent's task: its first few words, lowercased
+/// and dashed ("Fix the login redirect bug" -> "fix-the-login-redirect").
+pub fn worktree_name(task: &str) -> String {
+    let words: Vec<String> = task
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut name = String::new();
+    for w in words {
+        if !name.is_empty() && name.len() + 1 + w.len() > 28 {
+            break;
+        }
+        if !name.is_empty() {
+            name.push('-');
+        }
+        name.push_str(&w[..w.len().min(28)]);
+    }
+    if name.is_empty() { "agent".into() } else { name }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +348,13 @@ mod tests {
         let mut s = None;
         apply_payloads(&mut s, vec!["nterm-claude;!!!".into()], SystemTime::now());
         assert!(s.is_none());
+    }
+
+    #[test]
+    fn worktree_names() {
+        assert_eq!(super::worktree_name("Fix the login redirect bug, please"), "fix-the-login-redirect-bug");
+        assert_eq!(super::worktree_name("  Add `--json` to nterm --version!"), "add-json-to-nterm-version");
+        assert_eq!(super::worktree_name("ünïcode only ✨"), "n-code-only");
+        assert_eq!(super::worktree_name("???"), "agent");
     }
 }

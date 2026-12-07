@@ -9,6 +9,7 @@ mod links;
 mod panes;
 mod input;
 mod search;
+mod session;
 
 use anyhow::Result;
 use winit::event_loop::EventLoop;

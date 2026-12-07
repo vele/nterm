@@ -247,6 +247,19 @@ fn drive_path(path: &str, root: &str) -> String {
     }
 }
 
+/// An argument (a prompt, say) quoted for a shell of this kind.
+pub fn shell_quote(kind: nterm_config::ProfileKind, s: &str) -> String {
+    use nterm_config::ProfileKind::*;
+    let s = s.replace(['\r', '\n'], " ");
+    match kind {
+        PowerShell => format!("'{}'", s.replace('\'', "''").replace(['\u{2018}', '\u{2019}'], "''")),
+        // cmd has no escape for a quote inside quotes.
+        Cmd => format!("\"{}\"", s.replace('"', "'")),
+        User | Unix if cfg!(windows) => format!("\"{}\"", s.replace('"', "'")),
+        Wsl | GitBash | User | Unix => format!("'{}'", s.replace('\'', "'\\''")),
+    }
+}
+
 fn posix_quote(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./-+:@%,=".contains(c)) {
         s.to_string()
@@ -325,6 +338,15 @@ mod tests {
         let out = mouse_report(MouseButton::Left, false, false, 4, 9, ModifiersState::empty(), TermMode::SGR_MOUSE);
         assert_eq!(out, Some(b"\x1b[<0;5;10m".to_vec()));
     }
+    #[test]
+    fn quoting_prompts() {
+        use nterm_config::ProfileKind::*;
+        assert_eq!(shell_quote(Wsl, "don't break $HOME"), r"'don'\''t break $HOME'");
+        assert_eq!(shell_quote(PowerShell, "it's $x"), "'it''s $x'");
+        assert_eq!(shell_quote(Cmd, r#"say "hi""#), r#""say 'hi'""#);
+        assert_eq!(shell_quote(Wsl, "two\nlines"), "'two lines'");
+    }
+
     #[test]
     fn dropped_paths() {
         use nterm_config::ProfileKind::*;

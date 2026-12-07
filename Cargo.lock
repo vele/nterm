@@ -1395,6 +1395,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "png",
  "pollster",
+ "serde",
+ "serde_json",
  "winit",
 ]
 

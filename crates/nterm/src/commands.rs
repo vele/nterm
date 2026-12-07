@@ -16,6 +16,9 @@ pub enum Action {
     Search,
     SearchHistory,
     Agents,
+    /// Ask for a task, then start Claude Code on it in a new git worktree.
+    NewAgent,
+    StartAgent(String),
     OpenGitHub,
     Copy,
     Paste,
@@ -55,6 +58,7 @@ pub fn actions() -> Vec<Command> {
         Command::new("Search scrollback", "Ctrl+Shift+F", Search),
         Command::new("Search history (all tabs, past days)", "Ctrl+Shift+F, Tab", SearchHistory),
         Command::new("Claude Code sessions", "Ctrl+Shift+A", Agents),
+        Command::new("New Claude agent in its own worktree", "Ctrl+Shift+N", NewAgent),
         Command::new("Open pull request / repo on GitHub", "Ctrl+Shift+G", OpenGitHub),
         Command::new("Split pane right", "Alt+Shift+=", SplitRight),
         Command::new("Split pane down", "Alt+Shift+-", SplitDown),
