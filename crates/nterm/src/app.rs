@@ -364,6 +364,8 @@ enum Prompt {
     VaultToken,
     /// The variable to put a secret in.
     EnvName,
+    /// A Telegram login step or message.
+    Telegram(crate::telegram::Ask),
 }
 
 /// A right-click menu: label, shortcut hint, and what picking it does (None = disabled).
@@ -469,6 +471,9 @@ pub struct App {
     secret_env: Option<crate::vault::Which>,
     /// Secret values to hide wherever they show on screen.
     masked: Vec<String>,
+    telegram: crate::telegram::TelegramWatcher,
+    /// Log out of Telegram needs a second click.
+    tg_logout_confirm: Option<Instant>,
     actions: nterm_git::actions::ActionsWatcher,
     /// The git panel's data for the focused pane's repository.
     git_panel: std::sync::Arc<std::sync::Mutex<GitPanel>>,
@@ -516,6 +521,13 @@ impl App {
             let _ = secrets_proxy.send_event(UserEvent::Git);
         });
 
+        let tg_proxy = std::sync::Mutex::new(proxy.clone());
+        let telegram = crate::telegram::TelegramWatcher::new(move || {
+            if let Ok(p) = tg_proxy.lock() {
+                let _ = p.send_event(UserEvent::Git);
+            }
+        });
+
         let actions_proxy = proxy.clone();
         let actions = nterm_git::actions::ActionsWatcher::new(move || {
             let _ = actions_proxy.send_event(UserEvent::Git);
@@ -555,6 +567,8 @@ impl App {
             secrets,
             secret_env: None,
             masked: Vec::new(),
+            telegram,
+            tg_logout_confirm: None,
             git_panel: Default::default(),
         }
     }
@@ -1476,6 +1490,14 @@ impl App {
                 }
                 return out;
             }
+            Some((Prompt::Telegram(ask), text)) => {
+                // The untrimmed text: a password or message keeps its spaces.
+                let raw = state.commands.as_ref().map(|p| p.query.clone()).unwrap_or_default();
+                if let Some((label, input)) = ask.submit(if matches!(ask, crate::telegram::Ask::Password | crate::telegram::Ask::Message) { &raw } else { text }) {
+                    out.push(Command::new(label, "Enter", Action::Telegram(input)));
+                }
+                return out;
+            }
             Some((Prompt::EnvName, name)) => {
                 let valid = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
                 if valid {
@@ -1625,6 +1647,7 @@ impl App {
                 }
                 SideTab::A32 => self.a32.set_active(true),
                 SideTab::Vault => self.secrets.set_active(true),
+                SideTab::Chat => {}
             }
         }
         self.relayout();
@@ -1704,6 +1727,12 @@ impl App {
                 self.toast(format!("This tab has ${name} ({})", d.label));
             }
         }
+    }
+
+    /// The side panel's tab labels; Chat carries its unread count.
+    fn side_labels(&self) -> Vec<String> {
+        let unread = self.telegram.get().unread();
+        SideTab::ALL.iter().map(|t| if *t == SideTab::Chat && unread > 0 { format!("Chat {unread}") } else { t.label().to_string() }).collect()
     }
 
     /// GitHub repositories for the CI tab: the focused pane's, the other panes',
@@ -1793,6 +1822,7 @@ impl App {
             SideTab::Ci => crate::sidepanel::ci(palette, &self.actions.get(), SystemTime::now()),
             SideTab::A32 => crate::sidepanel::a32(palette, &self.a32.get(), SystemTime::now()),
             SideTab::Vault => crate::sidepanel::vault(palette, &self.secrets.get()),
+            SideTab::Chat => crate::sidepanel::telegram(palette, &self.telegram.get(), self.config.window.side_panel_width.clamp(30, 120).saturating_sub(2)),
             SideTab::Git => {
                 let g = self.git_panel.lock().ok()?;
                 // The pane's repo status (PR, checks) only describes the pane's own folder.
@@ -1824,7 +1854,7 @@ impl App {
         }
         let Some(content) = self.side_content() else { return true };
         let view = nterm_render::SidePanelView { tabs: Vec::new(), active: 0, items: content.items.clone(), scroll: side.scroll, hover: None };
-        let view = nterm_render::SidePanelView { tabs: SideTab::labels(), ..view };
+        let view = nterm_render::SidePanelView { tabs: self.side_labels(), ..view };
         let hit = layout.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h);
         match hit {
             Some(nterm_render::SideHit::Tab(i)) => self.toggle_side(SideTab::ALL[i.min(SideTab::ALL.len() - 1)]),
@@ -1853,6 +1883,7 @@ impl App {
                     Some(SideTab::Ci) => self.actions.refresh(),
                     Some(SideTab::A32) => self.a32.refresh(),
                     Some(SideTab::Vault) => self.secrets.refresh(),
+                    Some(SideTab::Chat) => self.telegram.refresh(),
                     _ => self.usage.refresh(),
                 }
                 self.toast("Refreshing…");
@@ -1918,6 +1949,27 @@ impl App {
                 let Some(state) = self.state.as_mut() else { return };
                 state.commands = Some(PaletteState { prompt: Some(Prompt::EnvName), query: name, ..PaletteState::default() });
                 state.window.request_redraw();
+            }
+            SideDo::TgAsk(ask) => {
+                let Some(state) = self.state.as_mut() else { return };
+                state.commands = Some(PaletteState { prompt: Some(Prompt::Telegram(ask)), ..PaletteState::default() });
+                state.window.request_redraw();
+            }
+            SideDo::TgOpen(key) => {
+                self.telegram.open(key);
+                if let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
+                    side.scroll = 0;
+                }
+            }
+            SideDo::TgClose => self.telegram.close(),
+            SideDo::TgLogOut => {
+                if self.tg_logout_confirm.take().is_some_and(|at| at.elapsed() < Duration::from_secs(4)) {
+                    self.telegram.log_out();
+                    self.toast("Logged out of Telegram");
+                } else {
+                    self.tg_logout_confirm = Some(Instant::now());
+                    self.toast("Click Log out again to log nterm out of Telegram");
+                }
             }
             SideDo::LpFolder(f) => self.secrets.folder(f),
             SideDo::LpSelect(id) => self.secrets.select(id),
@@ -2419,6 +2471,17 @@ impl App {
             Action::VaultToken(token) => {
                 self.secrets.login(token);
                 self.toast("Logging in to Vault…");
+            }
+            Action::Telegram(input) => {
+                let next = matches!(input, crate::telegram::Input::ApiId(_));
+                self.telegram.input(input);
+                if next {
+                    // The hash comes right after the id.
+                    if let Some(state) = self.state.as_mut() {
+                        state.commands = Some(PaletteState { prompt: Some(Prompt::Telegram(crate::telegram::Ask::ApiHash)), ..PaletteState::default() });
+                        state.window.request_redraw();
+                    }
+                }
             }
             Action::SecretEnv(name) => {
                 if let Some(which) = self.secret_env.take() {
@@ -3332,10 +3395,11 @@ impl App {
         let layout_now = state.renderer.layout();
         if state.side.is_some() && layout_now.side.contains(x, y) {
             let content = self.side_content();
+            let labels = self.side_labels();
             let Some(state) = self.state.as_mut() else { return };
             let Some(side) = state.side.as_mut() else { return };
             let hover = content.and_then(|c| {
-                let view = nterm_render::SidePanelView { tabs: SideTab::labels(), active: 0, items: c.items, scroll: side.scroll, hover: None };
+                let view = nterm_render::SidePanelView { tabs: labels, active: 0, items: c.items, scroll: side.scroll, hover: None };
                 layout_now.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h)
             });
             if hover != side.hover {
@@ -3834,11 +3898,12 @@ impl App {
         self.a32.set_active(side_tab == Some(SideTab::A32));
         self.secrets.set_active(side_tab == Some(SideTab::Vault));
         self.take_secrets();
+        let labels = self.side_labels();
         let side_view = self.side_content().and_then(|c| {
             let side = self.state.as_ref()?.side.as_ref()?;
             let max = c.items.len().saturating_sub(1);
             Some(nterm_render::SidePanelView {
-                tabs: SideTab::labels(),
+                tabs: labels,
                 active: side.tab.index(),
                 items: c.items,
                 scroll: side.scroll.min(max),
@@ -3925,7 +3990,7 @@ impl App {
         let toast_view = toast.as_ref().map(|(m, t)| (m.as_str(), (t / 0.15).min(1.0).min((2.2 - t) / 0.4)));
 
         // A token being typed shows as dots.
-        let palette_items = state.commands.as_ref().map(|p| (if p.prompt == Some(Prompt::VaultToken) { "•".repeat(p.query.chars().count()) } else { p.query.clone() }, p.selected, p.prompt));
+        let palette_items = state.commands.as_ref().map(|p| (if p.prompt == Some(Prompt::VaultToken) || matches!(p.prompt, Some(Prompt::Telegram(a)) if a.secret()) { "•".repeat(p.query.chars().count()) } else { p.query.clone() }, p.selected, p.prompt));
         // Lock every visible pane once; the focused one also drives the cursor and search.
         let layout = state.renderer.layout();
         let (geoms, dividers) = state.tabs.get(state.active).map(|t| tab_geometry(&layout, t)).unwrap_or_default();
@@ -3975,6 +4040,7 @@ impl App {
                 Some(Prompt::Commit) => "Commit message…",
                 Some(Prompt::VaultToken) => "Paste a Vault token…",
                 Some(Prompt::EnvName) => "Environment variable name…",
+                Some(Prompt::Telegram(ask)) => ask.placeholder(),
                 None => PALETTE_PLACEHOLDER,
             };
             CommandsView { query, placeholder, items, selected }

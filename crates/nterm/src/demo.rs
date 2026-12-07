@@ -557,6 +557,29 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     ui.panes = vec![PaneView { term: &shown, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked }];
     ui.side_panel = Some(side(content.items, 4));
     save(dir, "vaultpanel.png", &r.render_to_rgba(&ui)?)?;
+
+    use crate::telegram::{Chat, Message as TgMessage, Stage, View as TgView};
+    let t = |mins: i64| chrono::Local::now().timestamp() - mins * 60;
+    let tg = TgView {
+        stage: Stage::Ready,
+        me: Some("You".into()),
+        chats: vec![
+            Chat { key: 1, name: "Maria".into(), unread: 2, last: "the deploy looks good, merging?".into(), last_at: t(2) },
+            Chat { key: 2, name: "Backend team".into(), unread: 0, last: "You: CI is green again".into(), last_at: t(25) },
+            Chat { key: 3, name: "Alex".into(), unread: 0, last: "thanks!".into(), last_at: t(180) },
+        ],
+        open: Some((1, "Maria".into())),
+        messages: vec![
+            TgMessage { from: "Maria".into(), me: false, text: "did the API release go out?".into(), at: t(9) },
+            TgMessage { from: "You".into(), me: true, text: "yes, 0.9.2 is on staging. CI was red for a bit because of a flaky test, re-ran it from the panel".into(), at: t(7) },
+            TgMessage { from: "Maria".into(), me: false, text: "the deploy looks good, merging?".into(), at: t(2) },
+        ],
+        error: None,
+        busy: false,
+    };
+    let content = crate::sidepanel::telegram(&p, &tg, 50);
+    ui.side_panel = Some(nterm_render::SidePanelView { tabs: crate::sidepanel::Tab::ALL.iter().map(|t| if *t == crate::sidepanel::Tab::Chat { "Chat 2".to_string() } else { t.label().to_string() }).collect(), ..side(content.items, 5) });
+    save(dir, "chatpanel.png", &r.render_to_rgba(&ui)?)?;
     drop(ui);
     r.set_side_panel(0);
     Ok(())

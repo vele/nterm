@@ -23,10 +23,11 @@ pub enum Tab {
     Ci,
     A32,
     Vault,
+    Chat,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Agents, Tab::Git, Tab::Ci, Tab::A32, Tab::Vault];
+    pub const ALL: [Tab; 6] = [Tab::Agents, Tab::Git, Tab::Ci, Tab::A32, Tab::Vault, Tab::Chat];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -35,6 +36,7 @@ impl Tab {
             Tab::Ci => "CI",
             Tab::A32 => "a32",
             Tab::Vault => "Vault",
+            Tab::Chat => "Chat",
         }
     }
 
@@ -81,6 +83,11 @@ pub enum Do {
     LpSelect(Option<String>),
     /// Open a shell tab with this typed at the prompt, not run.
     TypeInNewTab(String),
+    /// Ask for a Telegram login step or a message.
+    TgAsk(crate::telegram::Ask),
+    TgOpen(i64),
+    TgClose,
+    TgLogOut,
 }
 
 pub struct SidePanel {
@@ -725,6 +732,136 @@ pub fn vault(p: &Palette, x: &crate::vault::Secrets) -> Content {
     c
 }
 
+/// Telegram: logging in, the chat list, or one chat. `cols` is the panel's text width.
+pub fn telegram(p: &Palette, v: &crate::telegram::View, cols: usize) -> Content {
+    use crate::telegram::{Ask, Stage};
+    let fg = p.foreground;
+    let muted = mix(p.chrome, fg, 0.5);
+    let mut c = Content::default();
+    let title = match &v.me {
+        Some(me) => format!("TELEGRAM · {}", me.to_uppercase()),
+        None => "TELEGRAM".into(),
+    };
+    c.push(SideItem::Section(title), None);
+    if let Some(e) = &v.error {
+        for l in wrap(e, cols).into_iter().take(4) {
+            c.line(0, vec![s(l, p.colors[3])], Some(Do::Refresh));
+        }
+    }
+    let say = |c: &mut Content, text: &str| {
+        for l in wrap(text, cols) {
+            c.line(0, vec![s(l, muted)], None);
+        }
+    };
+    match &v.stage {
+        Stage::NoApp => {
+            say(&mut c, "Chat as yourself, right here. Telegram asks apps like nterm for an API id and hash: get yours at my.telegram.org, under API development tools (any app name works).");
+            c.buttons(vec![("Get an API id", Some(Do::OpenUrl("https://my.telegram.org/apps".into()))), ("Enter it", Some(Do::TgAsk(Ask::ApiId)))]);
+        }
+        Stage::Connecting => say(&mut c, "Connecting to Telegram…"),
+        Stage::NeedPhone => {
+            say(&mut c, "Log in with your phone number. Telegram sends a code to your other devices.");
+            c.buttons(vec![("Log in", Some(Do::TgAsk(Ask::Phone)))]);
+        }
+        Stage::NeedCode => {
+            say(&mut c, "Telegram sent you a login code (look in the Telegram app).");
+            c.buttons(vec![("Enter the code", Some(Do::TgAsk(Ask::Code))), ("Different number", Some(Do::TgAsk(Ask::Phone)))]);
+        }
+        Stage::NeedPassword(hint) => {
+            let hint = if hint.is_empty() { String::new() } else { format!(" (hint: {hint})") };
+            say(&mut c, &format!("Your account has a two-step verification password{hint}."));
+            c.buttons(vec![("Enter the password", Some(Do::TgAsk(Ask::Password)))]);
+        }
+        Stage::Ready => match &v.open {
+            Some((_, name)) => {
+                c.line(0, vec![s("↩ ", p.accent), s("chats", muted)], Some(Do::TgClose));
+                c.line(0, vec![b(name.clone(), fg)], None);
+                c.buttons(vec![("Reply", Some(Do::TgAsk(Ask::Message)))]);
+                if v.messages.is_empty() {
+                    say(&mut c, if v.busy { "Loading…" } else { "No messages." });
+                }
+                for m in &v.messages {
+                    let who = if m.me { p.accent } else { CLAUDE_COLOR };
+                    c.line(0, vec![b(m.from.clone(), who), s(format!("  {}", clock(m.at)), muted)], None);
+                    for l in wrap(&m.text, cols.saturating_sub(2)) {
+                        c.line(2, vec![s(l, fg)], None);
+                    }
+                }
+                if v.messages.len() > 4 {
+                    c.buttons(vec![("Reply", Some(Do::TgAsk(Ask::Message)))]);
+                }
+            }
+            None => {
+                if v.chats.is_empty() {
+                    say(&mut c, if v.busy { "Loading chats…" } else { "No chats." });
+                }
+                for ch in &v.chats {
+                    let open = Some(Do::TgOpen(ch.key));
+                    let mut head = vec![b(ch.name.clone(), fg)];
+                    if ch.unread > 0 {
+                        head.push(b(format!("  {}", ch.unread), p.accent));
+                    }
+                    if ch.last_at > 0 {
+                        head.push(s(format!("  {}", clock(ch.last_at)), muted));
+                    }
+                    c.line(0, head, open.clone());
+                    if !ch.last.is_empty() {
+                        c.line(2, vec![s(ch.last.clone(), if ch.unread > 0 { fg } else { muted })], open);
+                    }
+                }
+                c.push(SideItem::Gap, None);
+                c.buttons(vec![("Refresh", Some(Do::Refresh)), ("Log out", Some(Do::TgLogOut))]);
+            }
+        },
+    }
+    c
+}
+
+/// Today's messages by time, older ones by date.
+fn clock(at: i64) -> String {
+    use chrono::TimeZone;
+    let Some(t) = chrono::Local.timestamp_opt(at, 0).single() else { return String::new() };
+    if t.date_naive() == chrono::Local::now().date_naive() { t.format("%H:%M").to_string() } else { t.format("%b %d %H:%M").to_string() }
+}
+
+/// Word-wrap to `width` columns (long words are cut).
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split(' ') {
+            let mut word = word.to_string();
+            loop {
+                let need = if line.is_empty() { word.chars().count() } else { line.chars().count() + 1 + word.chars().count() };
+                if need <= width {
+                    if !line.is_empty() {
+                        line.push(' ');
+                    }
+                    line.push_str(&word);
+                    break;
+                }
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                    continue;
+                }
+                // A word longer than the line.
+                let head: String = word.chars().take(width).collect();
+                word = word.chars().skip(width).collect();
+                out.push(head);
+                if word.is_empty() {
+                    break;
+                }
+            }
+        }
+        out.push(line);
+    }
+    while out.last().is_some_and(String::is_empty) && out.len() > 1 {
+        out.pop();
+    }
+    out
+}
+
 fn load_color(p: &Palette, v: f32) -> Rgba {
     if v >= 0.9 {
         p.colors[1]
@@ -879,6 +1016,13 @@ mod tests {
         assert!(buttons.contains(&Do::CancelRun { repo: repo.clone(), id: 9 }));
         assert!(buttons.contains(&Do::Rerun { repo: repo.clone(), id: 8, failed_only: true }));
         assert!(!buttons.iter().any(|b| matches!(b, Do::Rerun { id: 7, .. })));
+    }
+
+    #[test]
+    fn wraps_words() {
+        assert_eq!(wrap("the quick brown fox jumps", 10), ["the quick", "brown fox", "jumps"]);
+        assert_eq!(wrap("abcdefghijklmnop", 8), ["abcdefgh", "ijklmnop"]);
+        assert_eq!(wrap("a\n\nb", 10), ["a", "", "b"]);
     }
 
     #[test]

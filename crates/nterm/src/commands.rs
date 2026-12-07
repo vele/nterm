@@ -62,6 +62,8 @@ pub enum Action {
     VaultToken(String),
     /// Open a tab with the secret being handed out in this variable.
     SecretEnv(String),
+    /// A Telegram login step or message, typed into the palette.
+    Telegram(crate::telegram::Input),
     /// Write the pane's scrollback to a text file.
     SaveScrollback,
     /// Ask for the active tab's color.

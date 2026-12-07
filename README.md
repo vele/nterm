@@ -51,7 +51,7 @@ so you can search back through days of output.
   types into every pane of a tab at once.
 - **Modern keyboard protocol.** Programs that ask get the kitty keyboard protocol, so
   Shift+Enter makes a new line in Claude Code and Ctrl+I is not Tab in neovim.
-- **A side panel for agents, git, CI, agent-32 and secrets.** Ctrl+Shift+A docks a panel listing every Claude
+- **A side panel for agents, git, CI, agent-32, secrets and Telegram.** Ctrl+Shift+A docks a panel listing every Claude
   Code session: what it's doing, its model, cost and context, its last prompt, and the
   agents it started (running ones first, with what each is doing). Your Claude plan usage
   sits on top: the 5-hour window and the week, read with Claude Code's own login.
@@ -71,6 +71,11 @@ so you can search back through days of output.
   shown: **Copy** puts one on the clipboard, kept out of Windows clipboard history, and
   clears it after 30 seconds; **Env** opens a tab with it in a variable. Every secret nterm
   hands out is drawn as dots wherever it appears in a pane and kept out of the history logs.
+  The **Chat** tab is Telegram as your own account (MTProto, no extra software): your
+  chats with unread counts, open one to read it and Reply from the palette. Logging in
+  takes an API id from [my.telegram.org](https://my.telegram.org/apps), your phone number,
+  the code Telegram sends and your 2FA password; the session is stored encrypted for your
+  Windows user (DPAPI), and Log out in the tab ends it.
 - **Tabs you can organize.** Right-click a tab to color it, move a pane into a tab of
   its own, close the others, or bring back a tab you closed. Right-click a command to
   copy it, copy just its output, or run it again.
@@ -86,6 +91,7 @@ so you can search back through days of output.
 | ![The theme builder](docs/themebuilder.png) | ![Claude sessions, agents and plan usage](docs/sidepanel.png) |
 | ![The git panel](docs/gitpanel.png) | ![GitHub Actions runs and deployments](docs/cipanel.png) |
 | ![agent-32 instances and their agents](docs/a32panel.png) | ![Vault and LastPass, with a secret masked in the pane](docs/vaultpanel.png) |
+| ![Telegram chats in the side panel](docs/chatpanel.png) | |
 
 These screenshots are rendered offscreen by `nterm --render-demo docs/`, from scripted
 scenes rather than a real session.
@@ -132,7 +138,7 @@ nterm -p Ubuntu -e claude       # run Claude Code inside the distro
 | Shift+Insert / Ctrl+Insert | Paste / copy. A screenshot on the clipboard is saved as a PNG and its path pasted, so Claude Code attaches it |
 | Ctrl+Shift+, | Theme builder: switch themes, edit colors, save your own |
 | Ctrl+Shift+A | Side panel: Claude sessions, their agents, plan usage |
-| Ctrl+Shift+G | Side panel: git status, branches, commits and git commands (its tabs also hold CI, a32 and Vault) |
+| Ctrl+Shift+G | Side panel: git status, branches, commits and git commands (its tabs also hold CI, a32, Vault and Telegram) |
 | The ⌄ button | Profile menu: PowerShell, cmd, Git Bash, every WSL distro |
 | Ctrl+Shift+W | Close the pane (the tab, if it's the last one) |
 | Middle-click a tab, or its × | Close the tab |
