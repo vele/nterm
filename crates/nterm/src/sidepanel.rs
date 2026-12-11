@@ -220,7 +220,7 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], now: SystemTime
         };
         let title = x.title.clone().unwrap_or_else(|| row.tab.clone());
         let mut head = vec![b(format!("{glyph} "), color), b(title.clone(), fg)];
-        if title != row.tab {
+        if !same_title(&title, &row.tab) {
             head.push(s(format!("  {}", row.tab), muted));
         }
         c.line(0, head, Some(Do::FocusPane(row.pane)));
@@ -1149,9 +1149,27 @@ fn repos_in(dir: &str, distro: Option<&str>) -> Vec<String> {
     out
 }
 
+/// Whether a tab's title only repeats the session's: Claude Code titles the tab with
+/// the session's name behind a status glyph or spinner ("✳ Fix login", "◑ Fix login").
+fn same_title(session: &str, tab: &str) -> bool {
+    let bare = |t: &str| t.trim_start_matches(|c: char| c.is_whitespace() || (!c.is_ascii() && !c.is_alphanumeric())).trim().to_lowercase();
+    let tab = bare(tab);
+    tab.is_empty() || tab == bare(session)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_titles_that_repeat_the_session() {
+        assert!(same_title("status % (Branch)", "◑ status % (Branch)"));
+        assert!(same_title("All available CI jobs", "✳ All available CI jobs"));
+        assert!(same_title("Fix login", "⠂ Fix login"));
+        assert!(same_title("Fix login", "Fix login"));
+        assert!(!same_title("Fix login", "~/src/app"));
+        assert!(!same_title("Fix login", "(Fix) login"));
+    }
 
     #[test]
     fn chat_view() {

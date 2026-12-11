@@ -11,7 +11,7 @@ anyhow = "1.0.105"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 cosmic-text = "0.19.0"
 log = "0.4.35"
-nterm-config = { version = "0.14.3", path = "../nterm-config" }
-nterm-term = { version = "0.14.3", path = "../nterm-term" }
+nterm-config = { version = "0.14.4", path = "../nterm-config" }
+nterm-term = { version = "0.14.4", path = "../nterm-term" }
 wgpu = "31.0.1"
 winit = "0.30"
