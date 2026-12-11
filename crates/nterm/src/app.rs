@@ -293,13 +293,14 @@ fn saved_node(tab: &Tab, node: &Node, with_claude: bool) -> SavedNode {
     match node {
         Node::Leaf(id) => {
             let Some(slot) = tab.index_of(*id).map(|i| &tab.slots[i]) else {
-                return SavedNode::Pane { profile: tab.pane().profile.name.clone(), cwd: None, claude: None, distro: None };
+                return SavedNode::Pane { profile: tab.pane().profile.name.clone(), cwd: None, claude: None, distro: None, mode: None };
             };
             // Claude resumes per project, so its directory wins over the shell's.
             let claude = slot.claude.as_ref().filter(|c| with_claude && c.status != nterm_claude::Status::Ended);
             let cwd = claude.and_then(|c| c.cwd.clone()).or_else(|| slot.pane.signals.lock().cwd.clone());
             let distro = claude.and_then(|c| c.wsl_distro.clone()).filter(|_| slot.pane.profile.kind != ProfileKind::Wsl);
-            SavedNode::Pane { profile: slot.pane.profile.name.clone(), cwd, claude: claude.and_then(|c| c.session_id.clone()), distro }
+            let mode = claude.and_then(|c| if c.skip_permissions { Some("bypassPermissions".into()) } else { c.permission_mode.clone() });
+            SavedNode::Pane { profile: slot.pane.profile.name.clone(), cwd, claude: claude.and_then(|c| c.session_id.clone()), distro, mode }
         }
         Node::Split { dir, ratio, a, b } => SavedNode::Split {
             dir: (*dir).into(),
@@ -920,7 +921,7 @@ impl App {
     /// Start the panes of a saved split tree; slots come out in left-to-right order.
     fn restore_node(&mut self, node: &SavedNode, slots: &mut Vec<Slot>) -> Option<Node> {
         match node {
-            SavedNode::Pane { profile, cwd, claude, distro } => {
+            SavedNode::Pane { profile, cwd, claude, distro, mode } => {
                 let fallback = self.config.default_profile_index(&self.profiles);
                 let i = restore_profile(&self.profiles, profile, cwd.as_deref(), distro.as_deref(), fallback, self.wsl_profile_index());
                 let mut profile = self.profiles.get(i)?.clone();
@@ -928,8 +929,8 @@ impl App {
                     start_in(&mut profile, cwd);
                 }
                 let mut slot = self.spawn(&profile)?;
-                if let Some(id) = claude.as_deref().filter(|id| self.config.window.restore_claude && crate::session::valid_claude_id(id)) {
-                    slot.pending = Some((format!("claude --resume {id}\r"), Instant::now()));
+                if let Some(cmd) = claude.as_deref().filter(|_| self.config.window.restore_claude).and_then(|id| crate::session::resume_command(id, mode.as_deref())) {
+                    slot.pending = Some((format!("{cmd}\r"), Instant::now()));
                 }
                 let id = slot.pane.id;
                 slots.push(slot);

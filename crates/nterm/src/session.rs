@@ -58,6 +58,10 @@ pub enum SavedNode {
         /// (`wsl` typed into PowerShell).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         distro: Option<String>,
+        /// Claude's permission mode (`bypassPermissions` for `--dangerously-skip-permissions`),
+        /// so it resumes the way it was started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
     Split {
         dir: SavedDir,
@@ -154,6 +158,23 @@ pub fn valid_claude_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// What to type to resume Claude session `id`, in the permission mode it had.
+/// Only known modes become flags: the file is typed into a shell.
+pub fn resume_command(id: &str, mode: Option<&str>) -> Option<String> {
+    if !valid_claude_id(id) {
+        return None;
+    }
+    let flag = match mode {
+        Some("bypassPermissions") => " --dangerously-skip-permissions",
+        Some("acceptEdits") => " --permission-mode acceptEdits",
+        Some("plan") => " --permission-mode plan",
+        Some("auto") => " --permission-mode auto",
+        Some("dontAsk") => " --permission-mode dontAsk",
+        _ => "",
+    };
+    Some(format!("claude --resume {id}{flag}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,7 +188,7 @@ mod tests {
             width: 1280.0,
             height: 800.0,
             tabs: vec![
-                SavedTab { name: None, zoomed: false, focus: 0, color: None, tree: SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/home/me".into()), claude: None, distro: None } },
+                SavedTab { name: None, zoomed: false, focus: 0, color: None, tree: SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/home/me".into()), claude: None, distro: None, mode: None } },
                 SavedTab {
                     name: Some("work".into()),
                     zoomed: true,
@@ -176,12 +197,13 @@ mod tests {
                     tree: SavedNode::Split {
                         dir: SavedDir::Right,
                         ratio: 0.6,
-                        a: Box::new(SavedNode::Pane { profile: "PowerShell".into(), cwd: Some(r"C:\src".into()), claude: None, distro: None }),
+                        a: Box::new(SavedNode::Pane { profile: "PowerShell".into(), cwd: Some(r"C:\src".into()), claude: None, distro: None, mode: None }),
                         b: Box::new(SavedNode::Pane {
                             profile: "Ubuntu".into(),
                             cwd: None,
                             claude: Some("0b9a7c4e-1f2d-4e5a-9c3b-7d8e6f5a4b3c".into()),
                             distro: Some("Ubuntu".into()),
+                            mode: Some("bypassPermissions".into()),
                         }),
                     },
                 },
@@ -196,7 +218,18 @@ mod tests {
     fn reads_sessions_saved_before_distro() {
         let json = r#"{"kind":"pane","profile":"Windows PowerShell","cwd":"/home/me/src","claude":"abc"}"#;
         let node: SavedNode = serde_json::from_str(json).unwrap();
-        assert_eq!(node, SavedNode::Pane { profile: "Windows PowerShell".into(), cwd: Some("/home/me/src".into()), claude: Some("abc".into()), distro: None });
+        assert_eq!(node, SavedNode::Pane { profile: "Windows PowerShell".into(), cwd: Some("/home/me/src".into()), claude: Some("abc".into()), distro: None, mode: None });
+    }
+
+    #[test]
+    fn resumes_in_the_same_permission_mode() {
+        let id = "0b9a7c4e-1f2d-4e5a-9c3b-7d8e6f5a4b3c";
+        assert_eq!(resume_command(id, Some("bypassPermissions")).unwrap(), format!("claude --resume {id} --dangerously-skip-permissions"));
+        assert_eq!(resume_command(id, Some("plan")).unwrap(), format!("claude --resume {id} --permission-mode plan"));
+        assert_eq!(resume_command(id, Some("default")).unwrap(), format!("claude --resume {id}"));
+        assert_eq!(resume_command(id, Some("x; rm -rf ~")).unwrap(), format!("claude --resume {id}"));
+        assert_eq!(resume_command(id, None).unwrap(), format!("claude --resume {id}"));
+        assert!(resume_command("x; rm", None).is_none());
     }
 
     #[test]

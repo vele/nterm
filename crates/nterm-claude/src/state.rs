@@ -113,6 +113,9 @@ pub struct ClaudeSession {
     /// The WSL distro Claude Code runs in, if any.
     pub wsl_distro: Option<String>,
     pub permission_mode: Option<String>,
+    /// Claude was started with `--dangerously-skip-permissions` (it has been in
+    /// `bypassPermissions`, even if Shift+Tab has since moved it to another mode).
+    pub skip_permissions: bool,
     /// Model id, such as `claude-opus-5-5`.
     pub model_id: Option<String>,
     /// Model display name from the status line, such as `Opus`.
@@ -159,6 +162,7 @@ impl ClaudeSession {
             transcript_path: None,
             wsl_distro: None,
             permission_mode: None,
+            skip_permissions: false,
             model_id: None,
             model: None,
             status: Status::Idle,
@@ -203,6 +207,8 @@ impl ClaudeSession {
             fresh.wsl_distro = self.wsl_distro.take();
             fresh.cwd = self.cwd.take();
             fresh.context_window_size = self.context_window_size;
+            // `/clear` keeps the process and its flags; an ended one doesn't.
+            fresh.skip_permissions = self.skip_permissions && self.status != Status::Ended;
             *self = fresh;
         }
 
@@ -212,6 +218,7 @@ impl ClaudeSession {
         set_if_some(&mut self.transcript_path, &msg.transcript_path);
         set_if_some(&mut self.wsl_distro, &msg.wsl_distro);
         set_if_some(&mut self.permission_mode, &msg.permission_mode);
+        self.skip_permissions |= self.permission_mode.as_deref() == Some("bypassPermissions");
         if let Some(sl) = &msg.statusline {
             self.apply_statusline(sl);
         }
@@ -811,6 +818,22 @@ mod tests {
 
     fn feed(session: &mut ClaudeSession, secs: u64, json: &str) {
         session.apply(&parse_json(json).unwrap(), at(secs));
+    }
+
+    #[test]
+    fn remembers_skip_permissions_across_mode_changes() {
+        let mut s = ClaudeSession::new(at(0));
+        feed(&mut s, 0, r#"{"session_id":"s1","hook_event_name":"SessionStart","permission_mode":"bypassPermissions"}"#);
+        feed(&mut s, 1, r#"{"session_id":"s1","hook_event_name":"UserPromptSubmit","prompt":"x","permission_mode":"plan"}"#);
+        assert_eq!(s.permission_mode.as_deref(), Some("plan"));
+        assert!(s.skip_permissions);
+        // `/clear`: same process, same flags.
+        feed(&mut s, 2, r#"{"session_id":"s2","hook_event_name":"SessionStart","permission_mode":"default"}"#);
+        assert!(s.skip_permissions);
+        // A new claude after this one ended may not have them.
+        feed(&mut s, 3, r#"{"session_id":"s2","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}"#);
+        feed(&mut s, 4, r#"{"session_id":"s3","hook_event_name":"SessionStart","permission_mode":"default"}"#);
+        assert!(!s.skip_permissions);
     }
 
     #[test]

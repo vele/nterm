@@ -273,8 +273,10 @@ it yourself.
 
 **Sessions come back.** nterm saves its tabs, splits, directories and tab names every few
 seconds and when the window closes, and reopens them next time. A pane that was running
-Claude Code gets `claude --resume <session>` typed into it, so the conversation picks up
-where it was. Closing every tab starts the next launch fresh. Turn either part off with
+Claude Code gets `claude --resume <session>` typed into it, in the same permission mode
+(`--dangerously-skip-permissions` if it was started with it) and, when `wsl` was typed into
+a PowerShell tab, inside WSL in the project's directory. The conversation picks up where it
+was. Closing every tab starts the next launch fresh. Turn either part off with
 `restore_session = false` or `restore_claude = false` under `[window]`.
 
 ### GitHub
