@@ -64,7 +64,7 @@ impl Default for PanelsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct NotificationsConfig {
-    /// Show desktop notifications at all (otherwise only the taskbar flashes).
+    /// Show desktop notifications at all.
     pub enabled: bool,
     /// Notify when a command that ran at least this many seconds finishes while you
     /// aren't looking at it (needs shell integration). 0 turns it off.
@@ -79,7 +79,7 @@ pub struct NotificationsConfig {
 
 impl Default for NotificationsConfig {
     fn default() -> Self {
-        Self { enabled: true, command_seconds: 10, claude: true, programs: true, flash_taskbar: true }
+        Self { enabled: true, command_seconds: 10, claude: true, programs: true, flash_taskbar: false }
     }
 }
 
@@ -496,11 +496,11 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # days = 14
 
 [notifications]
-# enabled = true          # desktop notifications (otherwise just the taskbar flash)
+# enabled = true          # desktop notifications
 # command_seconds = 10    # a command that ran this long finished while you were elsewhere
 # claude = true           # Claude Code finished or needs you, while nterm isn't focused
 # programs = true         # programs may notify (OSC 777;notify, OSC 9)
-# flash_taskbar = true    # flash the taskbar button while nterm isn't focused
+# flash_taskbar = false   # flash the taskbar button while nterm isn't focused
 
 [theme]
 # name = "nterm"   # or hyper, midnight, ember, tokyo-night, catppuccin-mocha, dracula, gruvbox-dark, nord, solarized-light
