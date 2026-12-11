@@ -73,11 +73,13 @@ pub struct NotificationsConfig {
     pub claude: bool,
     /// Let programs notify through `OSC 777;notify` and `OSC 9`.
     pub programs: bool,
+    /// Flash the taskbar button while nterm isn't focused and something wants you.
+    pub flash_taskbar: bool,
 }
 
 impl Default for NotificationsConfig {
     fn default() -> Self {
-        Self { enabled: true, command_seconds: 10, claude: true, programs: true }
+        Self { enabled: true, command_seconds: 10, claude: true, programs: true, flash_taskbar: true }
     }
 }
 
@@ -498,6 +500,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # command_seconds = 10    # a command that ran this long finished while you were elsewhere
 # claude = true           # Claude Code finished or needs you, while nterm isn't focused
 # programs = true         # programs may notify (OSC 777;notify, OSC 9)
+# flash_taskbar = true    # flash the taskbar button while nterm isn't focused
 
 [theme]
 # name = "nterm"   # or hyper, midnight, ember, tokyo-night, catppuccin-mocha, dracula, gruvbox-dark, nord, solarized-light

@@ -262,7 +262,7 @@ When Claude runs in a tab:
 - The status bar shows the model, what it's doing (e.g. "Edit src/app.rs"), running
   subagents, cost and context use.
 - Ctrl+Shift+A opens the side panel with every session and its agents; click one to jump to it.
-- The taskbar flashes when a background session finishes or asks for something.
+- The taskbar flashes when a background session finishes or asks for something while nterm isn't focused (`flash_taskbar = false` under `[notifications]` turns that off).
 
 **Parallel agents.** Ctrl+Shift+N (or "New Claude agent in its own worktree" in the
 palette) asks for a task, then opens a tab in the current repo running

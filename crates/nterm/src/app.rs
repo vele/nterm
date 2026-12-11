@@ -326,6 +326,16 @@ fn restore_profile(profiles: &[Profile], saved: &str, cwd: Option<&str>, distro:
         .unwrap_or(i)
 }
 
+/// Flash the taskbar button, only while the window isn't focused: Windows stops
+/// the flash when the window gains focus, so a flash started while it's already
+/// focused would stay lit until you leave and come back. Inside the window, the tab's
+/// activity dot does that job.
+fn flash(state: &WindowState, config: &Config) {
+    if !state.focused && config.notifications.flash_taskbar {
+        state.window.request_user_attention(Some(UserAttentionType::Informational));
+    }
+}
+
 /// Start `profile` in `cwd` (a path as the shell reported it).
 fn start_in(profile: &mut Profile, cwd: &str) {
     if profile.kind == ProfileKind::Wsl {
@@ -1123,7 +1133,7 @@ impl App {
                 if index != state.active {
                     tab.activity = true;
                 }
-                state.window.request_user_attention(Some(UserAttentionType::Informational));
+                flash(state, &self.config);
                 if !state.focused {
                     self.notify(id, &title, &body);
                 } else {
@@ -1138,7 +1148,7 @@ impl App {
                     self.toast(if body.is_empty() { title } else { format!("{title}: {body}") });
                 } else {
                     if let Some(state) = self.state.as_ref() {
-                        state.window.request_user_attention(Some(UserAttentionType::Informational));
+                        flash(state, &self.config);
                     }
                     self.notify(id, &title, &body);
                 }
@@ -1292,9 +1302,7 @@ impl App {
                     state.bell = Some((id, Instant::now()));
                     state.window.request_redraw();
                 }
-                if !state.focused || !is_active {
-                    state.window.request_user_attention(Some(UserAttentionType::Informational));
-                }
+                flash(state, &self.config);
             }
             TermEvent::ChildExit(status) => {
                 slot.exit_code = status.code();
@@ -4105,7 +4113,7 @@ impl App {
             }
         }
         if attention {
-            state.window.request_user_attention(Some(UserAttentionType::Informational));
+            flash(state, &self.config);
         }
         if self.config.notifications.claude {
             for (id, head, body) in notes {
