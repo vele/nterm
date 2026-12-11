@@ -24,11 +24,10 @@ pub enum Tab {
     Ci,
     A32,
     Vault,
-    Chat,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [Tab::Agents, Tab::Git, Tab::Ci, Tab::A32, Tab::Vault, Tab::Chat];
+    pub const ALL: [Tab; 5] = [Tab::Agents, Tab::Git, Tab::Ci, Tab::A32, Tab::Vault];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -37,7 +36,6 @@ impl Tab {
             Tab::Ci => "CI",
             Tab::A32 => "a32",
             Tab::Vault => "Vault",
-            Tab::Chat => "Chat",
         }
     }
 
@@ -84,15 +82,6 @@ pub enum Do {
     LpSelect(Option<String>),
     /// Open a shell tab with this typed at the prompt, not run.
     TypeInNewTab(String),
-    /// Ask for a Telegram login step or a message.
-    TgAsk(crate::telegram::Ask),
-    TgOpen(i64),
-    /// Load the open chat's earlier messages.
-    TgOlder,
-    TgClose,
-    TgLogOut,
-    /// Put the keyboard in the message box.
-    TgType,
 }
 
 #[derive(Default)]
@@ -100,12 +89,6 @@ pub struct SidePanel {
     pub tab: Tab,
     pub scroll: usize,
     pub hover: Option<SideHit>,
-    /// Typing goes to the chat's message box instead of the pane.
-    pub typing: bool,
-    /// The chat list's scroll, kept while a chat is open.
-    pub list_scroll: usize,
-    /// The newest message when last drawn, to keep the view still when more arrive.
-    pub newest: Option<i32>,
 }
 
 /// Rows plus what each row and button does.
@@ -114,14 +97,6 @@ pub struct Content {
     pub items: Vec<SideItem>,
     pub rows: Vec<Option<Do>>,
     pub buttons: Vec<Vec<Option<Do>>>,
-    /// Items pinned at the top.
-    pub header: usize,
-    /// Anchored to the bottom, like a chat.
-    pub from_bottom: bool,
-    /// A message box at the bottom, with this placeholder.
-    pub composer: Option<String>,
-    /// The message each item shows, in a chat.
-    pub msg: Vec<Option<i32>>,
 }
 
 impl Content {
@@ -129,15 +104,6 @@ impl Content {
         self.items.push(item);
         self.rows.push(action);
         self.buttons.push(Vec::new());
-        self.msg.push(None);
-    }
-
-    /// Items after the last one showing message `id` (all of them if it's gone).
-    pub fn after(&self, id: i32) -> usize {
-        match self.msg.iter().rposition(|m| *m == Some(id)) {
-            Some(i) => self.items.len() - 1 - i,
-            None => 0,
-        }
     }
 
     fn line(&mut self, indent: u8, spans: Vec<(String, Rgba, bool)>, action: Option<Do>) {
@@ -149,7 +115,6 @@ impl Content {
         self.items.push(SideItem::Buttons(bs.iter().map(|(l, a)| (l.to_string(), a.is_some())).collect()));
         self.rows.push(None);
         self.buttons.push(bs.into_iter().map(|(_, a)| a).collect());
-        self.msg.push(None);
     }
 
     /// What a click on `hit` does.
@@ -157,7 +122,6 @@ impl Content {
         match hit {
             SideHit::Row(i) => self.rows.get(i).cloned().flatten(),
             SideHit::Button(i, j) => self.buttons.get(i).and_then(|b| b.get(j)).cloned().flatten(),
-            SideHit::Composer => self.composer.as_ref().map(|_| Do::TgType),
             _ => None,
         }
     }
@@ -839,196 +803,6 @@ pub fn vault(p: &Palette, x: &crate::vault::Secrets) -> Content {
     c
 }
 
-/// Telegram: logging in, the chat list, or one chat. `cols` is the panel's text width.
-pub fn telegram(p: &Palette, v: &crate::telegram::View, cols: usize) -> Content {
-    use crate::telegram::{Ask, Stage};
-    let fg = p.foreground;
-    let muted = mix(p.chrome, fg, 0.5);
-    let mut c = Content::default();
-    let title = match &v.me {
-        Some(me) => format!("TELEGRAM · {}", me.to_uppercase()),
-        None => "TELEGRAM".into(),
-    };
-    c.push(SideItem::Section(title), None);
-    if let Some(e) = &v.error {
-        for l in wrap(e, cols).into_iter().take(4) {
-            c.line(0, vec![s(l, p.colors[3])], Some(Do::Refresh));
-        }
-    }
-    let say = |c: &mut Content, text: &str| {
-        for l in wrap(text, cols) {
-            c.line(0, vec![s(l, muted)], None);
-        }
-    };
-    match &v.stage {
-        Stage::NoApp => {
-            say(&mut c, "Chat as yourself, right here. Telegram asks apps like nterm for an API id and hash: get yours at my.telegram.org, under API development tools (any app name works).");
-            c.buttons(vec![("Get an API id", Some(Do::OpenUrl("https://my.telegram.org/apps".into()))), ("Enter it", Some(Do::TgAsk(Ask::ApiId)))]);
-        }
-        Stage::Connecting => say(&mut c, "Connecting to Telegram…"),
-        Stage::NeedPhone => {
-            say(&mut c, "Log in with your phone number. Telegram sends a code to your other devices.");
-            c.buttons(vec![("Log in", Some(Do::TgAsk(Ask::Phone)))]);
-        }
-        Stage::NeedCode => {
-            say(&mut c, "Telegram sent you a login code (look in the Telegram app).");
-            c.buttons(vec![("Enter the code", Some(Do::TgAsk(Ask::Code))), ("Different number", Some(Do::TgAsk(Ask::Phone)))]);
-        }
-        Stage::NeedPassword(hint) => {
-            let hint = if hint.is_empty() { String::new() } else { format!(" (hint: {hint})") };
-            say(&mut c, &format!("Your account has a two-step verification password{hint}."));
-            c.buttons(vec![("Enter the password", Some(Do::TgAsk(Ask::Password)))]);
-        }
-        Stage::Ready => match &v.open {
-            Some((_, name)) => {
-                // Pinned: the way back and who you're talking to.
-                c.items.clear();
-                c.rows.clear();
-                c.buttons.clear();
-                c.msg.clear();
-                c.line(0, vec![s("← ", p.accent), b(name.clone(), fg), s("  all chats", muted)], Some(Do::TgClose));
-                c.push(SideItem::Gap, None);
-                if let Some(e) = &v.error {
-                    for l in wrap(e, cols).into_iter().take(3) {
-                        c.line(0, vec![s(l, p.colors[3])], Some(Do::Refresh));
-                    }
-                }
-                c.header = c.items.len();
-                c.from_bottom = true;
-                c.composer = Some("Message… (Enter sends, Shift+Enter new line, Esc back to the terminal)".into());
-                if v.loading_older {
-                    c.line(0, vec![s("Loading earlier messages…", muted)], None);
-                } else if v.more {
-                    c.line(0, vec![s("↑ earlier messages", p.accent)], Some(Do::TgOlder));
-                } else if !v.messages.is_empty() {
-                    c.line(0, vec![s("The start of the chat.", muted)], None);
-                }
-                if v.messages.is_empty() {
-                    say(&mut c, if v.busy { "Loading…" } else { "No messages yet. Say hi." });
-                }
-                let mut prev: Option<&crate::telegram::Message> = None;
-                for m in &v.messages {
-                    let new_day = prev.is_none_or(|p| day(p.at) != day(m.at));
-                    if new_day {
-                        c.push(SideItem::Gap, None);
-                        let label = format!(" {} ", day_label(m.at));
-                        let side = cols.saturating_sub(label.chars().count()) / 2;
-                        c.line(0, vec![s(format!("{}{label}{}", "─".repeat(side), "─".repeat(side)), muted)], None);
-                    }
-                    // A name and time only where the sender changes or a while has passed.
-                    let grouped = !new_day && prev.is_some_and(|p| p.from == m.from && m.at - p.at < 5 * 60);
-                    if !grouped {
-                        if !new_day {
-                            c.push(SideItem::Gap, None);
-                        }
-                        let who = if m.me { p.accent } else { CLAUDE_COLOR };
-                        c.line(0, vec![b(m.from.clone(), who), s(format!("  {}", hm(m.at)), muted)], None);
-                        c.msg[c.items.len() - 1] = Some(m.id);
-                    }
-                    for l in wrap(&m.text, cols.saturating_sub(2)) {
-                        c.line(2, vec![s(l, fg)], None);
-                        c.msg[c.items.len() - 1] = Some(m.id);
-                    }
-                    prev = Some(m);
-                }
-            }
-            None => {
-                if v.chats.is_empty() {
-                    say(&mut c, if v.busy { "Loading chats…" } else { "No chats." });
-                }
-                for ch in &v.chats {
-                    let open = Some(Do::TgOpen(ch.key));
-                    let mut head = vec![b(ch.name.clone(), fg)];
-                    if ch.unread > 0 {
-                        head.push(b(format!("  {}", ch.unread), p.accent));
-                    }
-                    if ch.last_at > 0 {
-                        head.push(s(format!("  {}", clock(ch.last_at)), muted));
-                    }
-                    c.line(0, head, open.clone());
-                    if !ch.last.is_empty() {
-                        c.line(2, vec![s(ch.last.clone(), if ch.unread > 0 { fg } else { muted })], open);
-                    }
-                }
-                c.push(SideItem::Gap, None);
-                c.buttons(vec![("Refresh", Some(Do::Refresh)), ("Log out", Some(Do::TgLogOut))]);
-            }
-        },
-    }
-    c
-}
-
-fn local(at: i64) -> Option<chrono::DateTime<chrono::Local>> {
-    use chrono::TimeZone;
-    chrono::Local.timestamp_opt(at, 0).single()
-}
-
-fn day(at: i64) -> Option<chrono::NaiveDate> {
-    local(at).map(|t| t.date_naive())
-}
-
-fn hm(at: i64) -> String {
-    local(at).map(|t| t.format("%H:%M").to_string()).unwrap_or_default()
-}
-
-/// Today, Yesterday, or the date.
-fn day_label(at: i64) -> String {
-    let Some(d) = day(at) else { return String::new() };
-    let today = chrono::Local::now().date_naive();
-    if d == today {
-        "Today".into()
-    } else if today.pred_opt() == Some(d) {
-        "Yesterday".into()
-    } else {
-        local(at).map(|t| t.format("%a %b %d").to_string()).unwrap_or_default()
-    }
-}
-
-/// Today's messages by time, older ones by date.
-fn clock(at: i64) -> String {
-    use chrono::TimeZone;
-    let Some(t) = chrono::Local.timestamp_opt(at, 0).single() else { return String::new() };
-    if t.date_naive() == chrono::Local::now().date_naive() { t.format("%H:%M").to_string() } else { t.format("%b %d %H:%M").to_string() }
-}
-
-/// Word-wrap to `width` columns (long words are cut).
-pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(8);
-    let mut out = Vec::new();
-    for para in text.lines() {
-        let mut line = String::new();
-        for word in para.split(' ') {
-            let mut word = word.to_string();
-            loop {
-                let need = if line.is_empty() { word.chars().count() } else { line.chars().count() + 1 + word.chars().count() };
-                if need <= width {
-                    if !line.is_empty() {
-                        line.push(' ');
-                    }
-                    line.push_str(&word);
-                    break;
-                }
-                if !line.is_empty() {
-                    out.push(std::mem::take(&mut line));
-                    continue;
-                }
-                // A word longer than the line.
-                let head: String = word.chars().take(width).collect();
-                word = word.chars().skip(width).collect();
-                out.push(head);
-                if word.is_empty() {
-                    break;
-                }
-            }
-        }
-        out.push(line);
-    }
-    while out.last().is_some_and(String::is_empty) && out.len() > 1 {
-        out.pop();
-    }
-    out
-}
-
 fn load_color(p: &Palette, v: f32) -> Rgba {
     if v >= 0.9 {
         p.colors[1]
@@ -1172,27 +946,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_view() {
-        use crate::telegram::{Message, Stage, View};
-        let p = Palette::from_theme(&nterm_config::Theme::default());
-        let now = chrono::Local::now().timestamp();
-        let m = |id, from: &str, at| Message { id, from: from.into(), me: from == "You", text: format!("msg {id}"), at };
-        let mut v = View { stage: Stage::Ready, open: Some((1, "Maria".into())), more: true, ..View::default() };
-        v.messages = vec![m(1, "Maria", now - 600), m(2, "Maria", now - 590), m(3, "You", now - 500)];
-        let c = telegram(&p, &v, 40);
-        assert!(c.from_bottom && c.composer.is_some());
-        // The way back is pinned; earlier messages load from the first scrolling row.
-        assert_eq!(c.rows[0], Some(Do::TgClose));
-        assert_eq!(c.rows[c.header], Some(Do::TgOlder));
-        // Maria's two messages share one name line.
-        let names = c.items.iter().filter(|i| matches!(i, SideItem::Line { spans, .. } if spans[0].0 == "Maria")).count();
-        assert_eq!(names, 1);
-        assert_eq!(c.after(3), 0);
-        assert_eq!(c.after(2), 3);
-        assert_eq!(c.action(SideHit::Composer), Some(Do::TgType));
-    }
-
-    #[test]
     fn ci_runs() {
         use nterm_git::actions::{Job, RepoActions, Run};
         let p = Palette::from_theme(&nterm_config::Theme::default());
@@ -1229,13 +982,6 @@ mod tests {
         assert!(buttons.contains(&Do::Rerun { repo: repo.clone(), id: 8, failed_only: true }));
         assert!(!buttons.iter().any(|b| matches!(b, Do::Rerun { id: 7, .. })));
         assert!(!c.items.iter().any(|i| matches!(i, SideItem::Section(t) if t.contains("QUIET"))));
-    }
-
-    #[test]
-    fn wraps_words() {
-        assert_eq!(wrap("the quick brown fox jumps", 10), ["the quick", "brown fox", "jumps"]);
-        assert_eq!(wrap("abcdefghijklmnop", 8), ["abcdefgh", "ijklmnop"]);
-        assert_eq!(wrap("a\n\nb", 10), ["a", "", "b"]);
     }
 
     #[test]

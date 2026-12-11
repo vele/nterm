@@ -1,6 +1,5 @@
 //! The window, its tabs, and routing of input and terminal events.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -401,8 +400,6 @@ enum Prompt {
     VaultToken,
     /// The variable to put a secret in.
     EnvName,
-    /// A Telegram login step or message.
-    Telegram(crate::telegram::Ask),
 }
 
 /// A right-click menu: label, shortcut hint, and what picking it does (None = disabled).
@@ -508,11 +505,6 @@ pub struct App {
     secret_env: Option<crate::vault::Which>,
     /// Secret values to hide wherever they show on screen.
     masked: Vec<String>,
-    telegram: crate::telegram::TelegramWatcher,
-    /// Log out of Telegram needs a second click.
-    tg_logout_confirm: Option<Instant>,
-    /// What's typed in each Telegram chat's message box.
-    tg_drafts: HashMap<i64, String>,
     actions: nterm_git::actions::ActionsWatcher,
     /// The git panel's data for the focused pane's repository.
     git_panel: std::sync::Arc<std::sync::Mutex<GitPanel>>,
@@ -560,13 +552,6 @@ impl App {
             let _ = secrets_proxy.send_event(UserEvent::Git);
         });
 
-        let tg_proxy = std::sync::Mutex::new(proxy.clone());
-        let telegram = crate::telegram::TelegramWatcher::new(move || {
-            if let Ok(p) = tg_proxy.lock() {
-                let _ = p.send_event(UserEvent::Git);
-            }
-        });
-
         let actions_proxy = proxy.clone();
         let actions = nterm_git::actions::ActionsWatcher::new(move || {
             let _ = actions_proxy.send_event(UserEvent::Git);
@@ -606,9 +591,6 @@ impl App {
             secrets,
             secret_env: None,
             masked: Vec::new(),
-            telegram,
-            tg_logout_confirm: None,
-            tg_drafts: HashMap::new(),
             git_panel: Default::default(),
         }
     }
@@ -1529,14 +1511,6 @@ impl App {
                 }
                 return out;
             }
-            Some((Prompt::Telegram(ask), text)) => {
-                // The untrimmed text: a password keeps its spaces.
-                let raw = state.commands.as_ref().map(|p| p.query.clone()).unwrap_or_default();
-                if let Some((label, input)) = ask.submit(if ask == crate::telegram::Ask::Password { &raw } else { text }) {
-                    out.push(Command::new(label, "Enter", Action::Telegram(input)));
-                }
-                return out;
-            }
             Some((Prompt::EnvName, name)) => {
                 let valid = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
                 if valid {
@@ -1669,16 +1643,12 @@ impl App {
             state.side = None;
             state.renderer.set_side_panel(0);
         } else {
-            // An open chat takes the keyboard when you switch to it.
-            let typing = tab == SideTab::Chat && self.telegram.get().open.is_some();
             match state.side.as_mut() {
                 Some(s) => {
                     s.tab = tab;
                     s.scroll = 0;
-                    s.typing = typing;
-                    s.newest = None;
                 }
-                None => state.side = Some(SidePanel { tab, typing, ..SidePanel::default() }),
+                None => state.side = Some(SidePanel { tab, ..SidePanel::default() }),
             }
             state.renderer.set_side_panel(self.config.window.side_panel_width.clamp(30, 120));
             match tab {
@@ -1691,7 +1661,6 @@ impl App {
                 }
                 SideTab::A32 => self.a32.set_active(true),
                 SideTab::Vault => self.secrets.set_active(true),
-                SideTab::Chat => {}
             }
         }
         self.relayout();
@@ -1771,12 +1740,6 @@ impl App {
                 self.toast(format!("This tab has ${name} ({})", d.label));
             }
         }
-    }
-
-    /// The side panel's tab labels; Chat carries its unread count.
-    fn side_labels(&self) -> Vec<String> {
-        let unread = self.telegram.get().unread();
-        SideTab::ALL.iter().map(|t| if *t == SideTab::Chat && unread > 0 { format!("Chat {unread}") } else { t.label().to_string() }).collect()
     }
 
     /// GitHub repositories for the CI tab: the focused pane's, the other panes',
@@ -1869,7 +1832,6 @@ impl App {
             }
             SideTab::A32 => crate::sidepanel::a32(palette, &self.a32.get(), SystemTime::now()),
             SideTab::Vault => crate::sidepanel::vault(palette, &self.secrets.get()),
-            SideTab::Chat => crate::sidepanel::telegram(palette, &self.telegram.get(), self.config.window.side_panel_width.clamp(30, 120).saturating_sub(2)),
             SideTab::Git => {
                 let g = self.git_panel.lock().ok()?;
                 // The pane's repo status (PR, checks) only describes the pane's own folder.
@@ -1890,120 +1852,19 @@ impl App {
         })
     }
 
-    /// The side panel's content and how to draw it: scroll, the chat's message box.
+    /// The side panel's content and how to draw it.
     fn side_view(&self) -> Option<(crate::sidepanel::Content, nterm_render::SidePanelView)> {
         let content = self.side_content()?;
         let side = self.state.as_ref()?.side.as_ref()?;
-        let composer = content.composer.as_ref().map(|placeholder| {
-            let key = self.telegram.get().open.map(|(k, _)| k);
-            nterm_render::Composer {
-                text: key.and_then(|k| self.tg_drafts.get(&k).cloned()).unwrap_or_default(),
-                placeholder: placeholder.clone(),
-                focused: side.typing,
-            }
-        });
-        let max = content.items.len().saturating_sub(content.header + 1);
+        let max = content.items.len().saturating_sub(1);
         let view = nterm_render::SidePanelView {
-            tabs: self.side_labels(),
+            tabs: SideTab::labels(),
             active: side.tab.index(),
             items: content.items.clone(),
             scroll: side.scroll.min(max),
             hover: side.hover,
-            header: content.header,
-            from_bottom: content.from_bottom,
-            composer,
         };
         Some((content, view))
-    }
-
-    /// In a chat: stay put while new messages arrive if you've scrolled up, and
-    /// fetch earlier messages when you reach the top.
-    fn follow_chat(&mut self) {
-        let Some(content) = self.side_content().filter(|c| c.from_bottom) else {
-            if let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
-                side.newest = None;
-            }
-            return;
-        };
-        let newest = content.msg.iter().rev().find_map(|m| *m);
-        let Some(state) = self.state.as_mut() else { return };
-        let Some(side) = state.side.as_mut() else { return };
-        if side.scroll > 0
-            && let Some(id) = side.newest
-        {
-            side.scroll += content.after(id);
-        }
-        side.newest = newest;
-        let scrolled = side.scroll > 0;
-        let layout = state.renderer.layout();
-        if scrolled
-            && let Some((_, view)) = self.side_view()
-            && layout.side_panel_items(&view).iter().any(|(_, h)| *h == nterm_render::SideHit::Row(content.header))
-        {
-            self.telegram.older();
-        }
-    }
-
-    /// Typing into the chat's message box; false if the key isn't for it.
-    fn composer_key(&mut self, event: &KeyEvent) -> bool {
-        let Some(state) = self.state.as_mut() else { return false };
-        if !state.side.as_ref().is_some_and(|s| s.typing && s.tab == SideTab::Chat) {
-            return false;
-        }
-        let Some((key, _)) = self.telegram.get().open else {
-            if let Some(side) = state.side.as_mut() {
-                side.typing = false;
-            }
-            return false;
-        };
-        let mods = state.modifiers;
-        let paste = mods.control_key() && input::physical_char(event.physical_key) == Some('v');
-        // Ctrl+Shift shortcuts (panels, tabs, splits) still work while typing.
-        if mods.control_key() && mods.shift_key() && !paste {
-            return false;
-        }
-        let draft = self.tg_drafts.entry(key).or_default();
-        match &event.logical_key {
-            Key::Named(NamedKey::Escape) => {
-                if let Some(side) = state.side.as_mut() {
-                    side.typing = false;
-                }
-            }
-            Key::Named(NamedKey::Enter) if mods.shift_key() => draft.push('\n'),
-            Key::Named(NamedKey::Enter) => {
-                if !draft.trim().is_empty() {
-                    let text = std::mem::take(draft);
-                    self.telegram.input(crate::telegram::Input::Message(text.trim_end().to_string()));
-                    // Back to the newest message.
-                    if let Some(side) = state.side.as_mut() {
-                        side.scroll = 0;
-                    }
-                }
-            }
-            Key::Named(NamedKey::Backspace) if mods.control_key() => {
-                let trimmed = draft.trim_end().len();
-                draft.truncate(trimmed);
-                let cut = draft.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-                draft.truncate(cut);
-            }
-            Key::Named(NamedKey::Backspace) => {
-                draft.pop();
-            }
-            _ if mods.control_key() && input::physical_char(event.physical_key) == Some('v') => {
-                if let Some(text) = state.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
-                    draft.push_str(&text.replace("\r\n", "\n"));
-                }
-            }
-            _ if mods.control_key() && input::physical_char(event.physical_key) == Some('u') => draft.clear(),
-            _ => {
-                if let Some(text) = event.text.as_deref().filter(|_| !mods.control_key() || mods.alt_key()) {
-                    let printable: String = text.chars().filter(|c| !c.is_control()).collect();
-                    draft.push_str(&printable);
-                }
-            }
-        }
-        state.window.request_redraw();
-        true
     }
 
     /// A click in the side panel; true if it was in the panel.
@@ -2017,11 +1878,6 @@ impl App {
         }
         let Some((content, view)) = self.side_view() else { return true };
         let hit = layout.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h);
-        if hit != Some(nterm_render::SideHit::Composer)
-            && let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut())
-        {
-            side.typing = false;
-        }
         match hit {
             Some(nterm_render::SideHit::Tab(i)) => self.toggle_side(SideTab::ALL[i.min(SideTab::ALL.len() - 1)]),
             Some(nterm_render::SideHit::Close) => self.toggle_side(tab),
@@ -2046,7 +1902,6 @@ impl App {
                     Some(SideTab::Ci) => self.actions.refresh(),
                     Some(SideTab::A32) => self.a32.refresh(),
                     Some(SideTab::Vault) => self.secrets.refresh(),
-                    Some(SideTab::Chat) => self.telegram.refresh(),
                     _ => self.usage.refresh(),
                 }
                 self.toast("Refreshing…");
@@ -2112,43 +1967,6 @@ impl App {
                 let Some(state) = self.state.as_mut() else { return };
                 state.commands = Some(PaletteState { prompt: Some(Prompt::EnvName), query: name, ..PaletteState::default() });
                 state.window.request_redraw();
-            }
-            SideDo::TgAsk(ask) => {
-                let Some(state) = self.state.as_mut() else { return };
-                state.commands = Some(PaletteState { prompt: Some(Prompt::Telegram(ask)), ..PaletteState::default() });
-                state.window.request_redraw();
-            }
-            SideDo::TgOpen(key) => {
-                self.telegram.open(key);
-                if let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
-                    side.list_scroll = side.scroll;
-                    side.scroll = 0;
-                    side.newest = None;
-                    side.typing = true;
-                }
-            }
-            SideDo::TgClose => {
-                self.telegram.close();
-                if let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
-                    side.scroll = side.list_scroll;
-                    side.newest = None;
-                    side.typing = false;
-                }
-            }
-            SideDo::TgOlder => self.telegram.older(),
-            SideDo::TgType => {
-                if let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
-                    side.typing = true;
-                }
-            }
-            SideDo::TgLogOut => {
-                if self.tg_logout_confirm.take().is_some_and(|at| at.elapsed() < Duration::from_secs(4)) {
-                    self.telegram.log_out();
-                    self.toast("Logged out of Telegram");
-                } else {
-                    self.tg_logout_confirm = Some(Instant::now());
-                    self.toast("Click Log out again to log nterm out of Telegram");
-                }
             }
             SideDo::LpFolder(f) => self.secrets.folder(f),
             SideDo::LpSelect(id) => self.secrets.select(id),
@@ -2651,17 +2469,6 @@ impl App {
                 self.secrets.login(token);
                 self.toast("Logging in to Vault…");
             }
-            Action::Telegram(input) => {
-                let next = matches!(input, crate::telegram::Input::ApiId(_));
-                self.telegram.input(input);
-                if next {
-                    // The hash comes right after the id.
-                    if let Some(state) = self.state.as_mut() {
-                        state.commands = Some(PaletteState { prompt: Some(Prompt::Telegram(crate::telegram::Ask::ApiHash)), ..PaletteState::default() });
-                        state.window.request_redraw();
-                    }
-                }
-            }
             Action::SecretEnv(name) => {
                 if let Some(which) = self.secret_env.take() {
                     self.secrets.fetch(which, crate::vault::Use::Env(name));
@@ -2891,8 +2698,8 @@ impl App {
     /// The Mac's own Cmd shortcuts; true if `event` was one.
     fn mac_shortcut(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
         let Some(state) = self.state.as_mut() else { return false };
-        // Typing in a prompt or the chat box: those handle Cmd+V and friends.
-        if state.commands.is_some() || state.side.as_ref().is_some_and(|s| s.typing) {
+        // Typing in a prompt: that handles Cmd+V and friends.
+        if state.commands.is_some() {
             return false;
         }
         let shift = state.modifiers.shift_key();
@@ -2997,11 +2804,6 @@ impl App {
             state.window.request_redraw();
             return;
         }
-        // The chat's message box has the keyboard while you type in it.
-        if self.composer_key(&event) {
-            return;
-        }
-        let Some(state) = self.state.as_mut() else { return };
 
         // Agents panel.
         if let Some(selected) = state.agents {
@@ -3375,9 +3177,6 @@ impl App {
         }
         if pressed && button == MouseButton::Left && state.side.is_some() && state.commands.is_none() && self.side_click(event_loop) {
             return;
-        }
-        if pressed && let Some(side) = self.state.as_mut().and_then(|s| s.side.as_mut()) {
-            side.typing = false;
         }
         let Some(state) = self.state.as_mut() else { return };
         // Outside the theme builder's panel, the terminal works as usual.
@@ -3919,12 +3718,10 @@ impl App {
         // Over the theme builder, the wheel scrolls its theme list.
         let layout = state.renderer.layout();
         if layout.side.contains(x, y) && state.side.is_some() {
-            let (from_bottom, max) = self.side_content().map_or((false, 0), |c| (c.from_bottom, c.items.len().saturating_sub(c.header + 1)));
+            let max = self.side_content().map_or(0, |c| c.items.len().saturating_sub(1));
             let Some(state) = self.state.as_mut() else { return };
             if let Some(side) = state.side.as_mut() {
-                // In a chat the wheel goes back in time: up scrolls away from the bottom.
-                let step = if from_bottom { lines.signum() * 3 } else { -lines.signum() * 3 };
-                side.scroll = (side.scroll as i32 + step).clamp(0, max as i32) as usize;
+                side.scroll = (side.scroll as i32 - lines.signum() * 3).clamp(0, max as i32) as usize;
                 state.window.request_redraw();
             }
             return;
@@ -4156,7 +3953,6 @@ impl App {
         self.a32.set_active(side_tab == Some(SideTab::A32));
         self.secrets.set_active(side_tab == Some(SideTab::Vault));
         self.take_secrets();
-        self.follow_chat();
         let side_view = self.side_view().map(|(_, v)| v);
         let time = self.start.elapsed().as_secs_f32();
         let commands_list = if self.state.as_ref().is_some_and(|s| s.commands.is_some()) { self.command_list() } else { Vec::new() };
@@ -4238,7 +4034,7 @@ impl App {
         let toast_view = toast.as_ref().map(|(m, t)| (m.as_str(), (t / 0.15).min(1.0).min((2.2 - t) / 0.4)));
 
         // A token being typed shows as dots.
-        let palette_items = state.commands.as_ref().map(|p| (if p.prompt == Some(Prompt::VaultToken) || matches!(p.prompt, Some(Prompt::Telegram(a)) if a.secret()) { "•".repeat(p.query.chars().count()) } else { p.query.clone() }, p.selected, p.prompt));
+        let palette_items = state.commands.as_ref().map(|p| (if p.prompt == Some(Prompt::VaultToken) { "•".repeat(p.query.chars().count()) } else { p.query.clone() }, p.selected, p.prompt));
         // Lock every visible pane once; the focused one also drives the cursor and search.
         let layout = state.renderer.layout();
         let (geoms, dividers) = state.tabs.get(state.active).map(|t| tab_geometry(&layout, t)).unwrap_or_default();
@@ -4289,7 +4085,6 @@ impl App {
                 Some(Prompt::Commit) => "Commit message…",
                 Some(Prompt::VaultToken) => "Paste a Vault token…",
                 Some(Prompt::EnvName) => "Environment variable name…",
-                Some(Prompt::Telegram(ask)) => ask.placeholder(),
                 None => PALETTE_PLACEHOLDER,
             };
             CommandsView { query, placeholder, items, selected }
@@ -4979,18 +4774,14 @@ impl ApplicationHandler<UserEvent> for App {
 
 #[cfg(test)]
 mod tests {
-    /// Enter in a prompt runs the entry built from the typed text: an API id
-    /// or token must not be fuzzy-matched against "Use this API id".
+    /// Enter in a prompt runs the entry built from the typed text: a token must
+    /// not be fuzzy-matched against "Log in to Vault with this token".
     #[test]
     fn prompt_entries_ignore_the_query() {
         use crate::commands::{Command, filter};
-        use crate::telegram::Ask;
-        for (ask, typed) in [(Ask::ApiId, "1234567"), (Ask::ApiHash, "0123abcd"), (Ask::Code, "55555"), (Ask::Phone, "+359888")] {
-            let (label, input) = ask.submit(typed).unwrap();
-            let cmds = vec![Command::new(label, "Enter", super::Action::Telegram(input))];
-            let palette = super::PaletteState { query: typed.into(), prompt: Some(super::Prompt::Telegram(ask)), ..Default::default() };
-            assert_eq!(filter(&cmds, palette.filter()).len(), 1, "{ask:?}");
-        }
+        let cmds = vec![Command::new("Log in to Vault with this token", "Enter", super::Action::VaultToken("hvs.x9".into()))];
+        let palette = super::PaletteState { query: "hvs.x9".into(), prompt: Some(super::Prompt::VaultToken), ..Default::default() };
+        assert_eq!(filter(&cmds, palette.filter()).len(), 1);
         let palette = super::PaletteState { query: "theme".into(), ..Default::default() };
         assert_eq!(palette.filter(), "theme");
     }

@@ -18,7 +18,6 @@ mod copymode;
 mod hotkey;
 mod notify;
 mod sidepanel;
-mod telegram;
 mod themebuilder;
 mod usage;
 mod vault;
