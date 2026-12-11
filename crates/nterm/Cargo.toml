@@ -13,12 +13,12 @@ dirs = "7.0.0"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 env_logger = "0.11.12"
 log = "0.4.35"
-nterm-claude = { version = "0.14.0", path = "../nterm-claude" }
-nterm-git = { version = "0.14.0", path = "../nterm-git" }
-nterm-config = { version = "0.14.0", path = "../nterm-config" }
-nterm-render = { version = "0.14.0", path = "../nterm-render" }
-nterm-sysmon = { version = "0.14.0", path = "../nterm-sysmon" }
-nterm-term = { version = "0.14.0", path = "../nterm-term" }
+nterm-claude = { version = "0.14.1", path = "../nterm-claude" }
+nterm-git = { version = "0.14.1", path = "../nterm-git" }
+nterm-config = { version = "0.14.1", path = "../nterm-config" }
+nterm-render = { version = "0.14.1", path = "../nterm-render" }
+nterm-sysmon = { version = "0.14.1", path = "../nterm-sysmon" }
+nterm-term = { version = "0.14.1", path = "../nterm-term" }
 parking_lot = "0.13.0"
 png = "0.18.1"
 regex = "1"

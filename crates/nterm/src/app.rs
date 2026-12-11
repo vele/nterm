@@ -293,12 +293,13 @@ fn saved_node(tab: &Tab, node: &Node, with_claude: bool) -> SavedNode {
     match node {
         Node::Leaf(id) => {
             let Some(slot) = tab.index_of(*id).map(|i| &tab.slots[i]) else {
-                return SavedNode::Pane { profile: tab.pane().profile.name.clone(), cwd: None, claude: None };
+                return SavedNode::Pane { profile: tab.pane().profile.name.clone(), cwd: None, claude: None, distro: None };
             };
             // Claude resumes per project, so its directory wins over the shell's.
             let claude = slot.claude.as_ref().filter(|c| with_claude && c.status != nterm_claude::Status::Ended);
             let cwd = claude.and_then(|c| c.cwd.clone()).or_else(|| slot.pane.signals.lock().cwd.clone());
-            SavedNode::Pane { profile: slot.pane.profile.name.clone(), cwd, claude: claude.and_then(|c| c.session_id.clone()) }
+            let distro = claude.and_then(|c| c.wsl_distro.clone()).filter(|_| slot.pane.profile.kind != ProfileKind::Wsl);
+            SavedNode::Pane { profile: slot.pane.profile.name.clone(), cwd, claude: claude.and_then(|c| c.session_id.clone()), distro }
         }
         Node::Split { dir, ratio, a, b } => SavedNode::Split {
             dir: (*dir).into(),
@@ -307,6 +308,22 @@ fn saved_node(tab: &Tab, node: &Node, with_claude: bool) -> SavedNode {
             b: Box::new(saved_node(tab, b, with_claude)),
         },
     }
+}
+
+/// Which profile reopens a saved pane. Normally the one it was, but a Windows shell
+/// (PowerShell, cmd) that saved a Linux path had `wsl` running inside it: reopening
+/// PowerShell couldn't go there, nor run that Claude session, so it reopens as WSL
+/// (the distro Claude ran in, else the usual WSL profile).
+fn restore_profile(profiles: &[Profile], saved: &str, cwd: Option<&str>, distro: Option<&str>, fallback: usize, wsl: usize) -> usize {
+    let i = profiles.iter().position(|p| p.name == saved).unwrap_or(fallback);
+    let windows_shell = profiles.get(i).is_some_and(|p| matches!(p.kind, ProfileKind::PowerShell | ProfileKind::Cmd));
+    if !(windows_shell && cwd.is_some_and(|c| c.starts_with('/'))) {
+        return i;
+    }
+    distro
+        .and_then(|d| profiles.iter().position(|p| wsl_distro(p).is_some_and(|w| w.eq_ignore_ascii_case(d))))
+        .or_else(|| profiles.get(wsl).filter(|p| p.kind == ProfileKind::Wsl).map(|_| wsl))
+        .unwrap_or(i)
 }
 
 /// Start `profile` in `cwd` (a path as the shell reported it).
@@ -893,8 +910,9 @@ impl App {
     /// Start the panes of a saved split tree; slots come out in left-to-right order.
     fn restore_node(&mut self, node: &SavedNode, slots: &mut Vec<Slot>) -> Option<Node> {
         match node {
-            SavedNode::Pane { profile, cwd, claude } => {
-                let i = self.profiles.iter().position(|p| p.name == *profile).unwrap_or_else(|| self.config.default_profile_index(&self.profiles));
+            SavedNode::Pane { profile, cwd, claude, distro } => {
+                let fallback = self.config.default_profile_index(&self.profiles);
+                let i = restore_profile(&self.profiles, profile, cwd.as_deref(), distro.as_deref(), fallback, self.wsl_profile_index());
                 let mut profile = self.profiles.get(i)?.clone();
                 if let Some(cwd) = cwd {
                     start_in(&mut profile, cwd);
@@ -5001,6 +5019,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(wsl_distro(&p).as_deref(), Some("Ubuntu-24.04"));
+    }
+
+    #[test]
+    fn linux_paths_saved_by_powershell_reopen_in_wsl() {
+        let shell = |name: &str, kind| Profile { name: name.into(), kind, ..Default::default() };
+        let wsl = |d: &str| Profile { name: d.into(), kind: ProfileKind::Wsl, args: vec!["-d".into(), d.into(), "--cd".into(), "~".into()], ..Default::default() };
+        let profiles = vec![shell("Windows PowerShell", ProfileKind::PowerShell), wsl("Ubuntu"), wsl("Debian"), shell("Git Bash", ProfileKind::GitBash)];
+        let r = |saved, cwd, distro| restore_profile(&profiles, saved, cwd, distro, 0, 1);
+        // `wsl` typed into PowerShell: back into WSL, the distro Claude reported if known.
+        assert_eq!(r("Windows PowerShell", Some("/home/me/src"), None), 1);
+        assert_eq!(r("Windows PowerShell", Some("/home/me/src"), Some("debian")), 2);
+        // Everything else stays as it was.
+        assert_eq!(r("Windows PowerShell", Some(r"C:\Users\me"), None), 0);
+        assert_eq!(r("Windows PowerShell", None, None), 0);
+        assert_eq!(r("Git Bash", Some("/c/Users/me"), None), 3);
+        assert_eq!(r("Debian", Some("/home/me"), Some("Ubuntu")), 2);
+        // No WSL profile to go to.
+        assert_eq!(restore_profile(&profiles[..1], "Windows PowerShell", Some("/home/me"), None, 0, 0), 0);
     }
 
     #[test]

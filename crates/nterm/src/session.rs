@@ -54,6 +54,10 @@ pub enum SavedNode {
         /// The Claude Code session running there, to resume.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claude: Option<String>,
+        /// The WSL distro Claude ran in, when the pane's own profile isn't WSL
+        /// (`wsl` typed into PowerShell).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distro: Option<String>,
     },
     Split {
         dir: SavedDir,
@@ -163,7 +167,7 @@ mod tests {
             width: 1280.0,
             height: 800.0,
             tabs: vec![
-                SavedTab { name: None, zoomed: false, focus: 0, color: None, tree: SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/home/me".into()), claude: None } },
+                SavedTab { name: None, zoomed: false, focus: 0, color: None, tree: SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/home/me".into()), claude: None, distro: None } },
                 SavedTab {
                     name: Some("work".into()),
                     zoomed: true,
@@ -172,11 +176,12 @@ mod tests {
                     tree: SavedNode::Split {
                         dir: SavedDir::Right,
                         ratio: 0.6,
-                        a: Box::new(SavedNode::Pane { profile: "PowerShell".into(), cwd: Some(r"C:\src".into()), claude: None }),
+                        a: Box::new(SavedNode::Pane { profile: "PowerShell".into(), cwd: Some(r"C:\src".into()), claude: None, distro: None }),
                         b: Box::new(SavedNode::Pane {
                             profile: "Ubuntu".into(),
                             cwd: None,
                             claude: Some("0b9a7c4e-1f2d-4e5a-9c3b-7d8e6f5a4b3c".into()),
+                            distro: Some("Ubuntu".into()),
                         }),
                     },
                 },
@@ -185,6 +190,13 @@ mod tests {
         let json = serde_json::to_string(&session).unwrap();
         assert!(json.contains(r#""kind":"split""#) && json.contains(r#""dir":"right""#));
         assert_eq!(serde_json::from_str::<Session>(&json).unwrap(), session);
+    }
+
+    #[test]
+    fn reads_sessions_saved_before_distro() {
+        let json = r#"{"kind":"pane","profile":"Windows PowerShell","cwd":"/home/me/src","claude":"abc"}"#;
+        let node: SavedNode = serde_json::from_str(json).unwrap();
+        assert_eq!(node, SavedNode::Pane { profile: "Windows PowerShell".into(), cwd: Some("/home/me/src".into()), claude: Some("abc".into()), distro: None });
     }
 
     #[test]
