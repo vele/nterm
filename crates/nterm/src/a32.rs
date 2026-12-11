@@ -48,7 +48,8 @@ pub struct Job {
     pub id: String,
     /// "claude", "codex", or "exec".
     pub kind: String,
-    /// The command; for an agent, the folder it works in (the prompt goes in on stdin).
+    /// The command; for an agent, the queued task's name, else the folder
+    /// it works in (the prompt goes in on stdin).
     pub what: String,
     pub cwd: String,
     /// An agent's --model.
@@ -239,6 +240,9 @@ fn job(j: &Value) -> Job {
             [.., flag, cmd] if flag.starts_with('-') && flag.ends_with('c') => cmd.to_string(),
             all => all.join(" "),
         }
+    } else if let Some(title) = j["task"]["title"].as_str().filter(|t| !t.trim().is_empty()) {
+        // A run the a32 task queue started: the task's name.
+        title.to_string()
     } else {
         cwd.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string()
     };
@@ -343,6 +347,8 @@ mod tests {
         assert_eq!(job(&agent).what, "go-risk_2277");
         assert_eq!(job(&agent).model.as_deref(), Some("opus-5-5"));
         assert_eq!(job(&agent).kind, "claude");
+        let queued = serde_json::json!({"id":"j3","agent":"claude","command":["claude","-p"],"cwd":"/home/agent/workspace","status":"running","task":{"id":"t1","title":"Fix the login bug"}});
+        assert_eq!(job(&queued).what, "Fix the login bug");
         let exec = serde_json::json!({"id":"j2","kind":"exec","command":["bash","-lc","make test"],"status":"running"});
         assert_eq!((job(&exec).kind.as_str(), job(&exec).what.as_str()), ("exec", "make test"));
         assert_eq!(money(512_345_678.0, 2, "eur"), "€5.12");
