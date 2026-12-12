@@ -64,7 +64,8 @@ impl Default for PanelsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct NotificationsConfig {
-    /// Show desktop notifications at all.
+    /// Show desktop notifications at all (off by default: inside nterm a toast and
+    /// the tab's activity dot say the same).
     pub enabled: bool,
     /// Notify when a command that ran at least this many seconds finishes while you
     /// aren't looking at it (needs shell integration). 0 turns it off.
@@ -79,7 +80,7 @@ pub struct NotificationsConfig {
 
 impl Default for NotificationsConfig {
     fn default() -> Self {
-        Self { enabled: true, command_seconds: 10, claude: true, programs: true, flash_taskbar: false }
+        Self { enabled: false, command_seconds: 10, claude: true, programs: true, flash_taskbar: false }
     }
 }
 
@@ -496,7 +497,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # days = 14
 
 [notifications]
-# enabled = true          # desktop notifications
+# enabled = false         # desktop notifications (Windows toasts); the rest only apply when on
 # command_seconds = 10    # a command that ran this long finished while you were elsewhere
 # claude = true           # Claude Code finished or needs you, while nterm isn't focused
 # programs = true         # programs may notify (OSC 777;notify, OSC 9)

@@ -45,8 +45,8 @@ so you can search back through days of output.
 - **Knows your commands.** With shell integration, a header keeps the command in view
   while you scroll through its output, with its exit code and how long it took; the
   scrollbar marks every command green or red; Ctrl+Shift+H brings back commands from any
-  tab. A command that ran 10 s or more tells you when it's done, with a desktop
-  notification if you're in another window, and so does Claude Code when it needs you.
+  tab. A command that ran 10 s or more tells you when it's done, and so does Claude Code
+  when it needs you (desktop notifications too, if you turn them on).
 - **Summon it from anywhere.** Win+` shows nterm and hides it again. Ctrl+Shift+B
   types into every pane of a tab at once.
 - **Modern keyboard protocol.** Programs that ask get the kitty keyboard protocol, so
@@ -204,8 +204,8 @@ how it ended:
 - The scrollbar marks each command green or red, so failures are easy to find.
 - Ctrl+Shift+H lists the commands you typed in every tab.
 - A command that runs 10 seconds or longer and finishes while you're looking at another
-  tab or window says so: a toast in nterm, or a desktop notification that brings you back
-  to the tab when clicked (`command_seconds` under `[notifications]`).
+  tab says so with a toast in nterm, or, with desktop notifications on, a notification
+  that brings you back to the tab when clicked (`command_seconds` under `[notifications]`).
 
 PowerShell tabs do this out of the box. For bash or zsh (in WSL too), pick "Copy shell
 integration for bash" (or zsh) in the palette and paste it at the end of `~/.bashrc` (or
@@ -214,8 +214,9 @@ friends still see failures), and doesn't change how the prompt looks.
 
 ### Notifications
 
-nterm shows a desktop notification (a Windows toast, `notify-send` on Linux,
-Notification Center on macOS) when a long command finishes or Claude Code finishes or
+Desktop notifications are off by default. With `enabled = true` under `[notifications]`,
+nterm shows one (a Windows toast, `notify-send` on Linux, Notification Center on macOS)
+when a long command finishes or Claude Code finishes or
 needs you while you're in another window, and when a program asks for one with
 `OSC 777;notify;title;body` or `OSC 9;text`. Clicking it brings up that tab.
 `nterm --test-notification` checks they show up; `[notifications]` in the config turns
