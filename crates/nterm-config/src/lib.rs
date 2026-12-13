@@ -48,6 +48,9 @@ pub struct PanelsConfig {
     /// The CI tab also lists every repository the GitHub token sees that was
     /// pushed to in the last 30 days and has workflow runs or deployments.
     pub ci_all_repos: bool,
+    /// The Runners tab counts each self-hosted runner's busy time even while it's
+    /// closed (one GitHub call per organization a minute), so "today" means today.
+    pub runner_minutes: bool,
     /// agent-32's control plane; "" = A32_URL, else https://app.a32.es.
     pub a32_url: String,
     /// HashiCorp Vault's address; "" = VAULT_ADDR.
@@ -56,7 +59,7 @@ pub struct PanelsConfig {
 
 impl Default for PanelsConfig {
     fn default() -> Self {
-        Self { ci_repos: Vec::new(), ci_all_repos: true, a32_url: String::new(), vault_addr: String::new() }
+        Self { ci_repos: Vec::new(), ci_all_repos: true, runner_minutes: true, a32_url: String::new(), vault_addr: String::new() }
     }
 }
 
@@ -489,6 +492,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 [panels]
 # ci_repos = ["owner/repo"]   # the CI tab always shows these, besides the repos open in panes
 # ci_all_repos = true         # and every repo your GitHub token sees, pushed to in the last 30 days
+# runner_minutes = true       # Runners tab: count runners' busy time in the background too
 # a32_url = ""                # agent-32 control plane (default: A32_URL, else https://app.a32.es)
 # vault_addr = ""             # HashiCorp Vault (default: VAULT_ADDR); the token is VAULT_TOKEN or ~/.vault-token
 

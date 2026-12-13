@@ -506,6 +506,9 @@ pub struct App {
     /// Secret values to hide wherever they show on screen.
     masked: Vec<String>,
     actions: nterm_git::actions::ActionsWatcher,
+    runners: nterm_git::runners::RunnersWatcher,
+    /// Runner hosts showing their idle and offline runners too.
+    runner_hosts_open: std::collections::HashSet<String>,
     /// The git panel's data for the focused pane's repository.
     git_panel: std::sync::Arc<std::sync::Mutex<GitPanel>>,
 }
@@ -557,6 +560,18 @@ impl App {
             let _ = actions_proxy.send_event(UserEvent::Git);
         });
 
+        let runners_proxy = std::sync::Mutex::new(proxy.clone());
+        let today: nterm_git::runners::Today = Box::new(|| {
+            let now = chrono::Local::now();
+            let midnight = now.date_naive().and_hms_opt(0, 0, 0).and_then(|t| t.and_local_timezone(chrono::Local).earliest()).map_or_else(SystemTime::now, SystemTime::from);
+            (now.format("%Y-%m-%d").to_string(), midnight)
+        });
+        let runners = nterm_git::runners::RunnersWatcher::new(Some(Config::path().with_file_name("runners-today.json")), today, move || {
+            if let Ok(p) = runners_proxy.lock() {
+                let _ = p.send_event(UserEvent::Git);
+            }
+        });
+
         // Poll the config file for changes once a second.
         let tick = proxy.clone();
         std::thread::Builder::new()
@@ -586,6 +601,8 @@ impl App {
             hotkey: String::new(),
             usage,
             actions,
+            runners,
+            runner_hosts_open: std::collections::HashSet::new(),
             a32,
             a32_confirm: None,
             secrets,
@@ -1659,6 +1676,7 @@ impl App {
                     self.actions.set_discover(self.config.panels.ci_all_repos);
                     self.actions.set_active(true);
                 }
+                SideTab::Runners => self.runners.set_active(true),
                 SideTab::A32 => self.a32.set_active(true),
                 SideTab::Vault => self.secrets.set_active(true),
             }
@@ -1830,6 +1848,7 @@ impl App {
                 let here = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
                 crate::sidepanel::ci(palette, &self.actions.get(), here.as_ref(), SystemTime::now())
             }
+            SideTab::Runners => crate::sidepanel::runners(palette, &self.runners.get(), &self.runner_hosts_open, SystemTime::now()),
             SideTab::A32 => crate::sidepanel::a32(palette, &self.a32.get(), SystemTime::now()),
             SideTab::Vault => crate::sidepanel::vault(palette, &self.secrets.get()),
             SideTab::Git => {
@@ -1900,6 +1919,7 @@ impl App {
                 match tab {
                     Some(SideTab::Git) => self.refresh_git_panel(true),
                     Some(SideTab::Ci) => self.actions.refresh(),
+                    Some(SideTab::Runners) => self.runners.refresh(),
                     Some(SideTab::A32) => self.a32.refresh(),
                     Some(SideTab::Vault) => self.secrets.refresh(),
                     _ => self.usage.refresh(),
@@ -1970,6 +1990,14 @@ impl App {
             }
             SideDo::LpFolder(f) => self.secrets.folder(f),
             SideDo::LpSelect(id) => self.secrets.select(id),
+            SideDo::ToggleHost(host) => {
+                if !self.runner_hosts_open.remove(&host) {
+                    self.runner_hosts_open.insert(host);
+                }
+                if let Some(state) = self.state.as_ref() {
+                    state.window.request_redraw();
+                }
+            }
             SideDo::TypeInNewTab(text) => {
                 let i = self.wsl_profile_index();
                 if let Some(profile) = self.profiles.get(i).cloned() {
@@ -3950,6 +3978,8 @@ impl App {
             self.actions.set_discover(self.config.panels.ci_all_repos);
         }
         self.actions.set_active(side_tab == Some(SideTab::Ci));
+        self.runners.set_active(side_tab == Some(SideTab::Runners));
+        self.runners.set_background(self.config.panels.runner_minutes);
         self.a32.set_active(side_tab == Some(SideTab::A32));
         self.secrets.set_active(side_tab == Some(SideTab::Vault));
         self.take_secrets();

@@ -496,6 +496,47 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     ui.side_panel = Some(side(content.items, 2));
     save(dir, "cipanel.png", &r.render_to_rgba(&ui)?)?;
 
+    use nterm_git::runners::{Host, Runner, Snapshot as RunnerSnap};
+    let runner = |org: &str, name: &str, busy_mins: Option<u64>, today_mins: u64, online: bool| Runner {
+        org: org.into(),
+        id: 1,
+        name: name.into(),
+        online,
+        busy: busy_mins.is_some(),
+        labels: Vec::new(),
+        busy_since: busy_mins.map(|m| ago(m * 60)),
+        busy_today: Duration::from_secs(today_mins * 60),
+    };
+    let runners = RunnerSnap {
+        hosts: vec![
+            Host {
+                name: "run3".into(),
+                runners: vec![
+                    runner("acme", "api-ci-run3-1", Some(14), 192, true),
+                    runner("acme", "api-ci-run3-2", Some(6), 171, true),
+                    runner("acme-labs", "labs-run3-1", Some(2), 64, true),
+                    runner("acme", "web-deploy-run3", None, 38, true),
+                    runner("acme", "api-ci-run3-3", None, 120, true),
+                    runner("acme", "api-ci-run3-4", None, 0, false),
+                ],
+            },
+            Host { name: "ci-vm-0001".into(), runners: vec![runner("acme", "ci-vm-0001-1", Some(9), 233, true), runner("acme", "ci-vm-0001-2", Some(1), 207, true)] },
+            Host {
+                name: "run1".into(),
+                runners: vec![runner("acme", "run1-01", None, 41, true), runner("acme", "run1-02", None, 12, true), runner("acme-labs", "labs-run1-1", None, 0, true)],
+            },
+        ],
+        orgs: vec!["acme".into(), "acme-labs".into()],
+        no_access: Vec::new(),
+        error: None,
+        checked: Some(ago(4)),
+        counting_since: Some(ago(9 * 3600)),
+        loading: false,
+    };
+    let content = crate::sidepanel::runners(&p, &runners, &["run1".to_string()].into(), now);
+    ui.side_panel = Some(side(content.items, 3));
+    save(dir, "runnerspanel.png", &r.render_to_rgba(&ui)?)?;
+
     use crate::a32::{Fleet, Instance, Job as A32Job};
     let agent = |dir: &str, mins: u64| A32Job { id: String::new(), kind: "claude".into(), what: dir.into(), cwd: String::new(), model: Some("opus-5-5".into()), started_at: Some(ago(mins * 60)) };
     let inst = |name: &str, plan: &str, status: &str, cpu, mem, jobs| Instance {
@@ -533,7 +574,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         ..Fleet::default()
     };
     let content = crate::sidepanel::a32(&p, &fleet, now);
-    ui.side_panel = Some(side(content.items, 3));
+    ui.side_panel = Some(side(content.items, 5));
     save(dir, "a32panel.png", &r.render_to_rgba(&ui)?)?;
 
     let secrets = crate::vault::Secrets {

@@ -18,6 +18,7 @@ mod github;
 pub mod http;
 mod remote;
 mod repo;
+pub mod runners;
 mod unfurl;
 mod watcher;
 mod wsl;

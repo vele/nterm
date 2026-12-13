@@ -51,7 +51,7 @@ so you can search back through days of output.
   types into every pane of a tab at once.
 - **Modern keyboard protocol.** Programs that ask get the kitty keyboard protocol, so
   Shift+Enter makes a new line in Claude Code and Ctrl+I is not Tab in neovim.
-- **A side panel for agents, git, CI, agent-32 and secrets.** Ctrl+Shift+A docks a panel listing every Claude
+- **A side panel for agents, git, CI, runners, agent-32 and secrets.** Ctrl+Shift+A docks a panel listing every Claude
   Code session: what it's doing, its model, cost and context, its last prompt, and the
   agents it started (running ones first, with what each is doing). Your Claude plan usage
   sits on top: the 5-hour window and the week, read with Claude Code's own login.
@@ -64,7 +64,14 @@ so you can search back through days of output.
   `[panels] ci_repos`, and every repository your token sees that was pushed to in the last
   30 days (`ci_all_repos = false` to skip those): what's running, each job and the step
   it's on, with Cancel; each repository's recent runs with Re-run / Re-run failed; and its
-  deployments. The **a32**
+  deployments. The **Runners** tab shows the self-hosted runners of every organization
+  you administer, grouped by the machine they run on (a `runN` part of the name, else the
+  name without its instance number): how many are busy, each busy runner and for how
+  long, and busy time today per host and runner. GitHub keeps no cheap per-runner
+  history, so nterm counts busy time itself from a sample every minute (also while the
+  tab is closed; `runner_minutes = false` under `[panels]` stops that), kept across
+  restarts. Click a host to list its idle and offline runners, a runner to open its
+  settings page. The **a32**
   tab lists your agent-32 instances with CPU,
   memory and the Claude/Codex agents running on each, buttons to start, stop, restart or
   wake them, and Shell / Chat to open `a32 shell` / `a32 chat` in a tab (the key comes
@@ -89,6 +96,7 @@ so you can search back through days of output.
 | ![The theme builder](docs/themebuilder.png) | ![Claude sessions, agents and plan usage](docs/sidepanel.png) |
 | ![The git panel](docs/gitpanel.png) | ![GitHub Actions runs and deployments](docs/cipanel.png) |
 | ![agent-32 instances and their agents](docs/a32panel.png) | ![Vault and LastPass, with a secret masked in the pane](docs/vaultpanel.png) |
+| ![Self-hosted runners by host, busy and busy time today](docs/runnerspanel.png) | |
 
 These screenshots are rendered offscreen by `nterm --render-demo docs/`, from scripted
 scenes rather than a real session.

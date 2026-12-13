@@ -1,7 +1,7 @@
 //! The docked side panel: Claude Code sessions and their agents with your plan
 //! usage (Ctrl+Shift+A), the git state of the focused pane's repository with
 //! buttons for the usual git commands (Ctrl+Shift+G), and GitHub Actions runs
-//! and deployments for the repositories open in panes.
+//! and deployments for the repositories open in panes, and self-hosted runners.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -22,18 +22,20 @@ pub enum Tab {
     Agents,
     Git,
     Ci,
+    Runners,
     A32,
     Vault,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Agents, Tab::Git, Tab::Ci, Tab::A32, Tab::Vault];
+    pub const ALL: [Tab; 6] = [Tab::Agents, Tab::Git, Tab::Ci, Tab::Runners, Tab::A32, Tab::Vault];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Agents => "Agents",
             Tab::Git => "Git",
             Tab::Ci => "CI",
+            Tab::Runners => "Runners",
             Tab::A32 => "a32",
             Tab::Vault => "Vault",
         }
@@ -82,6 +84,8 @@ pub enum Do {
     LpSelect(Option<String>),
     /// Open a shell tab with this typed at the prompt, not run.
     TypeInNewTab(String),
+    /// Show or hide a runner host's idle and offline runners.
+    ToggleHost(String),
 }
 
 #[derive(Default)]
@@ -803,6 +807,101 @@ pub fn vault(p: &Palette, x: &crate::vault::Secrets) -> Content {
     c
 }
 
+/// Self-hosted runners by host: how many are busy, each busy one and for how long,
+/// and the busy time today. `open` hosts list their idle and offline runners too.
+pub fn runners(p: &Palette, x: &nterm_git::runners::Snapshot, open: &std::collections::HashSet<String>, now: SystemTime) -> Content {
+    let fg = p.foreground;
+    let muted = mix(p.chrome, fg, 0.5);
+    let faint = mix(p.chrome, fg, 0.3);
+    let (green, red, yellow) = (p.colors[2], p.colors[1], p.colors[3]);
+    let mut c = Content::default();
+    c.push(SideItem::Section("RUNNERS".into()), None);
+    let all: Vec<_> = x.hosts.iter().flat_map(|h| &h.runners).collect();
+    if all.is_empty() {
+        let msg = match (&x.error, x.checked) {
+            (Some(e), _) => e.clone(),
+            (None, None) => "Listing your organizations' runners…".into(),
+            (None, Some(_)) => "No self-hosted runners in organizations you administer.".into(),
+        };
+        c.line(0, vec![s(msg, muted)], Some(Do::Refresh));
+    } else {
+        let busy = all.iter().filter(|r| r.busy).count();
+        let offline = all.iter().filter(|r| !r.online).count();
+        let today: Duration = x.hosts.iter().map(|h| h.busy_today()).sum();
+        let mut head = vec![b(format!("{busy}"), yellow), s(format!(" of {} busy", all.len()), fg)];
+        if offline > 0 {
+            head.push(s(format!(" · {offline} offline"), red));
+        }
+        head.push(s(format!(" · {} today", minutes(today)), muted));
+        c.line(0, head, None);
+        if let Some(since) = x.counting_since {
+            c.line(0, vec![s(format!("busy time counted by nterm since {}", local_hm(since)), faint)], None);
+        }
+    }
+    for h in &x.hosts {
+        c.push(SideItem::Gap, None);
+        let is_open = open.contains(&h.name);
+        let n = h.runners.len();
+        let filled = if n == 0 { 0 } else { (h.busy() * 8).div_ceil(n).min(8) };
+        let mut head = vec![
+            s(if is_open { "▾ " } else { "▸ " }, muted),
+            b(h.name.clone(), fg),
+            s("  ", fg),
+            s("■".repeat(filled), if h.busy() > 0 { yellow } else { green }),
+            s("□".repeat(8 - filled), faint),
+            s(format!("  {}/{n}", h.busy()), fg),
+            s(format!(" · {}", minutes(h.busy_today())), muted),
+        ];
+        if h.offline() > 0 {
+            head.push(s(format!(" · {} off", h.offline()), red));
+        }
+        c.line(0, head, Some(Do::ToggleHost(h.name.clone())));
+        for r in h.runners.iter().filter(|r| r.busy || is_open) {
+            let mut spans = if !r.online {
+                vec![s("✕ ", red), s(r.name.clone(), muted), s("  offline", red)]
+            } else if r.busy {
+                let for_how_long = r.busy_since.map_or_else(|| "busy".to_string(), |t| format!("busy {}", minutes(now.duration_since(t).unwrap_or_default())));
+                vec![s("● ", yellow), s(r.name.clone(), fg), s(format!("  {for_how_long}"), yellow)]
+            } else {
+                vec![s("○ ", green), s(r.name.clone(), fg), s("  idle", muted)]
+            };
+            if r.online && r.busy_today > Duration::ZERO {
+                spans.push(s(format!(" · {} today", minutes(r.busy_today)), muted));
+            }
+            spans.push(s(format!("  {}", r.org), faint));
+            c.line(2, spans, Some(Do::OpenUrl(r.url())));
+        }
+        let hidden = h.runners.iter().filter(|r| !r.busy).count();
+        if !is_open && hidden > 0 && h.busy() > 0 {
+            c.line(2, vec![s(format!("+{hidden} idle or offline"), faint)], Some(Do::ToggleHost(h.name.clone())));
+        }
+    }
+    c.push(SideItem::Gap, None);
+    if !x.no_access.is_empty() {
+        c.line(0, vec![s(format!("Not an admin of {}: their runners aren't listed.", x.no_access.join(", ")), faint)], None);
+    }
+    if let (Some(e), false) = (&x.error, all.is_empty()) {
+        c.line(0, vec![s(e.clone(), red)], None);
+    }
+    let checked = match (x.loading, x.checked) {
+        (true, _) => "checking…".to_string(),
+        (false, Some(t)) => format!("checked {} ago · click to refresh", since(now, t)),
+        (false, None) => "click to refresh".to_string(),
+    };
+    c.line(0, vec![s(checked, muted)], Some(Do::Refresh));
+    c
+}
+
+/// "3h05m", "42m" or "0m".
+fn minutes(d: Duration) -> String {
+    let m = d.as_secs() / 60;
+    if m >= 60 { format!("{}h{:02}m", m / 60, m % 60) } else { format!("{m}m") }
+}
+
+fn local_hm(t: SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(t).format("%H:%M").to_string()
+}
+
 fn load_color(p: &Palette, v: f32) -> Rgba {
     if v >= 0.9 {
         p.colors[1]
@@ -943,6 +1042,30 @@ mod tests {
         assert!(same_title("Fix login", "Fix login"));
         assert!(!same_title("Fix login", "~/src/app"));
         assert!(!same_title("Fix login", "(Fix) login"));
+    }
+
+    #[test]
+    fn runner_hosts() {
+        use nterm_git::runners::{Host, Runner, Snapshot};
+        let r = |name: &str, busy: bool, online: bool| Runner { org: "acme".into(), id: 7, name: name.into(), online, busy, labels: Vec::new(), busy_since: None, busy_today: Duration::from_secs(if busy { 3900 } else { 0 }) };
+        let snap = Snapshot {
+            hosts: vec![Host { name: "run3".into(), runners: vec![r("run3-01", true, true), r("run3-02", false, true), r("run3-03", false, false)] }],
+            checked: Some(SystemTime::now()),
+            ..Default::default()
+        };
+        let text = |c: &Content| c.items.iter().map(|i| match i { SideItem::Line { spans, .. } => spans.iter().map(|s| s.0.as_str()).collect::<String>(), _ => String::new() }).collect::<Vec<_>>().join("\n");
+        let p = Palette::from_theme(&nterm_config::Theme::default());
+        let closed = runners(&p, &snap, &Default::default(), SystemTime::now());
+        let t = text(&closed);
+        assert!(t.contains("1 of 3 busy · 1 offline · 1h05m today"), "{t}");
+        assert!(t.contains("▸ run3  ■■■□□□□□  1/3 · 1h05m · 1 off"), "{t}");
+        assert!(t.contains("● run3-01  busy · 1h05m today  acme") && !t.contains("run3-02"), "{t}");
+        assert!(t.contains("+2 idle or offline"));
+        assert!(closed.rows.contains(&Some(Do::ToggleHost("run3".into()))));
+        assert!(closed.rows.contains(&Some(Do::OpenUrl("https://github.com/organizations/acme/settings/actions/runners/7".into()))));
+        let open = runners(&p, &snap, &["run3".to_string()].into(), SystemTime::now());
+        let t = text(&open);
+        assert!(t.contains("▾ run3") && t.contains("○ run3-02  idle") && t.contains("✕ run3-03  offline"), "{t}");
     }
 
     #[test]
