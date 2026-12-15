@@ -71,7 +71,8 @@ so you can search back through days of output.
   history, so nterm counts busy time itself from a sample every minute (also while the
   tab is closed; `runner_minutes = false` under `[panels]` stops that), kept across
   restarts. Click a host to list its idle and offline runners, a runner to open its
-  settings page. The **a32**
+  settings page. Listing runners needs the `admin:org` scope; on Windows, if the Windows
+  `gh` login lacks it, nterm uses WSL's `gh` login instead. The **a32**
   tab lists your agent-32 instances with CPU,
   memory and the Claude/Codex agents running on each, buttons to start, stop, restart or
   wake them, and Shell / Chat to open `a32 shell` / `a32 chat` in a tab (the key comes

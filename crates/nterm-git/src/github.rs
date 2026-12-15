@@ -119,6 +119,20 @@ impl GitHubClient {
         self.token().is_some()
     }
 
+    /// Switches to WSL's `gh` token when it differs from the current one, for
+    /// calls the current token isn't allowed to make. Windows only.
+    pub(crate) fn use_wsl_token(&mut self) -> bool {
+        match wsl_gh_token() {
+            Some(t) if self.token.as_deref() != Some(t.as_str()) => {
+                self.token = Some(t);
+                self.token_checked = Some(Instant::now());
+                self.etags.clear();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Finds the open pull request in `repo` whose head is `head_owner:branch`.
     pub(crate) fn find_pr(
         &mut self,
@@ -416,7 +430,21 @@ fn find_token() -> Option<String> {
 
 /// Asks the GitHub CLI for its token, if it's installed and logged in.
 fn gh_auth_token() -> Option<String> {
-    let mut command = Command::new("gh");
+    run_for_token(Command::new("gh"))
+}
+
+/// Asks the GitHub CLI inside WSL for its token. Windows and WSL keep separate
+/// `gh` logins, often with different scopes.
+fn wsl_gh_token() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let mut command = Command::new("wsl.exe");
+    command.args(["-e", "gh"]);
+    run_for_token(command)
+}
+
+fn run_for_token(mut command: Command) -> Option<String> {
     command
         .args(["auth", "token", "--hostname", "github.com"])
         .stdin(Stdio::null())

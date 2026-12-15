@@ -163,6 +163,8 @@ fn poll(state: &Mutex<State>, rx: &Receiver<()>, save: Option<PathBuf>, today: T
     // The last sample: when, and which runners ("org/name") were busy.
     let mut last: Option<(SystemTime, HashMap<String, bool>)> = None;
     let mut busy_since: HashMap<String, Option<SystemTime>> = HashMap::new();
+    // Whether WSL's GitHub login was tried after this one was refused everywhere.
+    let mut tried_wsl = false;
     let mut wait = Duration::ZERO;
     loop {
         match rx.recv_timeout(wait) {
@@ -207,13 +209,34 @@ fn poll(state: &Mutex<State>, rx: &Receiver<()>, save: Option<PathBuf>, today: T
         let mut runners = Vec::new();
         let mut error = None;
         let visible: Vec<String> = orgs.iter().filter(|o| !no_access.contains(o) && !empty.contains(o)).cloned().collect();
-        for org in visible {
-            match org_runners(&mut client, &org) {
-                Ok(rs) if rs.is_empty() => empty.push(org),
+        let mut denied = 0;
+        for org in &visible {
+            match org_runners(&mut client, org) {
+                Ok(rs) if rs.is_empty() => empty.push(org.clone()),
                 Ok(rs) => runners.extend(rs),
-                Err(ApiError::Forbidden(_) | ApiError::NotFound { .. }) => no_access.push(org),
+                Err(ApiError::Forbidden(_) | ApiError::NotFound { .. }) => {
+                    no_access.push(org.clone());
+                    denied += 1;
+                }
                 Err(e) => error = Some(e.to_string()),
             }
+        }
+        // Refused by every organization: the token most likely lacks the
+        // admin:org scope. On Windows, WSL's gh login may have it.
+        let all_denied = denied > 0 && denied == visible.len() && runners.is_empty();
+        if all_denied && !tried_wsl {
+            tried_wsl = true;
+            if client.use_wsl_token() {
+                log::info!("runners: the GitHub token was refused by every organization; trying WSL's gh login");
+                no_access.clear();
+                empty.clear();
+                orgs_at = None;
+                wait = Duration::ZERO;
+                continue;
+            }
+        }
+        if all_denied && error.is_none() {
+            error = Some("Your GitHub login can't list runners. Run `gh auth refresh -h github.com -s admin:org`".into());
         }
 
         // A new day starts the count again.

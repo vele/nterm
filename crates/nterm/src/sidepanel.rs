@@ -878,7 +878,7 @@ pub fn runners(p: &Palette, x: &nterm_git::runners::Snapshot, open: &std::collec
     }
     c.push(SideItem::Gap, None);
     if !x.no_access.is_empty() {
-        c.line(0, vec![s(format!("Not an admin of {}: their runners aren't listed.", x.no_access.join(", ")), faint)], None);
+        c.line(0, vec![s(format!("No runner access in {} (needs org admin and the admin:org scope).", x.no_access.join(", ")), faint)], None);
     }
     if let (Some(e), false) = (&x.error, all.is_empty()) {
         c.line(0, vec![s(e.clone(), red)], None);
