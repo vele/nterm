@@ -7,6 +7,7 @@
 //! interrupts a turn with Esc, or when it is killed, so a session can stay
 //! "working" forever; see [`ClaudeSession::is_stale`]).
 
+use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
 use crate::protocol::{HookEvent, HookMessage, StatusLine, ToolCall, ToolResponse};
@@ -15,6 +16,16 @@ use crate::transcript::TranscriptUsage;
 /// How long a working session may go without events before
 /// [`ClaudeSession::is_stale`] calls it stale by default. Long builds and test
 /// runs inside one tool call are silent too, so this is generous.
+/// How much status history a session keeps for its activity strip.
+pub const TIMELINE_KEPT: Duration = Duration::from_secs(2 * 3600);
+
+/// Ties in [`ClaudeSession::activity_slots`] go to the higher rank.
+const STATUS_BY_RANK: [Status; 4] = [Status::Ended, Status::Idle, Status::Working, Status::WaitingForInput];
+
+fn rank(s: Status) -> usize {
+    STATUS_BY_RANK.iter().position(|&x| x == s).unwrap_or(0)
+}
+
 pub const DEFAULT_STALE_AFTER: Duration = Duration::from_secs(15 * 60);
 
 const MAX_SUBAGENTS: usize = 32;
@@ -106,6 +117,9 @@ impl Subagent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaudeSession {
     pub session_id: Option<String>,
+    /// Status changes, oldest first, over the last [`TIMELINE_KEPT`]: what the
+    /// side panel's activity strip is drawn from.
+    pub timeline: VecDeque<(SystemTime, Status)>,
     /// The session's title, from `--name`/`/rename` or the status line.
     pub title: Option<String>,
     pub cwd: Option<String>,
@@ -157,6 +171,7 @@ impl ClaudeSession {
     pub fn new(now: SystemTime) -> Self {
         Self {
             session_id: None,
+            timeline: VecDeque::from([(now, Status::Idle)]),
             title: None,
             cwd: None,
             transcript_path: None,
@@ -209,6 +224,8 @@ impl ClaudeSession {
             fresh.context_window_size = self.context_window_size;
             // `/clear` keeps the process and its flags; an ended one doesn't.
             fresh.skip_permissions = self.skip_permissions && self.status != Status::Ended;
+            // The activity strip runs on across `/clear`: it's the same tab working.
+            fresh.timeline = std::mem::take(&mut self.timeline);
             *self = fresh;
         }
 
@@ -466,7 +483,52 @@ impl ClaudeSession {
         if self.status != status {
             self.status = status;
             self.status_since = now;
+            self.timeline.push_back((now, status));
+            // Keep one change from before the window: it says how the window starts.
+            let cutoff = now.checked_sub(TIMELINE_KEPT).unwrap_or(SystemTime::UNIX_EPOCH);
+            while self.timeline.len() > 1 && self.timeline[1].0 <= cutoff {
+                self.timeline.pop_front();
+            }
         }
+    }
+
+    /// The last `span` in `n` equal slots, oldest first: the status that took up
+    /// most of each slot, or `None` for time before nterm saw the session.
+    /// Needing you outweighs working, and working outweighs idle, at equal time.
+    pub fn activity_slots(&self, now: SystemTime, span: Duration, n: usize) -> Vec<Option<Status>> {
+        let start = now.checked_sub(span).unwrap_or(SystemTime::UNIX_EPOCH);
+        let slot = span / n.max(1) as u32;
+        (0..n)
+            .map(|i| {
+                let (a, b) = (start + slot * i as u32, start + slot * (i as u32 + 1));
+                let mut time = [Duration::ZERO; 4];
+                for (j, &(at, status)) in self.timeline.iter().enumerate() {
+                    let until = self.timeline.get(j + 1).map_or(now, |(t, _)| *t);
+                    let (from, to) = (at.max(a), until.min(b));
+                    if let Ok(d) = to.duration_since(from) {
+                        time[rank(status)] += d;
+                    }
+                }
+                let best = (0..4).max_by_key(|&r| time[r])?;
+                (time[best] > Duration::ZERO).then_some(STATUS_BY_RANK[best])
+            })
+            .collect()
+    }
+
+    /// The share of the last `span` (of the part nterm saw) spent working, 0–1.
+    pub fn busy_share(&self, now: SystemTime, span: Duration) -> f32 {
+        let start = now.checked_sub(span).unwrap_or(SystemTime::UNIX_EPOCH);
+        let (mut busy, mut seen) = (Duration::ZERO, Duration::ZERO);
+        for (j, &(at, status)) in self.timeline.iter().enumerate() {
+            let until = self.timeline.get(j + 1).map_or(now, |(t, _)| *t);
+            if let Ok(d) = until.duration_since(at.max(start)) {
+                seen += d;
+                if status == Status::Working {
+                    busy += d;
+                }
+            }
+        }
+        if seen.is_zero() { 0.0 } else { busy.as_secs_f32() / seen.as_secs_f32() }
     }
 
     /// Any tool activity means Claude is working again, even after a
@@ -818,6 +880,45 @@ mod tests {
 
     fn feed(session: &mut ClaudeSession, secs: u64, json: &str) {
         session.apply(&parse_json(json).unwrap(), at(secs));
+    }
+
+    #[test]
+    fn activity_slots_show_what_took_most_of_each_slot() {
+        use Status::*;
+        let mut s = ClaudeSession::new(at(0));
+        s.set_status(Working, at(60));
+        s.set_status(WaitingForInput, at(170));
+        s.set_status(Working, at(200));
+        s.set_status(Idle, at(320));
+        // 0–60 idle, 60–170 working, 170–200 waiting, 200–320 working, 320– idle.
+        let slots = s.activity_slots(at(360), Duration::from_secs(360), 6);
+        assert_eq!(slots, [Some(Idle), Some(Working), Some(Working), Some(Working), Some(Working), Some(Idle)]);
+        // Before the session started there's nothing to show.
+        let slots = s.activity_slots(at(360), Duration::from_secs(720), 4);
+        assert_eq!(slots[..2], [None, None]);
+        // 110 + 120 of the 360 s working.
+        assert!((s.busy_share(at(360), Duration::from_secs(360)) - 230.0 / 360.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn needing_you_wins_a_tied_slot() {
+        let mut s = ClaudeSession::new(at(0));
+        s.set_status(Status::Working, at(0));
+        s.set_status(Status::WaitingForInput, at(30));
+        assert_eq!(s.activity_slots(at(60), Duration::from_secs(60), 1), [Some(Status::WaitingForInput)]);
+    }
+
+    #[test]
+    fn timeline_forgets_old_changes_but_survives_clear() {
+        let mut s = ClaudeSession::new(at(0));
+        for i in 1..=100u64 {
+            s.set_status(if i % 2 == 0 { Status::Idle } else { Status::Working }, at(i * 600));
+        }
+        let kept = TIMELINE_KEPT.as_secs() / 600 + 1;
+        assert_eq!(s.timeline.len() as u64, kept);
+        feed(&mut s, 60_001, r#"{"session_id":"a","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#);
+        feed(&mut s, 60_002, r#"{"session_id":"b","hook_event_name":"UserPromptSubmit","prompt":"after clear"}"#);
+        assert!(s.timeline.len() as u64 >= kept);
     }
 
     #[test]

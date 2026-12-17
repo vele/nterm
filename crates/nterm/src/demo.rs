@@ -366,6 +366,13 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     b.model = Some("Sonnet 5.5".into());
     b.total_cost_usd = Some(0.87);
     b.context_percent = Some(12.0);
+    // An hour of each: (minutes ago, status), oldest first.
+    let history = |steps: &[(u64, Status)]| steps.iter().map(|&(m, s)| (ago(m * 60), s)).collect();
+    use Status::{Idle, WaitingForInput as Wait, Working as Work};
+    a.timeline = history(&[(70, Idle), (58, Work), (41, Wait), (38, Work), (24, Idle), (20, Work), (9, Wait), (8, Work)]);
+    a.status_since = ago(8 * 60);
+    b.timeline = history(&[(64, Work), (49, Idle), (31, Work), (27, Wait), (25, Work), (6, Idle), (4, Work), (1, Wait)]);
+    b.status_since = ago(60);
     let rows = vec![
         crate::sidepanel::AgentRow { pane: 1, tab: "~/src/nterm".into(), session: &a },
         crate::sidepanel::AgentRow { pane: 2, tab: "~/src/api".into(), session: &b },
@@ -507,6 +514,16 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         busy_since: busy_mins.map(|m| ago(m * 60)),
         busy_today: Duration::from_secs(today_mins * 60),
     };
+    // A day's shape: quiet early, a morning wave, a lull, an afternoon push.
+    let wave = |cap: f32, phase: f32| -> Vec<Option<u16>> {
+        (0..nterm_git::runners::SERIES_SLOTS)
+            .map(|i| {
+                let t = i as f32 / 6.0 + phase;
+                let v = cap * (0.5 + 0.5 * (t * 1.1).sin()).powf(1.6) * (0.35 + 0.65 * (t * 2.7).cos().abs());
+                (i >= 3).then_some(v.round() as u16)
+            })
+            .collect()
+    };
     let runners = RunnerSnap {
         hosts: vec![
             Host {
@@ -519,11 +536,13 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
                     runner("acme", "api-ci-run3-3", None, 120, true),
                     runner("acme", "api-ci-run3-4", None, 0, false),
                 ],
+                series: wave(5.0, 0.0),
             },
-            Host { name: "ci-vm-0001".into(), runners: vec![runner("acme", "ci-vm-0001-1", Some(9), 233, true), runner("acme", "ci-vm-0001-2", Some(1), 207, true)] },
+            Host { name: "ci-vm-0001".into(), runners: vec![runner("acme", "ci-vm-0001-1", Some(9), 233, true), runner("acme", "ci-vm-0001-2", Some(1), 207, true)], series: wave(2.0, 1.3) },
             Host {
                 name: "run1".into(),
                 runners: vec![runner("acme", "run1-01", None, 41, true), runner("acme", "run1-02", None, 12, true), runner("acme-labs", "labs-run1-1", None, 0, true)],
+                series: wave(2.0, 2.6),
             },
         ],
         orgs: vec!["acme".into(), "acme-labs".into()],
@@ -532,6 +551,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         checked: Some(ago(4)),
         counting_since: Some(ago(9 * 3600)),
         loading: false,
+        series: wave(9.0, 0.4),
     };
     let content = crate::sidepanel::runners(&p, &runners, &["run1".to_string()].into(), now);
     ui.side_panel = Some(side(content.items, 3));

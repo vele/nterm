@@ -10,7 +10,7 @@
 //! two samples in a row was busy in between, one busy at only one of them
 //! counts half. The day's totals are saved to a file so a restart keeps them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -49,11 +49,14 @@ impl Runner {
 }
 
 /// The runners on one machine.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Host {
     pub name: String,
     /// Busy first (longest busy first), then idle, then offline.
     pub runners: Vec<Runner>,
+    /// The most runners busy at once in each of the last [`SERIES_SLOTS`] ten
+    /// minutes, oldest first; `None` where nterm wasn't watching.
+    pub series: Vec<Option<u16>>,
 }
 
 impl Host {
@@ -85,6 +88,8 @@ pub struct Snapshot {
     pub counting_since: Option<SystemTime>,
     /// A fetch is under way.
     pub loading: bool,
+    /// [`Host::series`] for all hosts together.
+    pub series: Vec<Option<u16>>,
 }
 
 /// The local day: a key that changes at midnight, and when it started.
@@ -149,12 +154,56 @@ struct Saved {
     since: u64,
     /// "org/runner" → busy seconds.
     busy: HashMap<String, f64>,
+    /// Host (or [`ALL_HOSTS`]) → ten-minute slot → most runners busy at once.
+    /// Kept across midnight, for a day.
+    #[serde(default)]
+    series: HashMap<String, BTreeMap<u64, u16>>,
+}
+
+/// The [`Saved::series`] key for all hosts together.
+const ALL_HOSTS: &str = "*";
+/// Seconds per sparkline slot.
+const SLOT_SECS: u64 = 600;
+/// Slots in [`Host::series`]: six hours.
+pub const SERIES_SLOTS: usize = 36;
+/// Slots kept: a day.
+const SLOTS_KEPT: u64 = 144;
+
+/// Note how many runners are busy on each host now.
+fn record(series: &mut HashMap<String, BTreeMap<u64, u16>>, runners: &[Runner], now: SystemTime) {
+    let slot = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) / SLOT_SECS;
+    let mut busy: HashMap<String, u16> = HashMap::new();
+    for r in runners {
+        *busy.entry(host_of(&r.name)).or_default() += u16::from(r.busy);
+    }
+    let total = busy.values().sum();
+    busy.insert(ALL_HOSTS.into(), total);
+    for (host, n) in busy {
+        let peak = series.entry(host).or_default().entry(slot).or_default();
+        *peak = (*peak).max(n);
+    }
+    let oldest = slot.saturating_sub(SLOTS_KEPT);
+    series.retain(|_, slots| {
+        slots.retain(|&s, _| s > oldest);
+        !slots.is_empty()
+    });
+}
+
+/// The last [`SERIES_SLOTS`] slots of a host's series, oldest first.
+fn recent(series: &HashMap<String, BTreeMap<u64, u16>>, host: &str, now: SystemTime) -> Vec<Option<u16>> {
+    let slot = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) / SLOT_SECS;
+    let slots = series.get(host);
+    (0..SERIES_SLOTS as u64).rev().map(|back| slots.and_then(|s| s.get(&slot.saturating_sub(back)).copied())).collect()
 }
 
 fn poll(state: &Mutex<State>, rx: &Receiver<()>, save: Option<PathBuf>, today: Today, notify: impl Fn()) {
     let mut client = GitHubClient::new();
     let (mut day, _) = today();
-    let mut saved = save.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Saved>(&b).ok()).filter(|s| s.day == day).unwrap_or_else(|| Saved { day: day.clone(), ..Saved::default() });
+    let mut saved = save.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Saved>(&b).ok()).unwrap_or_default();
+    if saved.day != day {
+        // Yesterday's busy time starts over; the sparklines carry on.
+        saved = Saved { day: day.clone(), series: std::mem::take(&mut saved.series), ..Saved::default() };
+    }
     let mut orgs: Vec<String> = Vec::new();
     let mut no_access: Vec<String> = Vec::new();
     // Organizations without runners, skipped until the organizations are listed again.
@@ -243,7 +292,7 @@ fn poll(state: &Mutex<State>, rx: &Receiver<()>, save: Option<PathBuf>, today: T
         let (d, _) = today();
         if d != day {
             day = d;
-            saved = Saved { day: day.clone(), ..Saved::default() };
+            saved = Saved { day: day.clone(), series: std::mem::take(&mut saved.series), ..Saved::default() };
             last = None;
         }
         if saved.since == 0 {
@@ -253,6 +302,9 @@ fn poll(state: &Mutex<State>, rx: &Receiver<()>, save: Option<PathBuf>, today: T
         account(&mut saved.busy, &mut busy_since, last.as_ref(), &busy_now, now);
         if !runners.is_empty() || error.is_none() {
             last = Some((now, busy_now));
+        }
+        if !runners.is_empty() {
+            record(&mut saved.series, &runners, now);
         }
         if let Some(path) = &save
             && let Ok(json) = serde_json::to_vec(&saved)
@@ -264,11 +316,15 @@ fn poll(state: &Mutex<State>, rx: &Receiver<()>, save: Option<PathBuf>, today: T
             r.busy_since = busy_since.get(&k).copied().flatten();
             r.busy_today = Duration::from_secs_f64(saved.busy.get(&k).copied().unwrap_or(0.0));
         }
-        let hosts = group(runners);
+        let mut hosts = group(runners);
+        for h in &mut hosts {
+            h.series = recent(&saved.series, &h.name, now);
+        }
+        let series = recent(&saved.series, ALL_HOSTS, now);
         let since = UNIX_EPOCH + Duration::from_secs(saved.since);
         let (orgs_seen, denied) = (orgs.iter().filter(|o| !no_access.contains(o)).cloned().collect(), no_access.clone());
         set(state, &notify, |s| {
-            s.snap = Snapshot { hosts, orgs: orgs_seen, no_access: denied, error, checked: Some(now), counting_since: Some(since), loading: false };
+            s.snap = Snapshot { hosts, orgs: orgs_seen, no_access: denied, error, checked: Some(now), counting_since: Some(since), loading: false, series };
         });
     }
 }
@@ -363,7 +419,7 @@ fn group(runners: Vec<Runner>) -> Vec<Host> {
         let name = host_of(&r.name);
         match hosts.iter_mut().find(|h| h.name == name) {
             Some(h) => h.runners.push(r),
-            None => hosts.push(Host { name, runners: vec![r] }),
+            None => hosts.push(Host { name, runners: vec![r], ..Host::default() }),
         }
     }
     for h in &mut hosts {
@@ -460,9 +516,32 @@ mod tests {
     }
 
     #[test]
+    fn sparkline_series_keeps_the_peak_of_each_slot() {
+        let mut series = HashMap::new();
+        let t0 = UNIX_EPOCH + Duration::from_secs(SLOT_SECS * 1000);
+        let busy = |n: usize| (0..3).map(|i| runner(&format!("run3-{i}"), i < n, true)).collect::<Vec<_>>();
+        record(&mut series, &busy(1), t0);
+        record(&mut series, &busy(3), t0 + Duration::from_secs(60));
+        record(&mut series, &busy(2), t0 + Duration::from_secs(120));
+        record(&mut series, &busy(0), t0 + Duration::from_secs(SLOT_SECS * 2));
+        let now = t0 + Duration::from_secs(SLOT_SECS * 2 + 30);
+        let s = recent(&series, "run3", now);
+        assert_eq!(s.len(), SERIES_SLOTS);
+        assert_eq!(s[SERIES_SLOTS - 3..], [Some(3), None, Some(0)]);
+        assert_eq!(recent(&series, ALL_HOSTS, now)[SERIES_SLOTS - 3], Some(3));
+        // A day later the old slots are gone.
+        record(&mut series, &busy(1), t0 + Duration::from_secs(SLOT_SECS * (SLOTS_KEPT + 5)));
+        assert_eq!(series["run3"].len(), 1);
+    }
+
+    #[test]
     fn saved_day_round_trips() {
-        let s = Saved { day: "2026-12-13".into(), since: 1_800_000_000, busy: HashMap::from([("o/run1-01".to_string(), 90.5)]) };
+        let series = HashMap::from([("run1".to_string(), BTreeMap::from([(2_999_999, 3u16)]))]);
+        let s = Saved { day: "2026-12-13".into(), since: 1_800_000_000, busy: HashMap::from([("o/run1-01".to_string(), 90.5)]), series };
         assert_eq!(serde_json::from_slice::<Saved>(&serde_json::to_vec(&s).unwrap()).unwrap(), s);
+        // Files from before the sparklines still load.
+        let old: Saved = serde_json::from_str(r#"{"day":"2026-12-15","since":1797346996,"busy":{}}"#).unwrap();
+        assert!(old.series.is_empty());
     }
 
     /// The whole watcher against the real API, two samples:

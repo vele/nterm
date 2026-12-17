@@ -53,7 +53,9 @@ so you can search back through days of output.
   Shift+Enter makes a new line in Claude Code and Ctrl+I is not Tab in neovim.
 - **A side panel for agents, git, CI, runners, agent-32 and secrets.** Ctrl+Shift+A docks a panel listing every Claude
   Code session: what it's doing, its model, cost and context, its last prompt, and the
-  agents it started (running ones first, with what each is doing). Your Claude plan usage
+  agents it started (running ones first, with what each is doing). Under each session a
+  strip shows its last hour, two minutes a cell: orange while it worked, yellow while it
+  waited for you, a low line while idle, so a stalled agent stands out. Your Claude plan usage
   sits on top: the 5-hour window and the week, read with Claude Code's own login.
   Ctrl+Shift+G switches it to git: branch, ahead/behind, the pull request and its checks,
   changed files (click one for its diff), branches (click to switch), recent commits, and
@@ -67,7 +69,8 @@ so you can search back through days of output.
   deployments. The **Runners** tab shows the self-hosted runners of every organization
   you administer, grouped by the machine they run on (a `runN` part of the name, else the
   name without its instance number): how many are busy, each busy runner and for how
-  long, and busy time today per host and runner. GitHub keeps no cheap per-runner
+  long, busy time today per host and runner, and a sparkline of the last six hours (the
+  most runners busy in each ten minutes; it turns yellow, then red, as a host fills up). GitHub keeps no cheap per-runner
   history, so nterm counts busy time itself from a sample every minute (also while the
   tab is closed; `runner_minutes = false` under `[panels]` stops that), kept across
   restarts. Click a host to list its idle and offline runners, a runner to open its

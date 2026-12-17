@@ -192,6 +192,7 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], now: SystemTime
             head.push(s(format!("  {}", row.tab), muted));
         }
         c.line(0, head, Some(Do::FocusPane(row.pane)));
+        c.line(2, activity_strip(p, x, now), Some(Do::FocusPane(row.pane)));
 
         // What it's doing (or what it needs).
         let doing = match x.status {
@@ -255,6 +256,33 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], now: SystemTime
 }
 
 /// The git panel for one repository.
+/// How far back the activity strip reaches, and in how many cells.
+const STRIP_SPAN: Duration = Duration::from_secs(3600);
+const STRIP_CELLS: usize = 30;
+
+/// The last hour of a session, two minutes a cell: tall orange while working,
+/// tall yellow while it needed you, a low line while idle. Then how busy it was.
+fn activity_strip(p: &Palette, x: &ClaudeSession, now: SystemTime) -> Vec<(String, Rgba, bool)> {
+    let faint = mix(p.chrome, p.foreground, 0.3);
+    let muted = mix(p.chrome, p.foreground, 0.5);
+    let mut spans: Vec<(String, Rgba, bool)> = Vec::new();
+    for slot in x.activity_slots(now, STRIP_SPAN, STRIP_CELLS) {
+        let (glyph, color) = match slot {
+            Some(Status::Working) => ('▆', CLAUDE_COLOR),
+            Some(Status::WaitingForInput) => ('▆', p.colors[3]),
+            Some(Status::Idle | Status::Ended) => ('▁', faint),
+            None => (' ', faint),
+        };
+        match spans.last_mut() {
+            Some((text, c, _)) if *c == color => text.push(glyph),
+            _ => spans.push((glyph.to_string(), color, false)),
+        }
+    }
+    let busy = x.busy_share(now, STRIP_SPAN);
+    spans.push(s(format!(" {:.0}% busy · 1h", busy * 100.0), muted));
+    spans
+}
+
 pub struct GitInfo<'a> {
     pub status: Option<&'a nterm_git::RepoStatus>,
     pub snap: Option<&'a Result<Snapshot, String>>,
@@ -834,6 +862,9 @@ pub fn runners(p: &Palette, x: &nterm_git::runners::Snapshot, open: &std::collec
         }
         head.push(s(format!(" · {} today", minutes(today)), muted));
         c.line(0, head, None);
+        let mut spark = sparkline(p, &x.series, all.len());
+        spark.push(s(format!(" 6h · peak {}", x.series.iter().flatten().max().copied().unwrap_or(0)), muted));
+        c.line(0, spark, None);
         if let Some(since) = x.counting_since {
             c.line(0, vec![s(format!("busy time counted by nterm since {}", local_hm(since)), faint)], None);
         }
@@ -856,6 +887,9 @@ pub fn runners(p: &Palette, x: &nterm_git::runners::Snapshot, open: &std::collec
             head.push(s(format!(" · {} off", h.offline()), red));
         }
         c.line(0, head, Some(Do::ToggleHost(h.name.clone())));
+        if h.series.iter().any(Option::is_some) {
+            c.line(2, sparkline(p, &h.series, n), Some(Do::ToggleHost(h.name.clone())));
+        }
         for r in h.runners.iter().filter(|r| r.busy || is_open) {
             let mut spans = if !r.online {
                 vec![s("✕ ", red), s(r.name.clone(), muted), s("  offline", red)]
@@ -890,6 +924,32 @@ pub fn runners(p: &Palette, x: &nterm_git::runners::Snapshot, open: &std::collec
     };
     c.line(0, vec![s(checked, muted)], Some(Do::Refresh));
     c
+}
+
+/// Busy runners over time as bars, tallest at the window's peak; the color warms
+/// as the host fills up (out of `cap` runners). A low line when none were busy,
+/// a gap where nterm wasn't watching.
+fn sparkline(p: &Palette, series: &[Option<u16>], cap: usize) -> Vec<(String, Rgba, bool)> {
+    let faint = mix(p.chrome, p.foreground, 0.3);
+    let peak = series.iter().flatten().copied().max().unwrap_or(0).max(1) as f32;
+    let cap = (cap as f32).max(peak);
+    let mut spans: Vec<(String, Rgba, bool)> = Vec::new();
+    for v in series {
+        let (glyph, color) = match *v {
+            None => (' ', faint),
+            Some(0) => ('▁', faint),
+            Some(v) => {
+                let share = v as f32 / cap;
+                let level = (v as f32 / peak * 7.0).ceil().clamp(1.0, 7.0) as u32 + 1;
+                (char::from_u32(0x2580 + level).unwrap_or('█'), load_color(p, share))
+            }
+        };
+        match spans.last_mut() {
+            Some((text, c, _)) if *c == color => text.push(glyph),
+            _ => spans.push((glyph.to_string(), color, false)),
+        }
+    }
+    spans
 }
 
 /// "3h05m", "42m" or "0m".
@@ -1049,7 +1109,7 @@ mod tests {
         use nterm_git::runners::{Host, Runner, Snapshot};
         let r = |name: &str, busy: bool, online: bool| Runner { org: "acme".into(), id: 7, name: name.into(), online, busy, labels: Vec::new(), busy_since: None, busy_today: Duration::from_secs(if busy { 3900 } else { 0 }) };
         let snap = Snapshot {
-            hosts: vec![Host { name: "run3".into(), runners: vec![r("run3-01", true, true), r("run3-02", false, true), r("run3-03", false, false)] }],
+            hosts: vec![Host { name: "run3".into(), runners: vec![r("run3-01", true, true), r("run3-02", false, true), r("run3-03", false, false)], series: vec![None, Some(0), Some(1), Some(3)] }],
             checked: Some(SystemTime::now()),
             ..Default::default()
         };
@@ -1061,6 +1121,8 @@ mod tests {
         assert!(t.contains("▸ run3  ■■■□□□□□  1/3 · 1h05m · 1 off"), "{t}");
         assert!(t.contains("● run3-01  busy · 1h05m today  acme") && !t.contains("run3-02"), "{t}");
         assert!(t.contains("+2 idle or offline"));
+        // Under the host: a gap, none busy, one of three, all three.
+        assert!(t.contains(" ▁▄█"), "{t}");
         assert!(closed.rows.contains(&Some(Do::ToggleHost("run3".into()))));
         assert!(closed.rows.contains(&Some(Do::OpenUrl("https://github.com/organizations/acme/settings/actions/runners/7".into()))));
         let open = runners(&p, &snap, &["run3".to_string()].into(), SystemTime::now());
