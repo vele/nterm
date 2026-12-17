@@ -454,6 +454,8 @@ struct WindowState {
     blink_epoch: Instant,
     /// Something is animating; redraw again after this long.
     next_frame: Option<Duration>,
+    /// Frames in a row Windows wouldn't show, to back off retrying.
+    skipped_frames: u32,
     focused: bool,
     clipboard: Option<arboard::Clipboard>,
     /// Quick select labels on the focused pane.
@@ -3964,6 +3966,16 @@ impl App {
     fn render(&mut self) {
         self.sync_git();
         self.sync_claude();
+        // Nothing to draw while minimized: building a frame Windows won't show
+        // cost as much as showing it. Restoring the window resizes and redraws it.
+        let minimized = self.state.as_ref().is_some_and(|s| s.window.is_minimized() == Some(true));
+        self.monitor.set_paused(minimized);
+        if minimized {
+            if let Some(state) = self.state.as_mut() {
+                state.next_frame = None;
+            }
+            return;
+        }
         let status = match self.state.as_ref() {
             Some(state) => self.status_view(state),
             None => return,
@@ -4210,13 +4222,18 @@ impl App {
         } else if blinking || state.search.is_some() || state.commands.is_some() || state.theme_builder.as_ref().is_some_and(|t| t.input.is_some()) {
             Some(Duration::from_millis(33))
         } else if claude_working || signals.iter().any(|p| matches!(p, Some(Progress::Indeterminate))) {
-            Some(Duration::from_millis(40))
+            // Smooth while you're in the window, gentler on the CPU while you aren't.
+            Some(Duration::from_millis(if state.focused { 40 } else { 100 }))
         } else {
             None
         };
-        // A skipped frame would leave stale (or black) pixels: try again soon.
-        if !presented {
-            let retry = Duration::from_millis(100);
+        // A skipped frame would leave stale (or black) pixels: try again soon, backing
+        // off to once a second while Windows keeps refusing (e.g. a locked screen).
+        if presented {
+            state.skipped_frames = 0;
+        } else {
+            let retry = Duration::from_millis(100 << state.skipped_frames.min(3)).min(Duration::from_secs(1));
+            state.skipped_frames = state.skipped_frames.saturating_add(1);
             state.next_frame = Some(state.next_frame.map_or(retry, |n| n.min(retry)));
         }
         // Come back when the link preview is due.
@@ -4660,6 +4677,7 @@ impl ApplicationHandler<UserEvent> for App {
             last_frame: Instant::now(),
             blink_epoch: Instant::now(),
             next_frame: None,
+            skipped_frames: 0,
             focused: true,
             clipboard: arboard::Clipboard::new().ok(),
             quick: None,
