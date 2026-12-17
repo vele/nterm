@@ -90,11 +90,23 @@ fn init_logging() {
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("nterm=info,wgpu=warn"));
     if let Some(dir) = nterm_config::Config::path().parent() {
         std::fs::create_dir_all(dir).ok();
-        if let Ok(file) = std::fs::File::create(dir.join("nterm.log")) {
+        let log = dir.join("nterm.log");
+        // Keep the last run's log: after a crash it's the one that says why.
+        let _ = std::fs::rename(&log, dir.join("nterm.prev.log"));
+        if let Ok(file) = std::fs::File::create(&log) {
             builder.target(env_logger::Target::Pipe(Box::new(file)));
         }
     }
     builder.init();
+    // Release builds have no console, so a panic (say, a background thread's)
+    // would otherwise leave no trace.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        log::error!("panic in thread {}: {info}\n{backtrace}", thread.name().unwrap_or("unnamed"));
+        default(info);
+    }));
 }
 
 /// Release builds are GUI programs with no console; borrow the parent's for CLI output.
