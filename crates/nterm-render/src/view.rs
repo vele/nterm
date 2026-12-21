@@ -5,7 +5,7 @@ use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::Term;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use nterm_term::Progress;
 
@@ -806,7 +806,7 @@ pub(crate) fn paint<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCach
             (CursorView { glide: None, alpha: 1.0, ..ui.cursor }, None, None)
         };
         let area = GridArea { origin: pane.grid, lines: pane.lines };
-        paint_grid(layers, cache, palette, layout, area, pane.term, cursor, ui.focused && pane.focused, link, search);
+        paint_grid::<_, true>(layers, cache, palette, layout, area, pane.term, cursor, ui.focused && pane.focused, link, search);
         // A slim green or red bar beside each finished command's prompt.
         let s = layout.scale;
         let w = (2.0 * s).round().max(2.0);
@@ -875,8 +875,16 @@ struct GridArea {
     lines: usize,
 }
 
+/// A cell nothing was ever printed in: a space on the default background, with no
+/// underline, inverse or other attribute that would show.
+fn untouched_blank(cell: &Cell) -> bool {
+    cell.c == ' ' && cell.flags.is_empty() && cell.bg == Color::Named(NamedColor::Background)
+}
+
+/// Draw a pane's cells and cursor. `SKIP_BLANKS` passes over cells that draw nothing,
+/// which is most of a typical screen; the tests turn it off to compare.
 #[allow(clippy::too_many_arguments)]
-fn paint_grid<T: EventListener>(
+fn paint_grid<T: EventListener, const SKIP_BLANKS: bool>(
     layers: &mut Layers,
     cache: &mut GlyphCache,
     palette: &Palette,
@@ -916,8 +924,14 @@ fn paint_grid<T: EventListener>(
     // The block inverts its cell only while at rest and fully lit.
     let block_cursor = cursor_visible && shape == CursorShape::Block && gliding.is_none() && cursor_view.alpha > 0.5;
 
+    // A selection, a match, a hovered link or the cursor can show on a blank too.
+    let skip_blanks = SKIP_BLANKS && content.selection.is_none() && link.is_none() && search.is_none();
+
     for indexed in content.display_iter {
         let line = indexed.point.line.0 + offset;
+        if skip_blanks && untouched_blank(indexed.cell) && !(line == cursor_line && indexed.point.column.0 == cursor_col) {
+            continue;
+        }
         if line < 0 || line as usize >= area.lines {
             continue;
         }
@@ -2033,5 +2047,144 @@ mod block_tests {
                 assert!(x >= 0.0 && y >= 0.0 && x + w <= 1.0 && y + h <= 1.0 && a > 0.0 && w > 0.0 && h > 0.0, "{u:x}");
             }
         }
+    }
+}
+
+/// Passing over untouched blanks must not change a frame: each screen is painted with
+/// and without it, and every instance handed to the GPU compared.
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::index::Side;
+    use alacritty_terminal::selection::{Selection, SelectionType};
+    use alacritty_terminal::term::Config;
+    use alacritty_terminal::term::test::TermSize;
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+    const COLS: usize = 40;
+    const LINES: usize = 10;
+
+    /// Everything that can put something on a space, and text to go with it.
+    const SCREEN: &str = "\x1b[31mred\x1b[0m plain \x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[2mdim  dim\x1b[0m\r\n\
+        \x1b[7m   \x1b[0m inverse  \x1b[2;7m  \x1b[0m\r\n\
+        \x1b[4m   \x1b[0m under \x1b[21m   \x1b[0m double \x1b[9m   \x1b[0m struck\r\n\
+        \x1b[41m   \x1b[0m bg \x1b[48;2;1;2;3m  \x1b[0m \x1b[44m\x1b[K\x1b[0m\r\n\
+        \u{4f60}\u{597d} wide  \u{1f600} x\r\n\
+        \x1b[8m hidden \x1b[0m \u{2588}\u{2591} blocks\r\n";
+
+    fn term(text: &str) -> Term<VoidListener> {
+        let mut term = Term::new(Config::default(), &TermSize::new(COLS, LINES), VoidListener);
+        Processor::<StdSyncHandler>::new().advance(&mut term, text.as_bytes());
+        term
+    }
+
+    fn at(line: i32, col: usize) -> Point {
+        Point::new(Line(line), Column(col))
+    }
+
+    fn painted<const SKIP: bool>(term: &Term<VoidListener>, cursor: CursorView, focused: bool, link: Option<(Point, Point)>, search: Option<&SearchView<'_>>) -> Vec<u8> {
+        let mut cache = GlyphCache::new(&["JetBrains Mono".to_string()], 16.0, 1.3);
+        let palette = Palette::from_theme(&nterm_config::Config::default().theme.resolve());
+        let layout = Layout::new(600.0, 400.0, &cache.metrics, 8.0, true, 1.0, 0);
+        let mut layers = Layers::default();
+        let area = GridArea { origin: layout.grid, lines: LINES };
+        paint_grid::<_, SKIP>(&mut layers, &mut cache, &palette, &layout, area, term, cursor, focused, link, search);
+        let mut out = Vec::new();
+        // The layers' sizes too, so an instance can't move between them unnoticed.
+        out.extend((layers.grid_bg.len() as u64).to_le_bytes());
+        out.extend((layers.grid_fg.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytemuck::cast_slice(&layers.grid_bg));
+        out.extend_from_slice(bytemuck::cast_slice(&layers.grid_fg));
+        out
+    }
+
+    /// Paints both ways, checks they agree, and returns the frame.
+    #[track_caller]
+    fn same(term: &Term<VoidListener>, cursor: CursorView, focused: bool, link: Option<(Point, Point)>, search: Option<&SearchView<'_>>) -> Vec<u8> {
+        let fast = painted::<true>(term, cursor, focused, link, search);
+        assert!(fast == painted::<false>(term, cursor, focused, link, search), "skipping blanks changed the frame");
+        fast
+    }
+
+    #[track_caller]
+    fn same_plain(term: &Term<VoidListener>) -> Vec<u8> {
+        same(term, CursorView::default(), true, None, None)
+    }
+
+    #[test]
+    fn colors_attributes_and_wide_characters() {
+        same_plain(&term(""));
+        same_plain(&term(SCREEN));
+        // Inverse, underlined and colored blanks do draw something.
+        let empty = same_plain(&term("\x1b[?25l")).len();
+        for blanks in ["\x1b[7m   ", "\x1b[4m   ", "\x1b[9m   ", "\x1b[41m   "] {
+            assert!(same_plain(&term(&format!("\x1b[?25l{blanks}"))).len() > empty, "{blanks:?}");
+        }
+    }
+
+    /// OSC 11 changes what the default background is; blanks printed on the old one
+    /// follow it, and a cell explicitly in the theme's old color no longer matches it.
+    #[test]
+    fn a_changed_background() {
+        same_plain(&term(&format!("{SCREEN}\x1b]11;#204060\x07 after  it")));
+        same_plain(&term(&format!("\x1b]11;#204060\x07{SCREEN}")));
+        same_plain(&term(&format!("{SCREEN}\x1b]10;#ffffff\x07\x1b]12;#00ff00\x07 ")));
+    }
+
+    #[test]
+    fn the_cursor_on_a_blank() {
+        // Left on an untouched cell: block, underline, beam, hidden.
+        for shape in ["", "\x1b[2 q", "\x1b[4 q", "\x1b[6 q", "\x1b[?25l"] {
+            let t = term(&format!("{SCREEN}{shape}\x1b[9;20H"));
+            for focused in [true, false] {
+                same(&t, CursorView::default(), focused, None, None);
+                same(&t, CursorView { alpha: 0.3, ..Default::default() }, focused, None, None);
+                same(&t, CursorView { glide: Some((3.4, 2.5)), ..Default::default() }, focused, None, None);
+            }
+        }
+        // The resting block is drawn by its cell, so that blank can't be passed over.
+        let shown = same_plain(&term("\x1b[9;20H"));
+        assert!(shown.len() > same_plain(&term("\x1b[?25l\x1b[9;20H")).len());
+    }
+
+    #[test]
+    fn selected_blanks() {
+        for kind in [SelectionType::Simple, SelectionType::Block, SelectionType::Lines] {
+            let mut t = term(SCREEN);
+            let before = same_plain(&t);
+            let mut sel = Selection::new(kind, at(6, 5), Side::Left);
+            sel.update(at(8, 30), Side::Right);
+            t.selection = Some(sel);
+            assert!(same_plain(&t).len() > before.len(), "the selected blanks don't show");
+        }
+    }
+
+    #[test]
+    fn matches_and_links_on_blanks() {
+        let t = term(SCREEN);
+        let before = same_plain(&t);
+        let mut search = SearchView {
+            query: "  ",
+            history_mode: false,
+            status: String::new(),
+            matches: vec![(at(7, 3), at(7, 9)), (at(8, 0), at(8, 4))],
+            current: Some((at(8, 0), at(8, 4))),
+            results: Vec::new(),
+            selected: 0,
+            context: Vec::new(),
+        };
+        assert!(same(&t, CursorView::default(), true, None, Some(&search)).len() > before.len());
+        search.history_mode = true;
+        same(&t, CursorView::default(), true, None, Some(&search));
+        // A hovered link is underlined, its spaces included.
+        assert!(same(&t, CursorView::default(), true, Some((at(7, 2), at(8, 3))), None).len() > before.len());
+    }
+
+    #[test]
+    fn scrolled_back() {
+        let mut t = term(&format!("{SCREEN}{SCREEN}{SCREEN}"));
+        t.scroll_display(alacritty_terminal::grid::Scroll::Delta(7));
+        same_plain(&t);
     }
 }

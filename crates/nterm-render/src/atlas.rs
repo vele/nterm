@@ -28,8 +28,18 @@ pub struct GlyphKey {
     pub italic: bool,
 }
 
+impl GlyphKey {
+    /// Where an ASCII character sits in the lookup table; everything else is hashed.
+    fn ascii_slot(self) -> Option<usize> {
+        self.c.is_ascii().then_some(self.c as usize | (self.bold as usize) << 7 | (self.italic as usize) << 8)
+    }
+}
+
+/// Slots in the ASCII table: 128 characters, each plain, bold, italic and both.
+const ASCII_SLOTS: usize = 512;
+
 /// A rasterized glyph positioned relative to the top-left of its cell.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glyph {
     pub uv: [f32; 4], // x, y, w, h in texels
     pub offset: [f32; 2],
@@ -57,6 +67,9 @@ pub struct GlyphCache {
     /// a color emoji font: Claude Code's spinner uses them.
     symbol_family: Option<String>,
     glyphs: HashMap<GlyphKey, Option<Glyph>>,
+    /// The same for ASCII, which is most of any screen: indexing is much cheaper than
+    /// hashing. The outer `None` is "not looked up yet", the inner one "nothing to draw".
+    ascii: [Option<Option<Glyph>>; ASCII_SLOTS],
     pub metrics: CellMetrics,
     // Shelf packer state.
     shelf_x: u32,
@@ -89,6 +102,7 @@ impl GlyphCache {
             family,
             symbol_family,
             glyphs: HashMap::new(),
+            ascii: [None; ASCII_SLOTS],
             metrics: CellMetrics { width: 1.0, height: cell_h, baseline: 0.0, font_px },
             shelf_x: 0,
             shelf_y: 0,
@@ -156,6 +170,7 @@ impl GlyphCache {
 
     fn reset_atlas(&mut self) {
         self.glyphs.clear();
+        self.ascii.fill(None);
         self.pending.clear();
         self.pending.push((0, 0, WHITE, WHITE, vec![255; (WHITE * WHITE * 4) as usize]));
         self.shelf_x = WHITE + GAP;
@@ -169,11 +184,22 @@ impl GlyphCache {
     }
 
     pub fn get(&mut self, key: GlyphKey) -> Option<Glyph> {
-        if let Some(g) = self.glyphs.get(&key) {
-            return *g;
+        let slot = key.ascii_slot();
+        let known = match slot {
+            Some(i) => self.ascii[i],
+            None => self.glyphs.get(&key).copied(),
+        };
+        if let Some(g) = known {
+            return g;
         }
+        // Rasterizing can clear both when the atlas is full, so store only afterwards.
         let glyph = self.rasterize(key);
-        self.glyphs.insert(key, glyph);
+        match slot {
+            Some(i) => self.ascii[i] = Some(glyph),
+            None => {
+                self.glyphs.insert(key, glyph);
+            }
+        }
         glyph
     }
 
@@ -321,6 +347,72 @@ mod tests {
         for c in ['✅', '❌', '⭐', '🚀', '😀'] {
             assert!(is_emoji_presentation(c), "{c}");
         }
+    }
+
+    fn ascii_keys() -> impl Iterator<Item = GlyphKey> {
+        (0..128u8).flat_map(|c| [(false, false), (true, false), (false, true), (true, true)].map(|(bold, italic)| GlyphKey { c: c as char, bold, italic }))
+    }
+
+    fn mono(font_px: f32) -> GlyphCache {
+        GlyphCache::new(&["JetBrains Mono".to_string()], font_px, 1.3)
+    }
+
+    #[test]
+    fn ascii_slots_do_not_collide() {
+        let slots: std::collections::HashSet<usize> = ascii_keys().map(|k| k.ascii_slot().unwrap()).collect();
+        assert_eq!((slots.len(), slots.iter().max()), (ASCII_SLOTS, Some(&(ASCII_SLOTS - 1))));
+        assert_eq!(GlyphKey { c: 'é', bold: false, italic: false }.ascii_slot(), None);
+    }
+
+    /// The table answers what rasterizing the character would, every time, and that
+    /// includes "nothing to draw".
+    #[test]
+    fn the_ascii_table_changes_no_answer() {
+        let shape = |g: Option<Glyph>| g.map(|g| (g.offset, g.size, g.colored));
+        let mut cache = mono(16.0);
+        for key in ascii_keys() {
+            let first = cache.get(key);
+            assert_eq!(cache.get(key), first, "{key:?}");
+            assert_eq!(shape(first), shape(cache.rasterize(key)), "{key:?}");
+        }
+        let plain = |c| GlyphKey { c, bold: false, italic: false };
+        assert_eq!(cache.get(plain(' ')), None);
+        assert!(cache.get(plain('A')).is_some());
+        assert_ne!(cache.get(plain('A')), cache.get(GlyphKey { bold: true, ..plain('A') }));
+    }
+
+    /// Changing the size or the font forgets the table: the answers are a fresh cache's.
+    #[test]
+    fn a_new_size_or_font_clears_the_ascii_table() {
+        let keys: Vec<GlyphKey> = ascii_keys().filter(|k| k.c.is_ascii_graphic()).collect();
+        let mut cache = mono(16.0);
+        let small: Vec<_> = keys.iter().map(|&k| cache.get(k)).collect();
+        cache.set_size(24.0, 1.3);
+        let mut fresh = mono(24.0);
+        let big: Vec<_> = keys.iter().map(|&k| cache.get(k)).collect();
+        assert_eq!(big, keys.iter().map(|&k| fresh.get(k)).collect::<Vec<_>>());
+        assert_ne!(big, small);
+        // Same size, another font (or the same one reloaded): a new atlas either way.
+        cache.set_families(&["JetBrains Mono".to_string()]);
+        assert!(cache.ascii.iter().all(Option::is_none));
+    }
+
+    /// A full atlas starts over mid-frame; a character looked up before that must be
+    /// rasterized into the new one, not answered with its place in the old.
+    #[test]
+    fn a_full_atlas_clears_the_ascii_table() {
+        let mut cache = mono(300.0);
+        let a = GlyphKey { c: 'A', bold: false, italic: false };
+        cache.get(a);
+        for key in ascii_keys().filter(|k| k.c.is_ascii_graphic() && *k != a) {
+            cache.get(key);
+            if cache.overflowed {
+                break;
+            }
+        }
+        assert!(cache.overflowed, "the atlas never filled up");
+        let uv = cache.get(a).unwrap().uv;
+        assert!(cache.pending.iter().any(|&(x, y, w, h, _)| [x as f32, y as f32, w as f32, h as f32] == uv), "'A' is not in the new atlas");
     }
 
     #[test]
