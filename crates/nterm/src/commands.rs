@@ -19,6 +19,8 @@ pub enum Action {
     /// The git side panel.
     GitPanel,
     CiPanel,
+    /// Go to the next Claude session that needs you, or finished unseen.
+    NextAttention,
     /// Ask for a task, then start Claude Code on it in a new git worktree.
     NewAgent,
     StartAgent(String),
@@ -103,6 +105,7 @@ pub fn actions() -> Vec<Command> {
         Command::new("Claude sessions, agents and plan usage (side panel)", "Ctrl+Shift+A", Agents),
         Command::new("Git panel: changes, branches, commits, git commands", "Ctrl+Shift+G", GitPanel),
         Command::new("CI/CD panel: GitHub Actions runs and deployments", "", CiPanel),
+        Command::new("Next Claude session that needs you or is done", "Ctrl+Shift+J", NextAttention),
         Command::new("New Claude agent in its own worktree", "Ctrl+Shift+N", NewAgent),
         Command::new("Open pull request / repo on GitHub", "", OpenGitHub),
         Command::new("Split pane right", "Ctrl+Shift+D", SplitRight),

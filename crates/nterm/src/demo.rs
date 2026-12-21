@@ -398,9 +398,9 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     c.timeline = history(&[(62, Idle), (31, Work), (22, Status::Background), (16, Work), (12, Status::Background)]);
     c.status_since = ago(12 * 60);
     let rows = vec![
-        crate::sidepanel::AgentRow { pane: 1, tab: "~/src/nterm".into(), session: &a },
-        crate::sidepanel::AgentRow { pane: 2, tab: "~/src/api".into(), session: &b },
-        crate::sidepanel::AgentRow { pane: 3, tab: "~/src/docs".into(), session: &c },
+        crate::sidepanel::AgentRow { pane: 1, tab: "~/src/nterm".into(), session: &a, unread: false },
+        crate::sidepanel::AgentRow { pane: 2, tab: "~/src/api".into(), session: &b, unread: false },
+        crate::sidepanel::AgentRow { pane: 3, tab: "~/src/docs".into(), session: &c, unread: false },
     ];
     let usage = crate::usage::Usage {
         limits: vec![
@@ -442,7 +442,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     // Hooks from an older nterm, and limits only a session's status line knows.
     c.mark_quiet(now + Duration::from_secs(1200), Duration::from_secs(900));
     let usage = crate::usage::Usage { error: Some("Claude login expired".into()), seen_at: Some(ago(95)), ..usage };
-    let rows = vec![crate::sidepanel::AgentRow { pane: 3, tab: "~/src/docs".into(), session: &c }];
+    let rows = vec![crate::sidepanel::AgentRow { pane: 3, tab: "~/src/docs".into(), session: &c, unread: false }];
     let outdated = [crate::claude::HookPlace::Local, crate::claude::HookPlace::Wsl("Ubuntu".into())];
     ui.side_panel = Some(side(crate::sidepanel::agents(&p, &usage, &rows, &outdated, now).items, 0));
     save(dir, "sidepanel-outdated.png", &r.render_to_rgba(&ui)?)?;

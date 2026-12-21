@@ -138,6 +138,8 @@ pub struct AgentRow<'a> {
     pub pane: nterm_term::PaneId,
     pub tab: String,
     pub session: &'a ClaudeSession,
+    /// It finished a turn you haven't seen.
+    pub unread: bool,
 }
 
 fn s(t: impl Into<String>, c: Rgba) -> (String, Rgba, bool) {
@@ -210,6 +212,9 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[Hoo
             Status::Working => ("✳", CLAUDE_COLOR),
             Status::Background => ("✳", mix(p.chrome, CLAUDE_COLOR, BACKGROUND_DIM)),
             Status::WaitingForInput => ("●", warn),
+            // As on the tab.
+            _ if row.unread && x.error_text().is_some() => ("✕", p.colors[1]),
+            _ if row.unread => ("✓", p.colors[2]),
             Status::Idle => ("○", muted),
             Status::Ended => ("✕", muted),
         };
@@ -1167,7 +1172,7 @@ mod tests {
     /// The Agents tab as text, one string a row, and its content.
     fn agents_text(usage: &Usage, sessions: &[&ClaudeSession], outdated: &[HookPlace], now: SystemTime) -> (Vec<String>, Content) {
         let palette = Palette::from_theme(&nterm_config::ThemeConfig::default().resolve());
-        let rows: Vec<AgentRow> = sessions.iter().map(|x| AgentRow { pane: 1, tab: "tab".into(), session: x }).collect();
+        let rows: Vec<AgentRow> = sessions.iter().map(|x| AgentRow { pane: 1, tab: "tab".into(), session: x, unread: false }).collect();
         let c = agents(&palette, usage, &rows, outdated, now);
         let text = c
             .items

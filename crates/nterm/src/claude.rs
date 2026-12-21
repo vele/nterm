@@ -129,6 +129,80 @@ pub fn mark(session: &ClaudeSession) -> Option<ClaudeMark> {
     }
 }
 
+/// When the turn that a session finished, and you haven't seen, ended. It's news
+/// until you look at the pane, or send Claude something there.
+pub fn unread_after(unread: Option<SystemTime>, t: Transition, session: Option<&ClaudeSession>, watching: bool, now: SystemTime) -> Option<SystemTime> {
+    if watching || session.is_none_or(|s| s.status == Status::Ended || s.in_turn()) {
+        return None;
+    }
+    if t.finished { Some(now) } else { unread }
+}
+
+/// The mark of a session whose last turn you haven't seen, in place of the idle one.
+fn unread_mark(session: &ClaudeSession) -> ClaudeMark {
+    if session.error_text().is_some() { ClaudeMark::Failed } else { ClaudeMark::Done }
+}
+
+/// The mark of a tab: `panes` are the sessions in it, each with whether it's the
+/// focused pane's and whether its last turn is unread. One that needs you comes
+/// first, then what the focused pane is doing, then what's unread.
+pub fn tab_mark(panes: &[(&ClaudeSession, bool, bool)]) -> Option<ClaudeMark> {
+    let marks = || panes.iter().filter_map(|(s, focused, _)| Some((mark(s)?, *focused)));
+    if marks().any(|(m, _)| m == ClaudeMark::NeedsInput) {
+        return Some(ClaudeMark::NeedsInput);
+    }
+    let focused = marks().find(|(_, focused)| *focused).map(|(m, _)| m);
+    let unread = || panes.iter().find(|(_, _, unread)| *unread).map(|(s, ..)| unread_mark(s));
+    focused.filter(|m| *m != ClaudeMark::Idle).or_else(unread).or(focused).or_else(|| marks().next().map(|(m, _)| m))
+}
+
+/// A session that may want your attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Candidate {
+    pub pane: nterm_term::PaneId,
+    /// Since when it has needed your input.
+    pub waiting: Option<SystemTime>,
+    /// When its last turn ended, if you haven't seen that.
+    pub unread: Option<SystemTime>,
+}
+
+impl Candidate {
+    pub fn new(pane: nterm_term::PaneId, session: &ClaudeSession, unread: Option<SystemTime>) -> Self {
+        let waiting = (session.status == Status::WaitingForInput).then_some(session.status_since);
+        Self { pane, waiting, unread }
+    }
+}
+
+/// Which pane to go to next from `current`: the one that has needed you longest,
+/// else the one that finished first of those you haven't seen. From a pane that
+/// needs you itself it's the next in line, so going on visits them all.
+pub fn next_attention(all: &[Candidate], current: Option<nterm_term::PaneId>) -> Option<nterm_term::PaneId> {
+    let line = |since: fn(&Candidate) -> Option<SystemTime>| {
+        let mut line: Vec<_> = all.iter().filter_map(|c| Some((since(c)?, c.pane))).collect();
+        line.sort();
+        line.into_iter().map(|(_, pane)| pane).collect::<Vec<_>>()
+    };
+    let waiting = line(|c| c.waiting);
+    let here = waiting.iter().position(|p| Some(*p) == current).map_or(0, |i| i + 1);
+    let elsewhere = |p: &&nterm_term::PaneId| Some(**p) != current;
+    waiting.iter().cycle().skip(here).take(waiting.len()).find(elsewhere).or(line(|c| c.unread).iter().find(elsewhere)).copied()
+}
+
+/// What sessions outside the `current` pane want, for the status bar: "2 need you ·
+/// 1 done", and whether any needs you. `None` when there's nothing.
+pub fn attention_badge(all: &[Candidate], current: Option<nterm_term::PaneId>) -> Option<(String, bool)> {
+    let count = |f: fn(&Candidate) -> bool| all.iter().filter(|c| Some(c.pane) != current && f(c)).count();
+    let (waiting, done) = (count(|c| c.waiting.is_some()), count(|c| c.waiting.is_none() && c.unread.is_some()));
+    let mut parts = Vec::new();
+    if waiting > 0 {
+        parts.push(format!("{waiting} {}", if waiting == 1 { "needs you" } else { "need you" }));
+    }
+    if done > 0 {
+        parts.push(format!("{done} done"));
+    }
+    (!parts.is_empty()).then(|| (parts.join(" · "), waiting > 0))
+}
+
 pub fn ago(d: Duration) -> String {
     let s = d.as_secs();
     match s {
@@ -507,6 +581,81 @@ mod tests {
         apply(&mut s, after(18), &[r#"{"hook_event_name":"SessionEnd","session_id":"a"}"#]);
         expire(&mut s, after(19));
         assert!(s.is_none());
+    }
+
+    /// A session after these events, and what the last of them changed.
+    fn after(events: &[&str], now: SystemTime) -> (ClaudeSession, Transition) {
+        let mut s = None;
+        let t = events.iter().map(|e| apply_payloads(&mut s, vec![payload(e)], now)).last();
+        (s.unwrap(), t.unwrap())
+    }
+
+    const PROMPT: &str = r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","prompt":"go"}"#;
+    const STOP: &str = r#"{"hook_event_name":"Stop","session_id":"a","last_assistant_message":"Done."}"#;
+    const FAILED: &str = r#"{"hook_event_name":"StopFailure","session_id":"a","error":"overloaded"}"#;
+    const ASK: &str = r#"{"hook_event_name":"PermissionRequest","session_id":"a","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+
+    #[test]
+    fn a_finished_turn_is_unread_until_you_look() {
+        let now = SystemTime::now();
+        let (done, t) = after(&[PROMPT, STOP], now);
+        assert!(t.finished);
+        let none = Transition::default();
+        assert_eq!(unread_after(None, t, Some(&done), false, now), Some(now));
+        assert_eq!(unread_after(None, t, Some(&done), true, now), None, "you saw it");
+        // It stays, with the time it finished, until you look.
+        let later = now + Duration::from_secs(60);
+        assert_eq!(unread_after(Some(now), none, Some(&done), false, later), Some(now));
+        assert_eq!(unread_after(Some(now), none, Some(&done), true, later), None);
+        // A new prompt, or the session going away, makes it old news.
+        let (again, t) = after(&[PROMPT, STOP, PROMPT], now);
+        assert_eq!(unread_after(Some(now), t, Some(&again), false, later), None);
+        assert_eq!(unread_after(Some(now), none, None, false, later), None);
+        let mut ended = done.clone();
+        ended.end(later);
+        assert_eq!(unread_after(Some(now), none, Some(&ended), false, later), None);
+    }
+
+    #[test]
+    fn a_tab_shows_what_matters_most() {
+        let now = SystemTime::now();
+        let (idle, work, ask, failed) = (after(&[PROMPT, STOP], now).0, after(&[PROMPT], now).0, after(&[PROMPT, ASK], now).0, after(&[PROMPT, FAILED], now).0);
+        assert_eq!(tab_mark(&[]), None);
+        assert_eq!(tab_mark(&[(&idle, true, false)]), Some(ClaudeMark::Idle));
+        assert_eq!(tab_mark(&[(&idle, true, true)]), Some(ClaudeMark::Done));
+        assert_eq!(tab_mark(&[(&failed, true, true)]), Some(ClaudeMark::Failed));
+        assert_eq!(tab_mark(&[(&work, true, false), (&idle, false, true)]), Some(ClaudeMark::Working));
+        assert_eq!(tab_mark(&[(&idle, true, false), (&idle, false, true)]), Some(ClaudeMark::Done));
+        assert_eq!(tab_mark(&[(&work, true, false), (&ask, false, false)]), Some(ClaudeMark::NeedsInput));
+        // Next to a focused shell, the first session's.
+        assert_eq!(tab_mark(&[(&work, false, false), (&idle, false, false)]), Some(ClaudeMark::Working));
+    }
+
+    #[test]
+    fn next_goes_to_who_waits_longest_then_to_what_is_unread() {
+        let at = |s| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+        let c = |pane, waiting, unread| Candidate { pane, waiting, unread };
+        let all = [c(1, at(30), None), c(2, None, at(5)), c(3, at(10), None), c(4, at(20), None), c(5, None, at(2)), c(6, None, None)];
+        assert_eq!(next_attention(&all, Some(6)), Some(3));
+        // Pressed again and again it visits all that wait, and starts over.
+        assert_eq!([Some(3), Some(4), Some(1)].map(|p| next_attention(&all, p)), [Some(4), Some(1), Some(3)]);
+        // Only this pane waits: on to the unread ones, the oldest first.
+        assert_eq!(next_attention(&[all[1], all[2], all[4]], Some(3)), Some(5));
+        assert_eq!(next_attention(&[all[1], all[4]], Some(5)), Some(2));
+        // Nothing elsewhere.
+        assert_eq!(next_attention(&[all[2], all[5]], Some(3)), None);
+        assert_eq!(next_attention(&[], None), None);
+    }
+
+    #[test]
+    fn the_badge_counts_other_panes() {
+        let now = Some(SystemTime::now());
+        let c = |pane, waiting, unread| Candidate { pane, waiting, unread };
+        let all = [c(1, now, None), c(2, now, None), c(3, None, now), c(4, None, None)];
+        assert_eq!(attention_badge(&all, Some(4)), Some(("2 need you · 1 done".into(), true)));
+        assert_eq!(attention_badge(&all, Some(1)), Some(("1 needs you · 1 done".into(), true)));
+        assert_eq!(attention_badge(&all[2..], Some(4)), Some(("1 done".into(), false)));
+        assert_eq!(attention_badge(&all[2..], Some(3)), None);
     }
 
     #[test]

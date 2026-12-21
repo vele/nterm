@@ -136,6 +136,8 @@ struct Slot {
     git_cwd: Option<String>,
     /// Claude Code running in this pane, from its hook events.
     claude: Option<nterm_claude::ClaudeSession>,
+    /// When that session finished a turn you haven't seen yet.
+    unread: Option<SystemTime>,
     /// A command to type once the shell is up (resuming Claude after a restore).
     pending: Option<(String, Instant)>,
     /// The Claude session being resumed here after a restore, until it reports in.
@@ -157,7 +159,7 @@ type PromptMark = (f32, Option<i32>);
 
 impl Slot {
     fn new(pane: Pane) -> Self {
-        Self { pane, exit_code: None, git_cwd: None, claude: None, pending: None, resuming: None, start_cwd: None, seen_exit: 0, prompt_marks: None, read_only: false }
+        Self { pane, exit_code: None, git_cwd: None, claude: None, unread: None, pending: None, resuming: None, start_cwd: None, seen_exit: 0, prompt_marks: None, read_only: false }
     }
 
     /// Pick up a saved pane where it was: remember its directory, and queue resuming
@@ -240,6 +242,20 @@ struct Tab {
     color: Option<usize>,
 }
 
+/// Which of `texts`, the badges at the right end of the status bar `r` from the
+/// right, is at (x, y). Laid out as `paint_status` does.
+fn right_badge_at(r: Rect, scale: f32, cell_w: f32, texts: &[String], x: f32, y: f32) -> Option<usize> {
+    let gap = (18.0 * scale).round();
+    let mut left = r.x + r.w - (12.0 * scale).round();
+    r.contains(x, y).then_some(())?;
+    texts.iter().position(|t| {
+        left -= t.chars().count() as f32 * cell_w;
+        let hit = x >= left - gap / 2.0;
+        left -= gap;
+        hit
+    })
+}
+
 /// The status bar's theme segment.
 fn theme_segment(name: &str) -> String {
     format!("◐ {}", if name.is_empty() { "nterm" } else { name })
@@ -317,6 +333,11 @@ impl Tab {
         }
         let all: Vec<_> = self.slots.iter().filter_map(|s| s.claude.as_ref()).collect();
         all.iter().find(|c| c.status == nterm_claude::Status::WaitingForInput).or(all.first()).copied()
+    }
+
+    fn claude_mark(&self) -> Option<ClaudeMark> {
+        let panes: Vec<_> = self.slots.iter().enumerate().filter_map(|(i, s)| Some((s.claude.as_ref()?, i == self.focus, s.unread.is_some()))).collect();
+        crate::claude::tab_mark(&panes)
     }
 }
 
@@ -1183,6 +1204,24 @@ impl App {
         }
     }
 
+    /// The Claude sessions that may want you, and the pane you are in.
+    fn attention(state: &WindowState) -> (Vec<crate::claude::Candidate>, Option<PaneId>) {
+        let slots = state.tabs.iter().flat_map(|t| &t.slots);
+        let all = slots.filter_map(|s| Some(crate::claude::Candidate::new(s.pane.id, s.claude.as_ref()?, s.unread))).collect();
+        (all, state.tabs.get(state.active).map(|t| t.pane().id))
+    }
+
+    /// Go to the next Claude session that needs you, else one that finished unseen.
+    fn next_attention(&mut self) {
+        let Some(state) = self.state.as_ref() else { return };
+        let (all, here) = Self::attention(state);
+        match crate::claude::next_attention(&all, here) {
+            Some(id) => self.focus_pane(id),
+            None if all.iter().any(|c| c.waiting.is_some()) => self.toast("Nothing else needs you"),
+            None => self.toast("Nothing needs you"),
+        }
+    }
+
     /// Show the tab and pane a notification was about.
     fn focus_pane(&mut self, id: PaneId) {
         let Some(state) = self.state.as_ref() else { return };
@@ -1971,7 +2010,7 @@ impl App {
                     .into_iter()
                     .filter_map(|(i, si)| {
                         let slot = &state.tabs[i].slots[si];
-                        Some(crate::sidepanel::AgentRow { pane: slot.pane.id, tab: slot.pane.display_title().to_string(), session: slot.claude.as_ref()? })
+                        Some(crate::sidepanel::AgentRow { pane: slot.pane.id, tab: slot.pane.display_title().to_string(), session: slot.claude.as_ref()?, unread: slot.unread.is_some() })
                     })
                     .collect();
                 let mut outdated = Vec::new();
@@ -2704,6 +2743,7 @@ impl App {
             Action::Agents => self.toggle_side(SideTab::Agents),
             Action::GitPanel => self.toggle_side(SideTab::Git),
             Action::CiPanel => self.toggle_side(SideTab::Ci),
+            Action::NextAttention => self.next_attention(),
             Action::NewAgent => self.ask_agent_task(),
             Action::StartAgent(task) => self.start_agent(&task),
             Action::OpenGitHub => {
@@ -3101,6 +3141,7 @@ impl App {
                     self.ask_agent_task();
                     return;
                 }
+                (Some('j'), _) => return self.next_attention(),
                 (_, Key::Named(NamedKey::Space)) => return self.start_quick(QuickMode::Copy),
                 (Some('o'), _) => return self.start_quick(QuickMode::Open),
                 (Some('m'), _) => return self.start_copy_mode(),
@@ -3417,14 +3458,18 @@ impl App {
                 return;
             }
 
-        // The theme name in the status bar opens the theme builder.
-        if pressed && button == MouseButton::Left && Self::theme_segment_hit(&self.config.theme.name, state, x, y) {
-            if state.theme_builder.is_some() {
-                self.close_theme_builder();
-            } else {
-                self.open_theme_builder();
+        // The theme name in the status bar opens the theme builder, the sessions that
+        // want you bring you to the next one.
+        if pressed && button == MouseButton::Left {
+            let mut badges = vec![theme_segment(&self.config.theme.name)];
+            let (all, here) = Self::attention(state);
+            badges.extend(crate::claude::attention_badge(&all, here).map(|(text, _)| text));
+            match right_badge_at(layout.status, layout.scale, layout.cell_w, &badges, x, y) {
+                Some(0) if state.theme_builder.is_some() => return self.close_theme_builder(),
+                Some(0) => return self.open_theme_builder(),
+                Some(_) => return self.next_attention(),
+                None => {}
             }
-            return;
         }
         let Some(state) = self.state.as_mut() else { return };
 
@@ -4071,17 +4116,13 @@ impl App {
                 let color = if week.percent >= 90.0 { palette.colors[1] } else if week.percent >= 70.0 { palette.colors[3] } else { nterm_render::palette::mix(palette.chrome, palette.foreground, 0.5) };
                 status.right.push(Segment::Badge { text: format!("week {:.0}%", week.percent), color });
             }
-        // Rightmost, so a click there is easy to find (see `theme_segment_hit`).
+        // Rightmost, so clicks there are easy to find (see `right_badge_at`).
+        let (all, here) = Self::attention(state);
+        if let Some((text, needs_you)) = crate::claude::attention_badge(&all, here) {
+            status.right.push(Segment::Badge { text, color: palette.colors[if needs_you { 3 } else { 2 }] });
+        }
         status.right.push(Segment::Badge { text: theme_segment(&self.config.theme.name), color: palette.accent });
         status
-    }
-
-    /// Whether (x, y) is on the theme's name at the right end of the status bar.
-    fn theme_segment_hit(name: &str, state: &WindowState, x: f32, y: f32) -> bool {
-        let layout = state.renderer.layout();
-        let r = layout.status;
-        let w = theme_segment(name).chars().count() as f32 * layout.cell_w;
-        r.contains(x, y) && x >= r.x + r.w - (12.0 * layout.scale).round() - w - layout.cell_w
     }
 
     /// Apply Claude Code hook events from every pane; flash the taskbar when a background
@@ -4097,6 +4138,7 @@ impl App {
             for (si, slot) in tab.slots.iter_mut().enumerate() {
                 let t = slot.sync_claude(now);
                 let watching = state.focused && i == state.active && si == focus;
+                slot.unread = crate::claude::unread_after(slot.unread, t, slot.claude.as_ref(), watching, now);
                 if (t.finished || t.needs_input) && !watching {
                     if i != state.active {
                         tab.activity = true;
@@ -4217,7 +4259,7 @@ impl App {
             .map(|(t, p)| TabView {
                 title: t.title(),
                 dot: profile_color(&t.pane().profile),
-                claude: t.claude().and_then(crate::claude::mark),
+                claude: t.claude_mark(),
                 progress: *p,
                 exited: t.pane().exited,
                 activity: t.activity,
@@ -5189,6 +5231,17 @@ mod tests {
         slot.pane.signals.lock().claude.push(hook);
         slot.sync_claude(SystemTime::now());
         assert!(matches!(slot.saved(true), SavedNode::Pane { claude: None, .. }));
+    }
+
+    #[test]
+    fn badges_at_the_right_end_of_the_status_bar() {
+        let bar = Rect { x: 0.0, y: 700.0, w: 1000.0, h: 30.0 };
+        // From the right: a margin of 12, 10 cells, a gap of 18, 6 cells.
+        let texts = ["◐ my-theme".to_string(), "1 done".to_string()];
+        let at = |x, y| right_badge_at(bar, 1.0, 10.0, &texts, x, y);
+        assert_eq!([995.0, 900.0, 885.0].map(|x| at(x, 710.0)), [Some(0); 3]);
+        assert_eq!([870.0, 815.0].map(|x| at(x, 710.0)), [Some(1); 2]);
+        assert_eq!((at(790.0, 710.0), at(900.0, 600.0)), (None, None));
     }
 
     /// Claude Code runs in a shell that says `then` afterwards, and is never heard again.

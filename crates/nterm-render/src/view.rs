@@ -321,6 +321,10 @@ pub enum ClaudeMark {
     NeedsInput,
     /// The turn is over, but work it started still runs and wakes Claude up.
     Background,
+    /// A turn ended and you haven't looked yet.
+    Done,
+    /// The same, but it ended with an error.
+    Failed,
     Idle,
 }
 
@@ -1472,6 +1476,13 @@ fn claude_mark(
             let ring = cell_w * 1.3;
             rrect(bg_layer, Rect { x: cx - ring / 2.0, y: cy - ring / 2.0, w: ring, h: ring }, with_alpha(CLAUDE_COLOR, 0.22 * focus), ring);
             spark(fg_layer, cx, cy, cell_w * 0.42, with_alpha(CLAUDE_COLOR, 0.8 * focus));
+        }
+        // A check or a cross, so it's not only the color that sets them apart from the rest.
+        ClaudeMark::Done => {
+            text(fg_layer, cache, x, y, "✓", with_alpha(palette.colors[2], focus), true, f32::MAX);
+        }
+        ClaudeMark::Failed => {
+            text(fg_layer, cache, x, y, "✕", with_alpha(palette.colors[1], focus), true, f32::MAX);
         }
         ClaudeMark::Idle => spark(fg_layer, cx, cy, cell_w * 0.48, with_alpha(CLAUDE_COLOR, 0.55 * focus)),
         ClaudeMark::NeedsInput => {
