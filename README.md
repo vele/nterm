@@ -325,9 +325,9 @@ Themes you save in the theme builder go to `themes/<name>.toml` next to `config.
 ### CPU use
 
 nterm draws when something changes: output arriving in pieces shares a frame (up to about
-60 a second, or 10 while you're in another window), the ✳ pulses at 10, and minimized it
-draws nothing. Once an hour it logs how many frames it drew, what for, and how long drawing
-took, to `nterm.log` next to `config.toml`.
+60 a second, or 10 while you're in another window and not scrolling this one), the ✳ pulses
+at 10, and minimized it draws nothing. Once an hour it logs how many frames it drew, what
+for, and how long drawing took, to `nterm.log` next to `config.toml`.
 
 ## Layout
 

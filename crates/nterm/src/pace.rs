@@ -8,8 +8,11 @@ use std::time::{Duration, Instant};
 
 /// At most one frame for output in this long, however many pieces it arrives in.
 const OUTPUT_GAP: Duration = Duration::from_millis(16);
-/// The same while another window has the keyboard.
+/// The same while you're in another window.
 const OUTPUT_GAP_UNFOCUSED: Duration = Duration::from_millis(100);
+/// The wheel works in a window without the keyboard. Output this soon after it is what
+/// you're scrolling, so it's as smooth as in the focused window.
+const IN_USE: Duration = Duration::from_millis(500);
 /// Output this soon after a key press is most likely its echo: no waiting.
 const ECHO: Duration = Duration::from_millis(100);
 /// A frame asked for by a timer that never got drawn is asked for again after this.
@@ -38,12 +41,14 @@ impl Cause {
     ];
 }
 
-/// How long output that just arrived waits for its frame; zero draws it now.
-fn output_wait(focused: bool, since_key: Duration, since_frame: Duration) -> Duration {
+/// How long output that just arrived waits for its frame; zero draws it now. `since_use`
+/// counts from the last key, click or turn of the wheel, if there was one.
+fn output_wait(focused: bool, since_key: Duration, since_use: Option<Duration>, since_frame: Duration) -> Duration {
     if focused && since_key < ECHO {
         return Duration::ZERO;
     }
-    let gap = if focused { OUTPUT_GAP } else { OUTPUT_GAP_UNFOCUSED };
+    let in_use = focused || since_use.is_some_and(|t| t < IN_USE);
+    let gap = if in_use { OUTPUT_GAP } else { OUTPUT_GAP_UNFOCUSED };
     gap.saturating_sub(since_frame)
 }
 
@@ -92,11 +97,15 @@ pub struct Pacer {
     asked: Option<Cause>,
     /// Keys or the mouse were used since the last frame.
     input: bool,
+    /// The last key, click or turn of the wheel.
+    used: Option<Instant>,
+    /// The window is being moved or resized: see [`Pacer::timer_stops`].
+    no_timer: bool,
 }
 
 impl Pacer {
     pub fn new(now: Instant) -> Self {
-        Self { last_frame: now, due: None, asked: None, input: false }
+        Self { last_frame: now, due: None, asked: None, input: false, used: None, no_timer: false }
     }
 
     /// Note why a frame is being asked for.
@@ -109,10 +118,27 @@ impl Pacer {
         self.input = true;
     }
 
+    /// A key, a click or the wheel: what programs print next is probably the answer.
+    pub fn used(&mut self, now: Instant) {
+        self.used = Some(now);
+    }
+
+    /// Windows runs its own event loop while a window is moved or resized with the mouse.
+    /// Events and frames still get through but the timer doesn't, so output can't wait.
+    pub fn timer_stops(&mut self) {
+        self.no_timer = true;
+    }
+
+    /// Our event loop is running, and the timer with it.
+    pub fn timer_runs(&mut self) {
+        self.no_timer = false;
+    }
+
     /// Output arrived. True: draw it now; otherwise its frame is on the timer.
     pub fn output(&mut self, now: Instant, focused: bool, last_key: Instant) -> bool {
-        let wait = output_wait(focused, now.saturating_duration_since(last_key), now.saturating_duration_since(self.last_frame));
-        if wait.is_zero() {
+        let since = |t: Instant| now.saturating_duration_since(t);
+        let wait = output_wait(focused, since(last_key), self.used.map(since), since(self.last_frame));
+        if wait.is_zero() || self.no_timer {
             self.ask(Cause::Output);
             return true;
         }
@@ -145,13 +171,16 @@ impl Pacer {
     pub fn begin(&mut self, now: Instant) -> (Cause, Duration) {
         let since = now.saturating_duration_since(self.last_frame);
         let cause = self.asked.unwrap_or(if self.input { Cause::Input } else { Cause::Other });
-        *self = Self::new(now);
+        self.last_frame = now;
+        self.rest();
         (cause, since)
     }
 
-    /// Nothing can be seen (minimized): forget the timer.
+    /// Nothing is left to draw, or nothing can be seen (minimized): forget the timer.
     pub fn rest(&mut self) {
-        *self = Self::new(self.last_frame);
+        self.due = None;
+        self.asked = None;
+        self.input = false;
     }
 }
 
@@ -254,6 +283,16 @@ mod tests {
             }
         }
 
+        /// The same while Windows' own loop runs the show: output, but no timer.
+        fn run_without_timer(&mut self, n: u64, every: u64) {
+            for i in 1..=n {
+                self.now += ms(1);
+                if every > 0 && i % every == 0 {
+                    self.output();
+                }
+            }
+        }
+
         fn count(&self, cause: Cause) -> usize {
             self.frames.iter().filter(|f| f.1 == cause).count()
         }
@@ -281,14 +320,72 @@ mod tests {
     fn gaps() {
         let long = Duration::from_secs(5);
         // Nothing drawn lately: right away, focused or not.
-        assert_eq!(output_wait(true, long, long), Duration::ZERO);
-        assert_eq!(output_wait(false, long, long), Duration::ZERO);
-        assert_eq!(output_wait(true, long, ms(6)), ms(10));
-        assert_eq!(output_wait(false, long, ms(6)), ms(94));
+        assert_eq!(output_wait(true, long, None, long), Duration::ZERO);
+        assert_eq!(output_wait(false, long, None, long), Duration::ZERO);
+        assert_eq!(output_wait(true, long, None, ms(6)), ms(10));
+        assert_eq!(output_wait(false, long, None, ms(6)), ms(94));
         // The echo of a key doesn't wait. Typing elsewhere isn't typing here.
-        assert_eq!(output_wait(true, ms(99), ms(1)), Duration::ZERO);
-        assert_eq!(output_wait(true, ms(100), ms(1)), ms(15));
-        assert_eq!(output_wait(false, ms(5), ms(1)), ms(99));
+        assert_eq!(output_wait(true, ms(99), None, ms(1)), Duration::ZERO);
+        assert_eq!(output_wait(true, ms(100), None, ms(1)), ms(15));
+        assert_eq!(output_wait(false, ms(5), None, ms(1)), ms(99));
+        // The wheel turned over a window without the keyboard: as if it had it.
+        assert_eq!(output_wait(false, long, Some(ms(5)), ms(6)), ms(10));
+        assert_eq!(output_wait(false, long, Some(ms(499)), ms(6)), ms(10));
+        assert_eq!(output_wait(false, long, Some(ms(500)), ms(6)), ms(94));
+    }
+
+    /// Programs that scroll by themselves (Claude Code, less, vim) answer the wheel with
+    /// output, and Windows sends the wheel to the window under the mouse, focused or not.
+    #[test]
+    fn scrolling_an_unfocused_window_is_smooth() {
+        for focused in [true, false] {
+            let mut sim = Sim::new(focused, WORKING);
+            for _ in 0..40 {
+                sim.pace.used(sim.now);
+                sim.run(5, 0);
+                sim.output();
+                sim.run(20, 0);
+            }
+            assert_eq!(sim.count(Cause::Output), 40, "focused {focused}");
+        }
+        // Once you stop, the background rate again.
+        let mut sim = Sim::new(false, WORKING);
+        sim.pace.used(sim.now);
+        sim.run(500, 0);
+        sim.frames.clear();
+        sim.run(1000, 2);
+        assert!((9..=11).contains(&sim.frames.len()), "{}", sim.frames.len());
+    }
+
+    /// The timer stands still while the window is dragged, so nothing may be left to it.
+    #[test]
+    fn output_is_drawn_while_the_window_is_dragged() {
+        for focused in [true, false] {
+            let mut sim = Sim::new(focused, WORKING);
+            sim.pace.timer_stops();
+            sim.run_without_timer(12, 4);
+            assert_eq!(sim.arrived, 3);
+            assert_eq!(sim.frames.last().map(|f| f.2), Some(3), "focused {focused}");
+            // Let go: frames are shared again.
+            sim.pace.timer_runs();
+            sim.run(200, 0);
+            sim.frames.clear();
+            sim.run(1000, 2);
+            assert!(sim.frames.len() <= 63, "{}", sim.frames.len());
+        }
+    }
+
+    /// Moving the window from its system menu stops the timer too, without a word. Then
+    /// the next event of any kind, such as the tick each second, gets the frame drawn.
+    #[test]
+    fn any_event_draws_an_overdue_frame() {
+        let mut sim = Sim::new(true, Moving::default());
+        sim.run_without_timer(12, 4);
+        assert!(sim.frames.is_empty());
+        sim.run_without_timer(988, 0);
+        assert!(sim.pace.fire(sim.now));
+        sim.draw();
+        assert_eq!(sim.frames, [(1000, Cause::Output, 3)]);
     }
 
     /// The timer used to be set again after every event, so events closer together than

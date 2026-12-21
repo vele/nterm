@@ -1236,6 +1236,14 @@ impl App {
         }
     }
 
+    /// Ask for the timer's frame if it's due.
+    fn run_timer(&mut self) {
+        if let Some(state) = self.state.as_mut()
+            && state.pace.fire(Instant::now()) {
+                state.window.request_redraw();
+            }
+    }
+
     /// Draw what a program printed: now, or with whatever else arrives in the next moment.
     fn output_redraw(state: &mut WindowState) {
         if state.pace.output(Instant::now(), state.focused, state.blink_epoch) {
@@ -3300,6 +3308,9 @@ impl App {
         // Window edges resize the frameless window.
         if pressed && button == MouseButton::Left
             && let Some(dir) = resize_direction(&state.window, x, y, layout.scale) {
+                state.pace.timer_stops();
+                // For output still waiting for the timer.
+                state.window.request_redraw();
                 let _ = state.window.drag_resize_window(dir);
                 return;
             }
@@ -3360,6 +3371,8 @@ impl App {
                     if double {
                         state.window.set_maximized(!state.window.is_maximized());
                     } else {
+                        state.pace.timer_stops();
+                        state.window.request_redraw();
                         let _ = state.window.drag_window();
                     }
                 }
@@ -4765,6 +4778,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        // `new_events` doesn't run while Windows moves or resizes the window; this does.
+        self.run_timer();
         match event {
             UserEvent::Term(id, ev) => self.handle_term_event(event_loop, id, ev),
             UserEvent::Sysmon | UserEvent::Git => {
@@ -4803,6 +4818,13 @@ impl ApplicationHandler<UserEvent> for App {
         use WindowEvent::{CursorMoved, KeyboardInput, ModifiersChanged, MouseInput, MouseWheel};
         if let (Some(state), KeyboardInput { .. } | ModifiersChanged(_) | WindowEvent::Ime(_) | CursorMoved { .. } | MouseInput { .. } | MouseWheel { .. }) = (self.state.as_mut(), &event) {
             state.pace.input();
+            if !matches!(event, ModifiersChanged(_) | CursorMoved { .. }) {
+                state.pace.used(Instant::now());
+            }
+        }
+        // As in `user_event`. A redraw is that frame already.
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.run_timer();
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -4876,11 +4898,11 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {
+        if let Some(state) = self.state.as_mut() {
+            state.pace.timer_runs();
+        }
         // Whatever woke us, the timer may have run out meanwhile.
-        if let Some(state) = self.state.as_mut()
-            && state.pace.fire(Instant::now()) {
-                state.window.request_redraw();
-            }
+        self.run_timer();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
