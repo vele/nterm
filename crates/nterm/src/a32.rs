@@ -6,7 +6,7 @@
 //! passive endpoints are polled (`/usage`, `/jobs`): watching never wakes an
 //! instance or keeps it awake.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -16,6 +16,7 @@ use serde_json::Value;
 
 const DEFAULT_URL: &str = "https://app.a32.es";
 const EVERY: Duration = Duration::from_secs(10);
+const REFUSED: &str = "agent-32 refused the API key (401)";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
@@ -79,6 +80,35 @@ pub struct Login {
     pub key: String,
 }
 
+/// The login in use, and the file it was read from as that was then (None: the
+/// environment, which doesn't change).
+struct Kept {
+    login: Login,
+    file: Option<(PathBuf, Option<SystemTime>)>,
+}
+
+impl Kept {
+    fn current(&self) -> bool {
+        self.file.as_ref().is_none_or(|(path, at)| modified(path) == *at)
+    }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// The kept login, or a new one if you asked for a refresh or its file changed: finding
+/// it means looking through every WSL home, which is slow to do at each poll.
+fn kept_login(kept: &mut Option<Kept>, refresh: bool, find: impl FnOnce() -> Result<Kept, String>) -> Result<Login, String> {
+    match kept {
+        Some(k) if !refresh && k.current() => Ok(k.login.clone()),
+        _ => {
+            *kept = None;
+            Ok(kept.insert(find()?).login.clone())
+        }
+    }
+}
+
 enum Msg {
     Refresh,
     Lifecycle { id: String, verb: &'static str },
@@ -97,7 +127,7 @@ impl A32Watcher {
         let shared = Arc::new(Mutex::new((Fleet::default(), false)));
         let (tx, rx) = channel();
         let (s, d, u) = (shared.clone(), distros.clone(), url.clone());
-        std::thread::Builder::new().name("agent-32".into()).spawn(move || poll(&s, &rx, &d, &u, notify)).ok();
+        std::thread::Builder::new().name("agent-32".into()).spawn(move || poll(&s, &rx, || login(&d, &u), notify)).ok();
         Self { shared, tx, distros, url }
     }
 
@@ -126,12 +156,13 @@ impl A32Watcher {
     }
 
     pub fn login(&self) -> Result<Login, String> {
-        login(&self.distros, &self.url)
+        login(&self.distros, &self.url).map(|k| k.login)
     }
 }
 
-fn poll(shared: &Mutex<(Fleet, bool)>, rx: &Receiver<Msg>, distros: &[String], url: &str, notify: impl Fn()) {
+fn poll(shared: &Mutex<(Fleet, bool)>, rx: &Receiver<Msg>, find: impl Fn() -> Result<Kept, String>, notify: impl Fn()) {
     let mut wait = EVERY;
+    let mut kept = None;
     loop {
         let msg = match rx.recv_timeout(wait) {
             Ok(m) => Some(m),
@@ -147,7 +178,7 @@ fn poll(shared: &Mutex<(Fleet, bool)>, rx: &Receiver<Msg>, distros: &[String], u
             s.0.busy = true;
         }
         notify();
-        let login = login(distros, url);
+        let login = kept_login(&mut kept, matches!(msg, Some(Msg::Refresh)), &find);
         if let (Some(Msg::Lifecycle { id, verb }), Ok(l)) = (&msg, &login) {
             let note = match nterm_git::http::request("POST", &format!("{}/v1/instances/{id}/{verb}", l.url), &[("Authorization", &format!("Bearer {}", l.key))], None) {
                 Ok((200..=299, _)) => format!("{verb}: {id}"),
@@ -160,6 +191,9 @@ fn poll(shared: &Mutex<(Fleet, bool)>, rx: &Receiver<Msg>, distros: &[String], u
             notify();
         }
         let fetched = login.and_then(|l| fetch(&l));
+        if fetched.as_ref().is_err_and(|e| e == REFUSED) {
+            kept = None;
+        }
         if let Ok(mut s) = shared.lock() {
             let note = s.0.note.take();
             match fetched {
@@ -184,7 +218,7 @@ fn fetch(l: &Login) -> Result<Fleet, String> {
     let get = |path: &str| -> Result<Value, String> {
         match nterm_git::http::request("GET", &format!("{}{path}", l.url), &[("Authorization", &auth)], None)? {
             (200..=299, v) => Ok(v),
-            (401, _) => Err("agent-32 refused the API key (401)".into()),
+            (401, _) => Err(REFUSED.into()),
             (s, v) => Err(format!("agent-32: {}", error_text(s, &v))),
         }
     };
@@ -262,23 +296,26 @@ fn money(uc: f64, digits: usize, currency: &str) -> String {
 }
 
 /// The API key and URL: nterm's environment, else the a32 CLI's env file.
-fn login(distros: &[String], url: &str) -> Result<Login, String> {
+fn login(distros: &[String], url: &str) -> Result<Kept, String> {
     let mut key = std::env::var("A32_API_KEY").ok().filter(|k| !k.trim().is_empty());
     let mut env_url = std::env::var("A32_URL").ok().filter(|k| !k.trim().is_empty());
+    let mut file = None;
     if key.is_none() {
         for path in env_files(distros) {
+            let at = modified(&path);
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let vars = parse_env(&text);
             if let Some(k) = vars.iter().find(|(k, _)| k == "A32_API_KEY") {
                 key = Some(k.1.clone());
                 env_url = env_url.or_else(|| vars.iter().find(|(k, _)| k == "A32_URL").map(|v| v.1.clone()));
+                file = Some((path, at));
                 break;
             }
         }
     }
     let key = key.ok_or("No agent-32 API key: set A32_API_KEY, or put it in ~/.config/a32/env")?;
     let url = Some(url.to_string()).filter(|u| !u.is_empty()).or(env_url).unwrap_or_else(|| DEFAULT_URL.into());
-    Ok(Login { url: url.trim_end_matches('/').to_string(), key: key.trim().to_string() })
+    Ok(Kept { login: Login { url: url.trim_end_matches('/').to_string(), key: key.trim().to_string() }, file })
 }
 
 fn env_files(distros: &[String]) -> Vec<PathBuf> {
@@ -325,7 +362,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_a32() {
-        let f = fetch(&login(&[], "").unwrap()).unwrap();
+        let f = fetch(&login(&[], "").unwrap().login).unwrap();
         println!("workspace {:?} balance {:?}", f.workspace, f.balance);
         for i in &f.instances {
             println!("{} {} {} cpu {:?} jobs {}", i.name, i.plan, i.status, i.cpu, i.jobs.len());
@@ -333,6 +370,70 @@ mod tests {
                 println!("   {} {:.60} in {}", j.kind, j.what, j.cwd);
             }
         }
+    }
+
+    #[test]
+    fn the_login_is_kept_until_something_changes() {
+        let dir = std::env::temp_dir().join(format!("nterm-a32-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("env");
+        std::fs::write(&path, "A32_API_KEY=x").unwrap();
+        let reads = std::cell::Cell::new(0);
+        let find = || {
+            reads.set(reads.get() + 1);
+            Ok(Kept { login: Login { url: "https://x".into(), key: format!("k{}", reads.get()) }, file: Some((path.clone(), modified(&path))) })
+        };
+        let mut kept = None;
+        let mut key = |refresh| kept_login(&mut kept, refresh, find).map(|l| l.key);
+        assert_eq!(key(false).as_deref(), Ok("k1"));
+        assert_eq!(key(false).as_deref(), Ok("k1"), "polling doesn't read it again");
+        assert_eq!(key(true).as_deref(), Ok("k2"), "refreshing does");
+        // A new key, however soon after the old one it was written.
+        let later = SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+        assert_eq!(key(false).as_deref(), Ok("k3"));
+        assert_eq!(key(false).as_deref(), Ok("k3"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(key(false).as_deref(), Ok("k4"), "the file is gone");
+        // Nothing found: no old key lingers.
+        assert!(kept_login(&mut kept, true, || Err("no key".into())).is_err());
+        assert!(kept.is_none());
+    }
+
+    /// A refused key is looked up again at the next poll; one that works isn't.
+    #[test]
+    fn a_refused_key_is_not_kept() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        // Refuses the first key, and has no instances for the others.
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut stream = stream.unwrap();
+                let head: Vec<String> = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let status = if head.iter().any(|l| l.ends_with("Bearer k1")) { "401 Unauthorized" } else { "200 OK" };
+                write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+            }
+        });
+        let shared = Arc::new(Mutex::new((Fleet::default(), true)));
+        let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (tx, rx) = channel();
+        let (s, n) = (shared.clone(), reads.clone());
+        let poller = std::thread::spawn(move || {
+            let find = || {
+                let n = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                Ok(Kept { login: Login { url: url.clone(), key: format!("k{n}") }, file: None })
+            };
+            poll(&s, &rx, find, || {});
+        });
+        for _ in 0..4 {
+            tx.send(Msg::Lifecycle { id: "i".into(), verb: "wake" }).unwrap();
+        }
+        // It answers what was sent, then notices there's nobody left to ask.
+        drop(tx);
+        poller.join().unwrap();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(shared.lock().unwrap().0.error, None);
     }
 
     #[test]
