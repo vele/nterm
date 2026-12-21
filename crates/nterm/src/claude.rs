@@ -181,17 +181,18 @@ impl Candidate {
 
 /// Which pane to go to next from `current`: the one that has needed you longest,
 /// else the one that finished first of those you haven't seen. From a pane that
-/// needs you itself it's the next in line, so going on visits them all.
+/// needs you itself it's the next in line, so going on visits them all: those that
+/// need you, those that finished, and then the first again.
 pub fn next_attention(all: &[Candidate], current: Option<nterm_term::PaneId>) -> Option<nterm_term::PaneId> {
     let line = |since: fn(&Candidate) -> Option<SystemTime>| {
         let mut line: Vec<_> = all.iter().filter_map(|c| Some((since(c)?, c.pane))).collect();
         line.sort();
         line.into_iter().map(|(_, pane)| pane).collect::<Vec<_>>()
     };
-    let waiting = line(|c| c.waiting);
-    let here = waiting.iter().position(|p| Some(*p) == current).map_or(0, |i| i + 1);
-    let elsewhere = |p: &&nterm_term::PaneId| Some(**p) != current;
-    waiting.iter().cycle().skip(here).take(waiting.len()).find(elsewhere).or(line(|c| c.unread).iter().find(elsewhere)).copied()
+    let mut line_up = line(|c| c.waiting);
+    line_up.extend(line(|c| c.unread.filter(|_| c.waiting.is_none())));
+    let here = line_up.iter().position(|p| Some(*p) == current).map_or(0, |i| i + 1);
+    line_up.iter().cycle().skip(here).take(line_up.len()).find(|p| Some(**p) != current).copied()
 }
 
 /// What sessions outside the `current` pane want, for the status bar: "2 need you ·
@@ -726,8 +727,17 @@ mod tests {
         let c = |pane, waiting, unread| Candidate { pane, waiting, unread };
         let all = [c(1, at(30), None), c(2, None, at(5)), c(3, at(10), None), c(4, at(20), None), c(5, None, at(2)), c(6, None, None)];
         assert_eq!(next_attention(&all, Some(6)), Some(3));
-        // Pressed again and again it visits all that wait, and starts over.
-        assert_eq!([Some(3), Some(4), Some(1)].map(|p| next_attention(&all, p)), [Some(4), Some(1), Some(3)]);
+        // Pressed again and again it visits all that wait, then the unread ones, the
+        // oldest first. Each of those is seen then.
+        assert_eq!([Some(3), Some(4), Some(1)].map(|p| next_attention(&all, p)), [Some(4), Some(1), Some(5)]);
+        let mut left = all.to_vec();
+        let mut here = Some(6);
+        let visited = [(); 8].map(|()| {
+            here = next_attention(&left, here);
+            left.iter_mut().filter(|c| Some(c.pane) == here).for_each(|c| c.unread = None);
+            here.unwrap()
+        });
+        assert_eq!(visited, [3, 4, 1, 5, 3, 4, 1, 2]);
         // Only this pane waits: on to the unread ones, the oldest first.
         assert_eq!(next_attention(&[all[1], all[2], all[4]], Some(3)), Some(5));
         assert_eq!(next_attention(&[all[1], all[4]], Some(5)), Some(2));

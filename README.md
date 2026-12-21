@@ -284,7 +284,7 @@ When Claude runs in a tab:
   error ended its turn) on its tab and in the Agents tab, until you go there or a new prompt
   starts. Ctrl+Shift+J, or a click on the count in the status bar, goes to the next session:
   those that need you first, the longest waiting one leading, then the finished ones,
-  the oldest first. Press it again for the one after that.
+  the oldest first. Press it again for the one after that, and after the last it starts over.
 - A message you send while Claude works belongs to the same stretch of work: the tab isn't
   marked finished until Claude has answered that too, also when Esc cuts the first answer short.
 - A turn that ends while subagents or workflows still run isn't finished: the ✳ stands
