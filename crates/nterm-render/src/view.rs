@@ -319,6 +319,8 @@ impl Layout {
 pub enum ClaudeMark {
     Working,
     NeedsInput,
+    /// The turn is over, but work it started still runs and wakes Claude up.
+    Background,
     Idle,
 }
 
@@ -1450,6 +1452,12 @@ fn claude_mark(
             let pulse = (time * 3.0).sin().abs();
             glow(bg_layer, Rect { x: cx - cell_w, y: cy - cell_w, w: cell_w * 2.0, h: cell_w * 2.0 }, with_alpha(CLAUDE_COLOR, 0.35 * pulse * focus), cell_w * 0.7);
             spark(fg_layer, cx, cy, cell_w * (0.48 + 0.06 * pulse), with_alpha(CLAUDE_COLOR, (0.7 + 0.3 * pulse) * focus));
+        }
+        // Steady: nothing moves here until that work is done.
+        ClaudeMark::Background => {
+            let ring = cell_w * 1.3;
+            rrect(bg_layer, Rect { x: cx - ring / 2.0, y: cy - ring / 2.0, w: ring, h: ring }, with_alpha(CLAUDE_COLOR, 0.22 * focus), ring);
+            spark(fg_layer, cx, cy, cell_w * 0.42, with_alpha(CLAUDE_COLOR, 0.8 * focus));
         }
         ClaudeMark::Idle => spark(fg_layer, cx, cy, cell_w * 0.48, with_alpha(CLAUDE_COLOR, 0.55 * focus)),
         ClaudeMark::NeedsInput => {

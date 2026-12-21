@@ -10,9 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local};
+use nterm_claude::protocol::RateLimits;
 
 const URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const EVERY: Duration = Duration::from_secs(5 * 60);
+const FIVE_HOURS: &str = "5 hours";
+const WEEK: &str = "Week";
 
 /// One limit: how much of it is used and when it resets.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,12 +33,58 @@ pub struct Usage {
     pub fetched_at: Option<SystemTime>,
     /// Why there's nothing (newer than `fetched_at`), e.g. an expired login.
     pub error: Option<String>,
+    /// When a Claude Code session saw the limits it replaced here, if it did
+    /// (see [`Usage::with_sessions`]).
+    pub seen_at: Option<SystemTime>,
 }
 
 impl Usage {
+    /// Brings the 5-hour and weekly limits up to date with what running sessions
+    /// saw of them, each with when that was. Their status lines have both after
+    /// every response, also when nterm's own request fails.
+    pub fn with_sessions(mut self, seen: impl IntoIterator<Item = (RateLimits, SystemTime)>, now: SystemTime) -> Usage {
+        let fetched = self.fetched_at.unwrap_or(UNIX_EPOCH);
+        let current = self.error.is_none() && now.duration_since(fetched).is_ok_and(|age| age < EVERY + Duration::from_secs(60));
+        let seen: Vec<_> = seen.into_iter().filter(|(_, at)| *at > fetched).collect();
+        for (i, label) in [FIVE_HOURS, WEEK].into_iter().enumerate() {
+            // Within a window use only goes up, so of what several sessions saw
+            // of it, the highest is the latest.
+            let best = seen
+                .iter()
+                .filter_map(|(limits, at)| {
+                    let w = if i == 0 { limits.five_hour } else { limits.seven_day }?;
+                    let resets = DateTime::from_timestamp(w.resets_at? as i64, 0)?;
+                    (SystemTime::from(resets) > now).then_some((resets.timestamp() / 60, w.used_percentage? as f32, resets, *at))
+                })
+                .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            let Some((_, percent, resets, at)) = best else { continue };
+            let own = self.limits.iter().position(|l| l.label == label);
+            // An idle session repeats old numbers, so while nterm's own are
+            // current, only more use, or a later window, is news.
+            let news = own.and_then(|j| Some((self.limits[j].percent, self.limits[j].resets_at?))).is_none_or(|(p, end)| {
+                let later = resets.timestamp() - end.timestamp();
+                !current || later > 60 || (later > -60 && percent > p)
+            });
+            if !news {
+                continue;
+            }
+            let limit = Limit { label: label.into(), percent, resets_at: Some(resets.with_timezone(&Local)) };
+            match own {
+                Some(j) => self.limits[j] = limit,
+                None if i == 0 => self.limits.insert(0, limit),
+                None => {
+                    let after = self.limits.iter().position(|l| l.label == FIVE_HOURS).map_or(0, |j| j + 1);
+                    self.limits.insert(after, limit);
+                }
+            }
+            self.seen_at = self.seen_at.max(Some(at));
+        }
+        self
+    }
+
     /// The weekly limit, for the status bar.
     pub fn week(&self) -> Option<&Limit> {
-        self.limits.iter().find(|l| l.label == "Week")
+        self.limits.iter().find(|l| l.label == WEEK)
     }
 }
 
@@ -73,7 +122,7 @@ fn poll(shared: &Mutex<Usage>, rx: &Receiver<()>, distros: &[String], notify: im
         let result = fetch(distros);
         if let Ok(mut u) = shared.lock() {
             match result {
-                Ok(limits) => *u = Usage { limits, fetched_at: Some(SystemTime::now()), error: None },
+                Ok(limits) => *u = Usage { limits, fetched_at: Some(SystemTime::now()), error: None, seen_at: None },
                 Err(e) => {
                     log::info!("claude usage: {e}");
                     u.error = Some(e);
@@ -150,7 +199,7 @@ fn parse(body: &serde_json::Value) -> Vec<Limit> {
         let pct = w["utilization_precise"].as_f64().or_else(|| w["utilization"].as_f64())?;
         Some(Limit { label: label.into(), percent: pct as f32, resets_at: when(&w["resets_at"]) })
     };
-    let mut out: Vec<Limit> = [window("five_hour", "5 hours"), window("seven_day", "Week")].into_iter().flatten().collect();
+    let mut out: Vec<Limit> = [window("five_hour", FIVE_HOURS), window("seven_day", WEEK)].into_iter().flatten().collect();
     // Per-model weekly limits that are in play.
     for l in body["limits"].as_array().into_iter().flatten() {
         if l["kind"].as_str() != Some("weekly_scoped") {
@@ -196,5 +245,39 @@ mod tests {
         assert_eq!((l[0].label.as_str(), l[0].percent), ("Week", 9.9));
         assert!(l[0].resets_at.is_some());
         assert_eq!((l[1].label.as_str(), l[1].percent), ("Opus week", 41.5));
+    }
+
+    #[test]
+    fn sessions_back_up_the_request() {
+        use nterm_claude::protocol::RateWindow;
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let ago = |s: u64| now - Duration::from_secs(s);
+        let own = |percent: f32, end: i64| Limit { label: WEEK.into(), percent, resets_at: DateTime::from_timestamp(end, 0).map(|d| d.with_timezone(&Local)) };
+        let saw = |week: f64, end: f64| RateLimits { five_hour: None, seven_day: Some(RateWindow { used_percentage: Some(week), resets_at: Some(end) }) };
+        let week = |u: &Usage| u.week().map(|l| l.percent);
+        let end = 1_800_300_000;
+        let fetched = Usage { limits: vec![own(40.0, end)], fetched_at: Some(ago(60)), error: None, seen_at: None };
+
+        // Current numbers: only more use, seen later, is news.
+        let u = fetched.clone().with_sessions([(saw(38.0, end as f64), ago(5)), (saw(42.0, end as f64), ago(90))], now);
+        assert_eq!(u, fetched);
+        let u = fetched.clone().with_sessions([(saw(42.0, end as f64), ago(5)), (saw(38.0, end as f64), ago(1))], now);
+        assert_eq!((week(&u), u.seen_at), (Some(42.0), Some(ago(5))));
+        // A window that has reset since.
+        let u = fetched.clone().with_sessions([(saw(1.0, end as f64 + 604_800.0), ago(5))], now);
+        assert_eq!(week(&u), Some(1.0));
+
+        // The request fails: whatever a session saw since is better.
+        let failed = Usage { error: Some("Claude login expired".into()), fetched_at: Some(ago(4000)), ..fetched.clone() };
+        let u = failed.clone().with_sessions([(saw(38.0, end as f64), ago(5))], now);
+        assert_eq!((week(&u), u.seen_at.is_some()), (Some(38.0), true));
+        // But not from before a reset, and nothing means the error stays.
+        assert_eq!(failed.clone().with_sessions([(saw(99.0, 1_799_999_000.0), ago(5))], now), failed);
+
+        // Never fetched: the limits come in their usual order.
+        let both = RateLimits { five_hour: Some(RateWindow { used_percentage: Some(9.0), resets_at: Some(end as f64) }), ..saw(38.0, end as f64) };
+        let opus = Usage { limits: vec![Limit { label: "Opus week".into(), ..own(3.0, end) }], ..Usage::default() };
+        let u = opus.with_sessions([(both, ago(5))], now);
+        assert_eq!(u.limits.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), [FIVE_HOURS, WEEK, "Opus week"]);
     }
 }

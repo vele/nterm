@@ -6,14 +6,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use nterm_claude::{ClaudeSession, Status};
+use nterm_claude::{ClaudeSession, Status, Subagent};
 use nterm_git::GitHubRepo;
 use nterm_git::actions::{RunState, Snapshot as Actions};
 use nterm_git::cli::Snapshot;
 use nterm_render::palette::{Palette, mix};
 use nterm_render::{CLAUDE_COLOR, Rgba, SideHit, SideItem};
 
-use crate::claude::ago;
+use crate::claude::{HookPlace, ago};
 use crate::usage::{Usage, resets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,6 +86,8 @@ pub enum Do {
     TypeInNewTab(String),
     /// Show or hide a runner host's idle and offline runners.
     ToggleHost(String),
+    /// Reinstall the Claude Code hooks in these places.
+    UpdateHooks(Vec<HookPlace>),
 }
 
 #[derive(Default)]
@@ -150,11 +152,29 @@ fn since(now: SystemTime, t: SystemTime) -> String {
     ago(now.duration_since(t).unwrap_or_default())
 }
 
-pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], now: SystemTime) -> Content {
+/// `outdated`: where a session's hooks are older than this nterm's.
+pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[HookPlace], now: SystemTime) -> Content {
     let fg = p.foreground;
     let muted = mix(p.chrome, fg, 0.5);
     let warn = p.colors[3];
     let mut c = Content::default();
+
+    if !outdated.is_empty() {
+        let names: Vec<&str> = outdated
+            .iter()
+            .map(|p| match p {
+                HookPlace::Local => if cfg!(windows) { "Windows" } else { "this computer" },
+                HookPlace::Wsl(distro) => distro,
+                HookPlace::Elsewhere => "another machine",
+            })
+            .collect();
+        c.line(0, vec![s("Claude hooks are out of date", warn), s(format!("  {}", names.join(", ")), muted)], None);
+        let reachable: Vec<HookPlace> = outdated.iter().filter(|p| **p != HookPlace::Elsewhere).cloned().collect();
+        if !reachable.is_empty() {
+            c.buttons(vec![("Update", Some(Do::UpdateHooks(reachable)))]);
+        }
+        c.push(SideItem::Gap, None);
+    }
 
     c.push(SideItem::Section("PLAN USAGE".into()), None);
     for l in &usage.limits {
@@ -166,6 +186,11 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], now: SystemTime
         c.push(SideItem::Bar { label: l.label.clone(), value: l.percent / 100.0, text, color }, Some(Do::Refresh));
     }
     match (&usage.error, usage.fetched_at) {
+        // Not what the request said, but good enough not to complain about it.
+        _ if usage.seen_at.is_some() => {
+            let at = usage.seen_at.max(usage.fetched_at.filter(|_| usage.error.is_none())).unwrap_or(now);
+            c.line(0, vec![s(format!("from Claude's status line · {} ago", since(now, at)), muted)], Some(Do::Refresh));
+        }
         (Some(e), _) => c.line(0, vec![s(e.clone(), warn)], Some(Do::Refresh)),
         (None, None) => c.line(0, vec![s("Fetching usage…", muted)], None),
         (None, Some(at)) if usage.limits.is_empty() => c.line(0, vec![s(format!("No limits in play · checked {} ago", since(now, at)), muted)], Some(Do::Refresh)),
@@ -181,7 +206,9 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], now: SystemTime
     for row in sessions {
         let x = row.session;
         let (glyph, color) = match x.status {
+            _ if x.no_news.is_some() => ("○", muted),
             Status::Working => ("✳", CLAUDE_COLOR),
+            Status::Background => ("✳", mix(p.chrome, CLAUDE_COLOR, BACKGROUND_DIM)),
             Status::WaitingForInput => ("●", warn),
             Status::Idle => ("○", muted),
             Status::Ended => ("✕", muted),
@@ -203,47 +230,59 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], now: SystemTime
             }
         };
         let doing_color = if x.status == Status::WaitingForInput { warn } else { fg };
-        c.line(2, vec![s(doing, doing_color), s(format!(" · {}", since(now, x.status_since)), muted)], Some(Do::FocusPane(row.pane)));
+        let mut line = vec![s(doing, doing_color)];
+        if x.no_news.is_none() {
+            line.push(s(format!(" · {}", since(now, x.status_since)), muted));
+        }
+        c.line(2, line, Some(Do::FocusPane(row.pane)));
 
         let mut facts = Vec::new();
-        if let Some(m) = x.model_name() {
+        if let Some(m) = x.model_and_effort() {
             facts.push(m);
         }
         if let Some(cost) = x.total_cost_usd {
             facts.push(format!("${cost:.2}"));
         }
         if let Some(pct) = x.context_percent {
-            facts.push(format!("{pct:.0}% context"));
+            facts.push(format!("{pct:.0}% ctx"));
         }
         if let Some(mode) = x.permission_mode.as_deref().filter(|m| *m != "default") {
             facts.push(mode.to_string());
+        }
+        if x.status == Status::Idle && x.cache_cold(now) {
+            facts.push("cache cold".into());
         }
         facts.push(format!("up {}", since(now, x.started_at)));
         c.line(2, vec![s(facts.join(" · "), muted)], None);
         if let Some(prompt) = &x.last_prompt {
             c.line(2, vec![s(format!("“{prompt}”"), muted)], None);
         }
-        if let Some(err) = &x.last_error {
+        if let Some(err) = &x.error_text() {
             c.line(2, vec![s(format!("✕ {err}"), p.colors[1])], None);
         }
         for t in &x.running_tools {
             c.line(2, vec![s("▸ ", CLAUDE_COLOR), s(t.description.clone(), fg), s(format!(" · {}", since(now, t.started_at)), muted)], None);
         }
+        if let Some(w) = x.workflow() {
+            c.line(2, vec![s("◯ ", CLAUDE_COLOR), s(w.label(), fg)], None);
+        }
         // Agents, running first, like Claude Code's own list.
-        let mut subs: Vec<_> = x.subagents.iter().collect();
-        subs.sort_by_key(|a| (a.finished, std::cmp::Reverse(a.started_at)));
-        let shown = subs.iter().filter(|a| !a.finished).count().max(3).min(subs.len());
-        for a in subs.iter().take(shown) {
+        let subs = agent_tree(&x.subagents);
+        let shown = subs.iter().filter(|(_, a)| !a.finished).count().max(3).min(subs.len());
+        for (depth, a) in subs.iter().take(shown) {
+            let indent = 2 + 2 * depth;
             let kind = a.subagent_type.clone().unwrap_or_else(|| "agent".into());
             let desc = a.description.clone().unwrap_or_default();
             let bg = if a.background { " (background)" } else { "" };
             if a.finished {
                 let took = a.finished_at.and_then(|f| f.duration_since(a.started_at).ok()).unwrap_or_default();
-                c.line(2, vec![s("✓ ", p.colors[2]), s(format!("{kind}{bg}  "), muted), s(desc, muted), s(format!(" · done in {}", ago(took)), muted)], None);
+                c.line(indent, vec![s("✓ ", p.colors[2]), s(format!("{kind}{bg}  "), muted), s(desc, muted), s(format!(" · done in {}", ago(took)), muted)], None);
             } else {
-                c.line(2, vec![s("◯ ", CLAUDE_COLOR), b(format!("{kind}{bg}  "), fg), s(desc, fg), s(format!(" · {}", since(now, a.started_at)), muted)], None);
+                let other = x.agent_difference(a).map(|d| format!(" · {d}")).unwrap_or_default();
+                let desc = if desc.is_empty() { desc } else { format!("  {desc}") };
+                c.line(indent, vec![s("◯ ", CLAUDE_COLOR), b(format!("{kind}{bg}"), fg), s(other, muted), s(desc, fg), s(format!(" · {}", since(now, a.started_at)), muted)], None);
                 if let Some(act) = &a.activity {
-                    c.line(4, vec![s(format!("└ {act}"), muted)], None);
+                    c.line(indent + 2, vec![s(format!("└ {act}"), muted)], None);
                 }
             }
         }
@@ -255,13 +294,42 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], now: SystemTime
     c
 }
 
-/// The git panel for one repository.
+/// Running agents first, the newest on top, each followed by the running agents
+/// it started itself (with how deep those are). Then the finished ones.
+fn agent_tree(agents: &[Subagent]) -> Vec<(u8, &Subagent)> {
+    fn add<'a>(out: &mut Vec<(u8, &'a Subagent)>, running: &[&'a Subagent], a: &'a Subagent, depth: u8) {
+        out.push((depth, a));
+        for child in running.iter().filter(|c| a.agent_id.is_some() && c.parent == a.agent_id) {
+            // Deeper ones stay in reach, and a loop can't happen.
+            if !out.iter().any(|(_, o)| std::ptr::eq(*o, *child)) {
+                add(out, running, child, (depth + 1).min(3));
+            }
+        }
+    }
+    let mut sorted: Vec<&Subagent> = agents.iter().collect();
+    sorted.sort_by_key(|a| (a.finished, std::cmp::Reverse(a.started_at)));
+    let (finished, running): (Vec<&Subagent>, Vec<&Subagent>) = sorted.into_iter().partition(|a| a.finished);
+    let mut out = Vec::new();
+    for a in &running {
+        let nested = a.parent.is_some() && running.iter().any(|p| p.agent_id == a.parent);
+        if !nested {
+            add(&mut out, &running, a, 0);
+        }
+    }
+    out.extend(finished.into_iter().map(|a| (0, a)));
+    out
+}
+
+/// How much of Claude's orange is left while only background work runs.
+const BACKGROUND_DIM: f32 = 0.6;
+
 /// How far back the activity strip reaches, and in how many cells.
 const STRIP_SPAN: Duration = Duration::from_secs(3600);
 const STRIP_CELLS: usize = 30;
 
 /// The last hour of a session, two minutes a cell: tall orange while working,
-/// tall yellow while it needed you, a low line while idle. Then how busy it was.
+/// tall yellow while it needed you, lower and dimmer while only background work
+/// ran, a low line while idle. Then how busy it was.
 fn activity_strip(p: &Palette, x: &ClaudeSession, now: SystemTime) -> Vec<(String, Rgba, bool)> {
     let faint = mix(p.chrome, p.foreground, 0.3);
     let muted = mix(p.chrome, p.foreground, 0.5);
@@ -269,6 +337,7 @@ fn activity_strip(p: &Palette, x: &ClaudeSession, now: SystemTime) -> Vec<(Strin
     for slot in x.activity_slots(now, STRIP_SPAN, STRIP_CELLS) {
         let (glyph, color) = match slot {
             Some(Status::Working) => ('▆', CLAUDE_COLOR),
+            Some(Status::Background) => ('▃', mix(p.chrome, CLAUDE_COLOR, BACKGROUND_DIM)),
             Some(Status::WaitingForInput) => ('▆', p.colors[3]),
             Some(Status::Idle | Status::Ended) => ('▁', faint),
             None => (' ', faint),
@@ -283,6 +352,7 @@ fn activity_strip(p: &Palette, x: &ClaudeSession, now: SystemTime) -> Vec<(Strin
     spans
 }
 
+/// The git panel for one repository.
 pub struct GitInfo<'a> {
     pub status: Option<&'a nterm_git::RepoStatus>,
     pub snap: Option<&'a Result<Snapshot, String>>,
@@ -1093,6 +1163,103 @@ fn same_title(session: &str, tab: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Agents tab as text, one string a row, and its content.
+    fn agents_text(usage: &Usage, sessions: &[&ClaudeSession], outdated: &[HookPlace], now: SystemTime) -> (Vec<String>, Content) {
+        let palette = Palette::from_theme(&nterm_config::ThemeConfig::default().resolve());
+        let rows: Vec<AgentRow> = sessions.iter().map(|x| AgentRow { pane: 1, tab: "tab".into(), session: x }).collect();
+        let c = agents(&palette, usage, &rows, outdated, now);
+        let text = c
+            .items
+            .iter()
+            .map(|i| match i {
+                SideItem::Line { spans, indent, .. } => " ".repeat(*indent as usize) + &spans.iter().map(|(t, _, _)| t.as_str()).collect::<String>(),
+                SideItem::Buttons(b) => b.iter().map(|(l, _)| format!("[{l}]")).collect(),
+                _ => String::new(),
+            })
+            .collect();
+        (text, c)
+    }
+
+    fn session(events: &[&str], now: SystemTime) -> ClaudeSession {
+        let mut x = ClaudeSession::new(now);
+        for e in events {
+            x.apply(&nterm_claude::protocol::parse_json(e).unwrap(), now);
+        }
+        x
+    }
+
+    #[test]
+    fn agents_tab_shows_effort_nesting_and_what_it_waits_for() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let x = session(
+            &[
+                r#"{"hook_event_name":"SessionStart","source":"startup","model":"claude-opus-5-6"}"#,
+                r#"{"hook_event_name":"PreToolUse","agent_id":"p","agent_type":"Plan","tool_name":"Agent","tool_use_id":"t","tool_input":{"subagent_type":"Explore","description":"Look closer"}}"#,
+                r#"{"hook_event_name":"SubagentStart","agent_id":"k","agent_type":"Explore"}"#,
+                r#"{"hook_event_name":"PreToolUse","agent_id":"k","agent_type":"Explore","tool_name":"Read","tool_input":{"file_path":"/a/b.rs"},"model":"claude-haiku-5-5","effort":{"level":"low"}}"#,
+                r#"{"hook_event_name":"SubagentStart","agent_id":"w1","agent_type":"workflow-subagent"}"#,
+                r#"{"hook_event_name":"Stop","background_tasks":[{"id":"w","type":"workflow","name":"docs-check"},{"id":"p","type":"subagent"}],
+                    "statusline":{"model":{"id":"claude-opus-5-6"},"effort":{"level":"medium"},"fast_mode":true,"prompt_cache":{"expires_at":1800000300}}}"#,
+            ],
+            now,
+        );
+        let (text, _) = agents_text(&Usage::default(), &[&x], &[], now);
+        let has = |line: &str| assert!(text.iter().any(|t| t.starts_with(line)), "{line:?} in {text:#?}");
+        has("  waiting on 1 agent, 1 workflow · ");
+        has("  Opus 5.6 · medium · fast · up ");
+        has("  ◯ workflow docs-check: 1 running");
+        has("  ◯ Plan · ");
+        has("    ◯ Explore · Haiku 5.5 · low  Look closer · ");
+        has("      └ Read b.rs");
+        assert!(!text.iter().any(|t| t.contains("out of date") || t.contains("cold")));
+
+        // Silent for too long: it says for how long, and only that.
+        let mut quiet = x.clone();
+        quiet.mark_quiet(now + Duration::from_secs(1000), Duration::from_secs(900));
+        let (text, _) = agents_text(&Usage::default(), &[&quiet], &[], now);
+        assert!(text.contains(&"  no news for 16m".to_string()) && text.iter().any(|t| t.starts_with("○ tab")), "{text:#?}");
+
+        // Idle with the conversation out of the cache.
+        let mut idle = x.clone();
+        idle.apply(&nterm_claude::protocol::parse_json(r#"{"hook_event_name":"Stop","background_tasks":[]}"#).unwrap(), now);
+        let (text, _) = agents_text(&Usage::default(), &[&idle], &[], now + Duration::from_secs(301));
+        assert!(text.iter().any(|t| t.contains(" · cache cold · ")), "{text:#?}");
+    }
+
+    #[test]
+    fn outdated_hooks_get_one_line_and_a_button() {
+        let now = SystemTime::now();
+        let wsl = HookPlace::Wsl("Ubuntu".into());
+        let (text, c) = agents_text(&Usage::default(), &[], &[wsl.clone(), HookPlace::Elsewhere], now);
+        assert_eq!(text[0], "Claude hooks are out of date  Ubuntu, another machine");
+        assert_eq!(text[1], "[Update]");
+        assert_eq!(c.action(SideHit::Button(1, 0)), Some(Do::UpdateHooks(vec![wsl])));
+        // Nothing nterm can do about a server's.
+        let (text, _) = agents_text(&Usage::default(), &[], &[HookPlace::Elsewhere], now);
+        assert_eq!((text[0].as_str(), text.contains(&"[Update]".to_string())), ("Claude hooks are out of date  another machine", false));
+    }
+
+    #[test]
+    fn usage_from_the_status_line_replaces_the_error() {
+        let now = SystemTime::now();
+        let failed = Usage { error: Some("Claude login expired".into()), ..Default::default() };
+        let covered = Usage { seen_at: Some(now - Duration::from_secs(5)), ..failed.clone() };
+        assert!(agents_text(&failed, &[], &[], now).0.contains(&"Claude login expired".to_string()));
+        assert!(agents_text(&covered, &[], &[], now).0.contains(&"from Claude's status line · 5s ago".to_string()));
+    }
+
+    #[test]
+    fn background_work_shows_lower_and_dimmer_in_the_strip() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut x = ClaudeSession::new(now);
+        x.timeline = [(now - Duration::from_secs(7200), Status::Working), (now - Duration::from_secs(1800), Status::Background)].into();
+        let p = Palette::from_theme(&nterm_config::ThemeConfig::default().resolve());
+        let strip = activity_strip(&p, &x, now);
+        assert_eq!((strip[0].0.as_str(), strip[1].0.as_str()), ("▆".repeat(15).as_str(), "▃".repeat(15).as_str()));
+        assert_ne!(strip[0].1, strip[1].1);
+        assert_eq!(strip[2].0, " 50% busy · 1h", "waiting isn't being busy");
+    }
 
     #[test]
     fn tab_titles_that_repeat_the_session() {

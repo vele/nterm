@@ -77,7 +77,7 @@ fn tabs(claude: Option<ClaudeMark>) -> Vec<TabView<'static>> {
 fn status(palette_green: Rgba, muted: Rgba) -> StatusView {
     StatusView {
         dot: Some(rgb(WSL)),
-        badge: Some(("✳ Opus 5.5 · Edit app.rs · 1 agent · $0.42 · 37% ctx".into(), CLAUDE_COLOR)),
+        badge: Some(("✳ Opus 5.6 · Edit app.rs · 1 agent · $0.42 · 37% ctx".into(), CLAUDE_COLOR)),
         left: "~/src/nterm".into(),
         progress: None,
         right: vec![
@@ -336,7 +336,8 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     a.title = Some("Rust terminal emulator for Windows".into());
     a.status = Status::Working;
     a.status_since = ago(95);
-    a.model = Some("Opus 5.5".into());
+    a.model = Some("Opus 5.6".into());
+    a.effort_level = Some("medium".into());
     a.total_cost_usd = Some(4.12);
     a.context_percent = Some(37.0);
     a.permission_mode = Some("bypassPermissions".into());
@@ -347,6 +348,9 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         tool_use_id: None,
         description: Some(desc.into()),
         subagent_type: Some(kind.into()),
+        parent: None,
+        model: Some(if kind == "Explore" { "claude-haiku-5-5" } else { "claude-opus-5-6" }.into()),
+        effort: None,
         started_at: ago(started),
         finished: finished.is_some(),
         finished_at: finished.map(ago),
@@ -363,7 +367,8 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     b.status = Status::WaitingForInput;
     b.status_since = ago(40);
     b.attention = Some("Permission: Bash(git push)".into());
-    b.model = Some("Sonnet 5.5".into());
+    b.model = Some("Sonnet 5.6".into());
+    b.effort_level = Some("low".into());
     b.total_cost_usd = Some(0.87);
     b.context_percent = Some(12.0);
     // An hour of each: (minutes ago, status), oldest first.
@@ -373,9 +378,29 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     a.status_since = ago(8 * 60);
     b.timeline = history(&[(64, Work), (49, Idle), (31, Work), (27, Wait), (25, Work), (6, Idle), (4, Work), (1, Wait)]);
     b.status_since = ago(60);
+    // One whose turn is over while a workflow and an agent run on.
+    let mut c = ClaudeSession::new(ago(5000));
+    let mut events = vec![r#"{"hook_event_name":"UserPromptSubmit","prompt":"check the docs against the code"}"#.to_string()];
+    events.extend((0..9).map(|i| format!(r#"{{"hook_event_name":"SubagentStart","agent_id":"w{i}","agent_type":"workflow-subagent"}}"#)));
+    events.extend((0..6).map(|i| format!(r#"{{"hook_event_name":"SubagentStop","agent_id":"w{i}","agent_type":"workflow-subagent"}}"#)));
+    events.push(r#"{"hook_event_name":"SubagentStart","agent_id":"x","agent_type":"Explore"}"#.into());
+    events.push(r#"{"hook_event_name":"PreToolUse","agent_id":"x","agent_type":"Explore","tool_name":"Read","tool_input":{"file_path":"docs/setup.md"},"model":"claude-haiku-5-5"}"#.into());
+    events.push(
+        r#"{"hook_event_name":"Stop","background_tasks":[{"id":"w","type":"workflow","name":"docs-check"},{"id":"x","type":"subagent"}],
+            "statusline":{"model":{"id":"claude-opus-5-6","display_name":"Opus 5.6"},"effort":{"level":"high"},"fast_mode":true}}"#
+            .into(),
+    );
+    for e in events {
+        c.apply(&nterm_claude::protocol::parse_json(&e)?, ago(150));
+    }
+    c.total_cost_usd = Some(1.36);
+    c.context_percent = Some(21.0);
+    c.timeline = history(&[(62, Idle), (31, Work), (22, Status::Background), (16, Work), (12, Status::Background)]);
+    c.status_since = ago(12 * 60);
     let rows = vec![
         crate::sidepanel::AgentRow { pane: 1, tab: "~/src/nterm".into(), session: &a },
         crate::sidepanel::AgentRow { pane: 2, tab: "~/src/api".into(), session: &b },
+        crate::sidepanel::AgentRow { pane: 3, tab: "~/src/docs".into(), session: &c },
     ];
     let usage = crate::usage::Usage {
         limits: vec![
@@ -384,8 +409,9 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         ],
         fetched_at: Some(ago(60)),
         error: None,
+        seen_at: None,
     };
-    let content = crate::sidepanel::agents(&p, &usage, &rows, now);
+    let content = crate::sidepanel::agents(&p, &usage, &rows, &[], now);
     let pane = PaneView { term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() };
     let side = |items, active| nterm_render::SidePanelView { tabs: crate::sidepanel::Tab::labels(), active, items, ..Default::default() };
     let mut ui = Ui {
@@ -412,6 +438,14 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         time: 0.3,
     };
     save(dir, "sidepanel.png", &r.render_to_rgba(&ui)?)?;
+
+    // Hooks from an older nterm, and limits only a session's status line knows.
+    c.mark_quiet(now + Duration::from_secs(1200), Duration::from_secs(900));
+    let usage = crate::usage::Usage { error: Some("Claude login expired".into()), seen_at: Some(ago(95)), ..usage };
+    let rows = vec![crate::sidepanel::AgentRow { pane: 3, tab: "~/src/docs".into(), session: &c }];
+    let outdated = [crate::claude::HookPlace::Local, crate::claude::HookPlace::Wsl("Ubuntu".into())];
+    ui.side_panel = Some(side(crate::sidepanel::agents(&p, &usage, &rows, &outdated, now).items, 0));
+    save(dir, "sidepanel-outdated.png", &r.render_to_rgba(&ui)?)?;
 
     let snap: Result<nterm_git::cli::Snapshot, String> = Ok(nterm_git::cli::Snapshot {
         branch: "side-panel".into(),
@@ -768,7 +802,7 @@ pub fn run(dir: &Path) -> Result<()> {
                 tab: "~/src/nterm".into(),
                 mark: ClaudeMark::Working,
                 headline: "Edit crates/nterm/src/app.rs".into(),
-                detail: "Opus 5.5 · $0.42 · 37% context · working for 4m12s · “add ctrl+click links and a command palette”".into(),
+                detail: "Opus 5.6 · medium · $0.42 · 37% context · working for 4m12s · “add ctrl+click links and a command palette”".into(),
                 subagents: vec![
                     ("Command palette — Reading crates/nterm/src/app.rs".into(), true, "1m48s".into()),
                     ("Link detection".into(), false, "done in 1m03s".into()),
@@ -778,8 +812,18 @@ pub fn run(dir: &Path) -> Result<()> {
                 tab: "~/src/api".into(),
                 mark: ClaudeMark::NeedsInput,
                 headline: "Claude needs your permission to use Bash".into(),
-                detail: "Sonnet 5.5 · $0.08 · 12% context · needs input for 0m21s · “migrate the users table”".into(),
+                detail: "Sonnet 5.6 · low · $0.08 · 12% context · needs input for 0m21s · “migrate the users table”".into(),
                 subagents: vec![],
+            },
+            AgentSessionView {
+                tab: "~/src/docs".into(),
+                mark: ClaudeMark::Background,
+                headline: "waiting on 1 agent, 1 workflow".into(),
+                detail: "Opus 5.6 · high · fast · $1.36 · 21% context · waiting for 2m30s · “check the docs against the code”".into(),
+                subagents: vec![
+                    ("workflow docs-check: 3 running, 6 done".into(), true, String::new()),
+                    ("Explore (Haiku 5.5) — Read setup.md".into(), true, "2m30s".into()),
+                ],
             },
         ],
     };

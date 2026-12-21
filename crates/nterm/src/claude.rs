@@ -1,15 +1,18 @@
 //! Claude Code awareness: session state per pane from hook events, the views that show
 //! it, and the `--install-claude-hooks` command.
 
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
+use nterm_claude::install::{ClaudeDir, ClaudeDirLocation, HOOK_VERSION};
 use nterm_claude::state::DEFAULT_STALE_AFTER;
-use nterm_claude::{ClaudeSession, Status, decode_payload};
+use nterm_claude::{ClaudeSession, HookEvent, Status, decode_payload};
 use nterm_render::{AgentSessionView, ClaudeMark};
 
 /// What changed when events were applied, so the app can get the user's attention.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Transition {
+    /// The turn ended, and nothing it started keeps running to wake Claude up.
     pub finished: bool,
     pub needs_input: bool,
 }
@@ -25,40 +28,90 @@ pub fn apply_payloads(session: &mut Option<ClaudeSession>, payloads: Vec<String>
                 continue;
             }
         };
-        let before = session.as_ref().map(|s| s.status);
-        match session {
-            // A new session id means claude was restarted in this pane.
-            Some(s) if msg.session_id.is_some() && s.session_id.is_some() && s.session_id != msg.session_id => {
-                *s = ClaudeSession::from_message(&msg, now);
+        let before = session.as_ref().map(|s| (s.status, s.in_turn(), s.session_id.clone()));
+        let s = match session {
+            Some(s) => {
+                s.apply(&msg, now);
+                s
             }
-            Some(s) => s.apply(&msg, now),
-            None => *session = Some(ClaudeSession::from_message(&msg, now)),
+            None => session.insert(ClaudeSession::from_message(&msg, now)),
+        };
+        // A session that starts over, or that you stopped, didn't finish.
+        let same = !matches!(msg.event, HookEvent::SessionStart { .. }) && before.as_ref().is_some_and(|b| b.2.is_none() || b.2 == s.session_id);
+        if same && before.as_ref().is_some_and(|b| b.1) && !s.in_turn() && s.status == Status::Idle && !s.interrupted {
+            t.finished = true;
         }
-        let after = session.as_ref().map(|s| s.status);
-        if before != after {
-            match after {
-                Some(Status::Idle) if before == Some(Status::Working) => t.finished = true,
-                Some(Status::WaitingForInput) => t.needs_input = true,
-                _ => {}
-            }
+        if s.status == Status::WaitingForInput && before.is_none_or(|b| b.0 != Status::WaitingForInput) {
+            t.needs_input = true;
         }
     }
     t
 }
 
-/// Forget sessions that ended or went silent (SessionEnd isn't always delivered).
+/// Forget sessions that ended, and mark those that went silent. A silent one may
+/// be in the middle of a long build: it keeps its place, and its id to resume.
 pub fn expire(session: &mut Option<ClaudeSession>, now: SystemTime) {
-    let gone = session.as_ref().is_some_and(|s| {
-        (s.status == Status::Ended && s.quiet_for(now) > Duration::from_secs(20))
-            || (s.status != Status::WaitingForInput && s.is_stale(now, DEFAULT_STALE_AFTER))
-    });
-    if gone {
+    let Some(s) = session else { return };
+    if s.status != Status::Ended {
+        s.mark_quiet(now, DEFAULT_STALE_AFTER);
+    } else if s.quiet_for(now) > Duration::from_secs(20) {
         *session = None;
     }
 }
 
+/// Where a session's hooks are installed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HookPlace {
+    /// This computer (Windows itself, when nterm runs there).
+    Local,
+    /// A WSL distro.
+    Wsl(String),
+    /// Out of nterm's reach: another machine over SSH, or a container.
+    Elsewhere,
+}
+
+/// Where the hooks of `session` are; `windows` when nterm runs on Windows.
+fn hook_place(session: &ClaudeSession, windows: bool) -> HookPlace {
+    match &session.wsl_distro {
+        Some(distro) if windows => HookPlace::Wsl(distro.clone()),
+        // Claude on Windows itself says `C:\...`.
+        None if windows && session.cwd.as_deref().is_some_and(|c| c.starts_with('/')) => HookPlace::Elsewhere,
+        _ => HookPlace::Local,
+    }
+}
+
+/// The place whose hooks are older than this nterm's, going by what `session`
+/// sent. `updated` says when nterm last updated a place: what a session sent
+/// before that no longer counts.
+pub fn outdated_hooks(session: &ClaudeSession, updated: &HashMap<HookPlace, SystemTime>, windows: bool) -> Option<HookPlace> {
+    if session.status == Status::Ended || session.hook_version? >= HOOK_VERSION {
+        return None;
+    }
+    let place = hook_place(session, windows);
+    updated.get(&place).is_none_or(|at| session.updated_at > *at).then_some(place)
+}
+
+/// Whether the hooks in `dir` belong to one of `places`.
+fn in_places(dir: &ClaudeDir, places: &[HookPlace]) -> bool {
+    places.iter().any(|p| match (p, &dir.location) {
+        (HookPlace::Local, ClaudeDirLocation::Local) => true,
+        (HookPlace::Wsl(want), ClaudeDirLocation::Wsl { distro, .. }) => want.eq_ignore_ascii_case(distro),
+        _ => false,
+    })
+}
+
+/// A word for what the session does, for the command palette.
+pub fn label(session: &ClaudeSession) -> &'static str {
+    if session.no_news.is_some() { "quiet" } else { session.status.label() }
+}
+
 pub fn mark(session: &ClaudeSession) -> Option<ClaudeMark> {
+    // Without news there's nothing to say that it still works.
+    if session.no_news.is_some() {
+        return Some(ClaudeMark::Idle);
+    }
     match session.status {
+        Status::Background => Some(ClaudeMark::Background),
         Status::Working => Some(ClaudeMark::Working),
         Status::WaitingForInput => Some(ClaudeMark::NeedsInput),
         Status::Idle => Some(ClaudeMark::Idle),
@@ -94,7 +147,7 @@ pub fn agent_view(tab: &str, session: &ClaudeSession, now: SystemTime) -> Option
         }
     };
     let mut detail = Vec::new();
-    if let Some(m) = session.model_name() {
+    if let Some(m) = session.model_and_effort() {
         detail.push(m);
     }
     if let Some(c) = session.total_cost_usd {
@@ -103,7 +156,7 @@ pub fn agent_view(tab: &str, session: &ClaudeSession, now: SystemTime) -> Option
     if let Some(p) = session.context_percent {
         detail.push(format!("{p:.0}% context"));
     }
-    detail.push(format!("{} for {}", session.status.label(), ago(now.duration_since(session.status_since).unwrap_or_default())));
+    detail.push(format!("{} for {}", label(session), ago(now.duration_since(session.status_since).unwrap_or_default())));
     if let Some(prompt) = &session.last_prompt {
         detail.push(format!("“{prompt}”"));
     }
@@ -114,13 +167,19 @@ pub fn agent_view(tab: &str, session: &ClaudeSession, now: SystemTime) -> Option
         .iter()
         .filter(|a| !a.finished)
         .map(|a| {
-            let label = match &a.activity {
-                Some(act) => format!("{} — {act}", a.label()),
-                None => a.label().to_string(),
-            };
+            let mut label = a.label().to_string();
+            if let Some(other) = session.agent_difference(a) {
+                label.push_str(&format!(" ({other})"));
+            }
+            if let Some(act) = &a.activity {
+                label.push_str(&format!(" — {act}"));
+            }
             (label, true, ago(now.duration_since(a.started_at).unwrap_or_default()))
         })
         .collect();
+    if let Some(w) = session.workflow() {
+        subagents.insert(0, (w.label(), true, String::new()));
+    }
     let finished: Vec<_> = session.subagents.iter().filter(|a| a.finished).rev().take(3).collect();
     for a in finished {
         let took = a.finished_at.and_then(|f| f.duration_since(a.started_at).ok()).unwrap_or_default();
@@ -192,10 +251,33 @@ pub fn run_hook(mode: HookMode) {
     }
 }
 
+/// Reinstalls the hooks in `places`, where they are installed already: returns
+/// the report text. Running sessions pick the change up by themselves.
+pub fn update_hooks(places: &[HookPlace]) -> String {
+    let distros: Vec<&str> = places.iter().filter_map(|p| if let HookPlace::Wsl(d) = p { Some(d.as_str()) } else { None }).collect();
+    let mut dirs = nterm_claude::install::candidate_claude_dirs(&distros);
+    dirs.retain(|d| in_places(d, places) && nterm_claude::install::hooks_installed(&d.path));
+    install_in(&dirs, false)
+}
+
+/// What to say about an update, from its report.
+pub fn update_result(report: &str) -> Result<&'static str, &'static str> {
+    if report.contains(": failed: ") {
+        Err("Claude hooks: something failed, see nterm.log")
+    } else if report.starts_with("No Claude") {
+        Err("These hooks aren't where nterm looks: run nterm --install-claude-hooks")
+    } else {
+        Ok("Claude Code hooks updated, also for running sessions")
+    }
+}
+
 /// `nterm --install-claude-hooks` / `--uninstall-claude-hooks`: returns the report text.
 pub fn run_installer(uninstall: bool, distros: &[String]) -> String {
     let names: Vec<&str> = distros.iter().map(String::as_str).collect();
-    let dirs = nterm_claude::install::candidate_claude_dirs(&names);
+    install_in(&nterm_claude::install::candidate_claude_dirs(&names), uninstall)
+}
+
+fn install_in(dirs: &[ClaudeDir], uninstall: bool) -> String {
     let mut out = String::new();
     let mut any = false;
     for dir in dirs.iter().filter(|d| d.exists) {
@@ -342,6 +424,89 @@ mod tests {
         assert!(s.total_cost_usd.is_some_and(|c| c > 0.0));
         assert_eq!(s.wsl_distro.as_deref(), Some("Ubuntu"));
         assert_eq!(mark(&s), Some(ClaudeMark::Idle));
+    }
+
+    fn apply(s: &mut Option<ClaudeSession>, now: SystemTime, events: &[&str]) -> Transition {
+        apply_payloads(s, events.iter().map(|e| payload(e)).collect(), now)
+    }
+
+    #[test]
+    fn finished_means_nothing_is_left_to_wait_for() {
+        const DONE: Transition = Transition { finished: true, needs_input: false };
+        let now = SystemTime::now();
+        let prompt = r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","prompt":"go"}"#;
+        let busy = r#"{"hook_event_name":"Stop","session_id":"a","background_tasks":[{"id":"x","type":"subagent"}]}"#;
+        let stop = r#"{"hook_event_name":"Stop","session_id":"a","background_tasks":[{"id":"y","type":"shell"}]}"#;
+        let agent_done = r#"{"hook_event_name":"SubagentStop","session_id":"a","agent_id":"x","agent_type":"Explore","background_tasks":[]}"#;
+        let mut s = None;
+        assert_eq!(apply(&mut s, now, &[prompt, busy]), Transition::default());
+        assert_eq!(mark(s.as_ref().unwrap()), Some(ClaudeMark::Background));
+        assert_eq!(label(s.as_ref().unwrap()), "waiting");
+        // The agent ending isn't Claude being done: it reports to it first.
+        assert_eq!(apply(&mut s, now, &[agent_done]), Transition::default());
+        let report = r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","prompt":"<task-notification> <task-id>x</task-id>"}"#;
+        assert_eq!(apply(&mut s, now, &[report, stop]), DONE);
+
+        // Compacting while idle, and stopping it yourself, finish nothing.
+        let compact = [r#"{"hook_event_name":"PreCompact","session_id":"a","trigger":"auto"}"#, r#"{"hook_event_name":"PostCompact","session_id":"a","trigger":"auto"}"#];
+        assert_eq!(apply(&mut s, now, &compact), Transition::default());
+        assert_eq!(apply(&mut s, now, &[prompt, r#"{"hook_event_name":"Interrupt","session_id":"a"}"#]), Transition::default());
+        // Nor does starting again where Claude was killed, or another session.
+        assert_eq!(apply(&mut s, now, &[prompt, r#"{"hook_event_name":"SessionStart","session_id":"a","source":"resume"}"#]), Transition::default());
+        assert_eq!(apply(&mut s, now, &[prompt, r#"{"hook_event_name":"SessionStart","session_id":"b","source":"clear"}"#]), Transition::default());
+        // An answered question isn't asked again by an agent's events.
+        let ask = r#"{"hook_event_name":"PreToolUse","session_id":"b","tool_name":"AskUserQuestion","tool_use_id":"q"}"#;
+        assert!(apply(&mut s, now, &[ask]).needs_input);
+        let agent = r#"{"hook_event_name":"PreToolUse","session_id":"b","agent_id":"x","agent_type":"Explore","tool_name":"Read"}"#;
+        assert_eq!(apply(&mut s, now, &[agent, ask]), Transition::default());
+    }
+
+    #[test]
+    fn silent_sessions_stay() {
+        let start = SystemTime::now();
+        let after = |m: u64| start + Duration::from_secs(m * 60);
+        let mut s = None;
+        apply(&mut s, start, &[r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","prompt":"go"}"#]);
+        expire(&mut s, after(14));
+        assert_eq!(mark(s.as_ref().unwrap()), Some(ClaudeMark::Working));
+        expire(&mut s, after(16));
+        let quiet = s.as_ref().expect("a long build is silent too");
+        assert_eq!((mark(quiet), label(quiet), quiet.activity().as_str()), (Some(ClaudeMark::Idle), "quiet", "no news for 16m"));
+        let t = apply(&mut s, after(17), &[r#"{"hook_event_name":"Stop","session_id":"a"}"#]);
+        assert!(t.finished);
+        apply(&mut s, after(18), &[r#"{"hook_event_name":"SessionEnd","session_id":"a"}"#]);
+        expire(&mut s, after(19));
+        assert!(s.is_none());
+    }
+
+    #[test]
+    fn outdated_hooks_and_where_they_are() {
+        let now = SystemTime::now();
+        let mut updated = HashMap::new();
+        let session = |fields: &str| {
+            let mut s = None;
+            apply(&mut s, now, &[&format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"a","prompt":"go"{fields}}}"#)]);
+            s.unwrap()
+        };
+        let wsl = session(r#","cwd":"/src","wsl_distro":"Ubuntu""#);
+        assert_eq!(outdated_hooks(&wsl, &updated, true), Some(HookPlace::Wsl("Ubuntu".into())));
+        assert_eq!(outdated_hooks(&wsl, &updated, false), Some(HookPlace::Local), "nterm in the same distro");
+        assert_eq!(outdated_hooks(&session(r#","cwd":"C:\\src""#), &updated, true), Some(HookPlace::Local));
+        assert_eq!(outdated_hooks(&session(r#","cwd":"/src""#), &updated, true), Some(HookPlace::Elsewhere));
+        assert_eq!(outdated_hooks(&session(&format!(r#","hook_version":{HOOK_VERSION}"#)), &updated, true), None);
+        // Updated since: only what it sends from now on counts.
+        updated.insert(HookPlace::Wsl("Ubuntu".into()), now + Duration::from_secs(1));
+        assert_eq!(outdated_hooks(&wsl, &updated, true), None);
+
+        let dir = |location| ClaudeDir { path: "/x".into(), location, exists: true };
+        let ubuntu = dir(ClaudeDirLocation::Wsl { distro: "ubuntu".into(), user: "me".into() });
+        assert!(in_places(&ubuntu, &[HookPlace::Wsl("Ubuntu".into())]));
+        assert!(!in_places(&ubuntu, &[HookPlace::Local, HookPlace::Elsewhere, HookPlace::Wsl("Debian".into())]));
+        assert!(in_places(&dir(ClaudeDirLocation::Local), &[HookPlace::Local]));
+
+        assert!(update_result("WSL Ubuntu (me): /x/settings.json\n  already up to date\n").is_ok());
+        assert!(update_result("Windows: failed: no space\n").is_err());
+        assert!(update_result("No Claude Code config found\n").is_err());
     }
 
     #[test]

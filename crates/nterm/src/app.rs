@@ -10,7 +10,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::Rgb;
 use nterm_config::{Config, Profile, ProfileKind};
-use nterm_render::{AgentsView, CLAUDE_COLOR, CommandsView, ContextMenuView, CursorView, HeaderView, Hit, HintView, INTRO_SECONDS, Layout, MenuView, PaneView, Palette, Rect, Renderer, Rgba, ScrollbarView, Segment, StatusView, TabView, TooltipView, Ui};
+use nterm_render::{AgentsView, CLAUDE_COLOR, ClaudeMark, CommandsView, ContextMenuView, CursorView, HeaderView, Hit, HintView, INTRO_SECONDS, Layout, MenuView, PaneView, Palette, Rect, Renderer, Rgba, ScrollbarView, Segment, StatusView, TabView, TooltipView, Ui};
 use nterm_git::{CheckState, GitWatcher, RepoStatus};
 use nterm_sysmon::{Monitor, human_bytes};
 use nterm_term::{GridSize, Pane, PaneId, Progress};
@@ -288,18 +288,24 @@ fn leaf_ids(node: &Node, out: &mut Vec<PaneId>) {
     }
 }
 
+/// What to save of a pane: its shell, and the Claude session to resume in it.
+fn saved_pane(profile: &Profile, shell_cwd: Option<String>, claude: Option<&nterm_claude::ClaudeSession>) -> SavedNode {
+    // Claude resumes per project, so its directory wins over the shell's.
+    let claude = claude.filter(|c| c.status != nterm_claude::Status::Ended);
+    let cwd = claude.and_then(|c| c.cwd.clone()).or(shell_cwd);
+    let distro = claude.and_then(|c| c.wsl_distro.clone()).filter(|_| profile.kind != ProfileKind::Wsl);
+    let mode = claude.and_then(|c| if c.skip_permissions { Some("bypassPermissions".into()) } else { c.permission_mode.clone() });
+    SavedNode::Pane { profile: profile.name.clone(), cwd, claude: claude.and_then(|c| c.session_id.clone()), distro, mode }
+}
+
 fn saved_node(tab: &Tab, node: &Node, with_claude: bool) -> SavedNode {
     match node {
         Node::Leaf(id) => {
             let Some(slot) = tab.index_of(*id).map(|i| &tab.slots[i]) else {
                 return SavedNode::Pane { profile: tab.pane().profile.name.clone(), cwd: None, claude: None, distro: None, mode: None };
             };
-            // Claude resumes per project, so its directory wins over the shell's.
-            let claude = slot.claude.as_ref().filter(|c| with_claude && c.status != nterm_claude::Status::Ended);
-            let cwd = claude.and_then(|c| c.cwd.clone()).or_else(|| slot.pane.signals.lock().cwd.clone());
-            let distro = claude.and_then(|c| c.wsl_distro.clone()).filter(|_| slot.pane.profile.kind != ProfileKind::Wsl);
-            let mode = claude.and_then(|c| if c.skip_permissions { Some("bypassPermissions".into()) } else { c.permission_mode.clone() });
-            SavedNode::Pane { profile: slot.pane.profile.name.clone(), cwd, claude: claude.and_then(|c| c.session_id.clone()), distro, mode }
+            let shell_cwd = slot.pane.signals.lock().cwd.clone();
+            saved_pane(&slot.pane.profile, shell_cwd, slot.claude.as_ref().filter(|_| with_claude))
         }
         Node::Split { dir, ratio, a, b } => SavedNode::Split {
             dir: (*dir).into(),
@@ -499,6 +505,8 @@ pub struct App {
     hotkey: String,
     /// Claude plan usage, polled in the background.
     usage: crate::usage::UsageWatcher,
+    /// Where the Claude Code hooks were updated from the side panel, and when.
+    hooks_updated: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<crate::claude::HookPlace, SystemTime>>>,
     a32: crate::a32::A32Watcher,
     /// A Stop or Restart that needs a second click: (instance id, verb, when).
     a32_confirm: Option<(String, &'static str, Instant)>,
@@ -602,6 +610,7 @@ impl App {
             normal_size: None,
             hotkey: String::new(),
             usage,
+            hooks_updated: Default::default(),
             actions,
             runners,
             runner_hosts_open: std::collections::HashSet::new(),
@@ -1584,7 +1593,7 @@ impl App {
         }
         for (i, t) in state.tabs.iter().enumerate().filter(|&(i, _)| i != state.active) {
             let hint = if i < 9 { format!("Ctrl+Alt+{}", i + 1) } else { String::new() };
-            let claude = t.claude().map(|c| format!("  ✳ {}", c.status.label())).unwrap_or_default();
+            let claude = t.claude().map(|c| format!("  ✳ {}", crate::claude::label(c))).unwrap_or_default();
             out.push(Command {
                 dot: Some(profile_color(&t.pane().profile)),
                 ..Command::new(format!("Go to tab {}: {}{claude}", i + 1, t.title()), hint, Action::GoToTab(i))
@@ -1830,6 +1839,12 @@ impl App {
         }
     }
 
+    /// Your plan's limits: nterm's own request, and what running sessions saw since.
+    fn plan_usage(&self, state: &WindowState) -> crate::usage::Usage {
+        let seen = state.tabs.iter().flat_map(|t| &t.slots).filter_map(|s| s.claude.as_ref()?.rate_limits);
+        self.usage.get().with_sessions(seen, SystemTime::now())
+    }
+
     /// What the side panel shows now.
     fn side_content(&self) -> Option<crate::sidepanel::Content> {
         let state = self.state.as_ref()?;
@@ -1844,7 +1859,15 @@ impl App {
                         Some(crate::sidepanel::AgentRow { pane: slot.pane.id, tab: slot.pane.display_title().to_string(), session: slot.claude.as_ref()? })
                     })
                     .collect();
-                crate::sidepanel::agents(palette, &self.usage.get(), &rows, SystemTime::now())
+                let mut outdated = Vec::new();
+                if let Ok(updated) = self.hooks_updated.lock() {
+                    for place in rows.iter().filter_map(|r| crate::claude::outdated_hooks(r.session, &updated, cfg!(windows))) {
+                        if !outdated.contains(&place) {
+                            outdated.push(place);
+                        }
+                    }
+                }
+                crate::sidepanel::agents(palette, &self.plan_usage(state), &rows, &outdated, SystemTime::now())
             }
             SideTab::Ci => {
                 let here = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
@@ -1915,6 +1938,30 @@ impl App {
     fn side_do(&mut self, event_loop: &ActiveEventLoop, action: SideDo) {
         match action {
             SideDo::FocusPane(id) => self.focus_pane(id),
+            SideDo::UpdateHooks(places) => {
+                let (proxy, updated) = (self.proxy.clone(), self.hooks_updated.clone());
+                // What sessions sent until now says nothing about the new hooks.
+                let mark = move |places: &[crate::claude::HookPlace], at: Option<SystemTime>| {
+                    if let Ok(mut updated) = updated.lock() {
+                        for p in places {
+                            match at {
+                                Some(at) => updated.insert(p.clone(), at),
+                                None => updated.remove(p),
+                            };
+                        }
+                    }
+                };
+                mark(&places, Some(SystemTime::now()));
+                std::thread::spawn(move || {
+                    let report = crate::claude::update_hooks(&places);
+                    log::info!("claude hooks:\n{report}");
+                    let result = crate::claude::update_result(&report);
+                    mark(&places, result.is_ok().then(SystemTime::now));
+                    let (Ok(msg) | Err(msg)) = result;
+                    let _ = proxy.send_event(UserEvent::Toast(msg.into()));
+                });
+                self.toast("Updating Claude Code hooks…");
+            }
             SideDo::OpenUrl(url) => open_url(&url),
             SideDo::Refresh => {
                 let tab = self.state.as_ref().and_then(|s| s.side.as_ref()).map(|s| s.tab);
@@ -3812,7 +3859,12 @@ impl App {
             let color = if session.status == nterm_claude::Status::WaitingForInput {
                 state.renderer.palette().colors[3]
             } else {
-                CLAUDE_COLOR
+                let muted = nterm_render::palette::mix(state.renderer.palette().chrome, state.renderer.palette().foreground, 0.5);
+                match crate::claude::mark(session) {
+                    Some(ClaudeMark::Background) => nterm_render::palette::mix(state.renderer.palette().chrome, CLAUDE_COLOR, 0.75),
+                    _ if session.no_news.is_some() => muted,
+                    _ => CLAUDE_COLOR,
+                }
             };
             let mut text = crate::claude::status_badge(session);
             if let Some(i) = other {
@@ -3891,7 +3943,7 @@ impl App {
         let panes = if tab.slots.len() > 1 { format!("pane {}/{} · ", tab.focus + 1, tab.slots.len()) } else { String::new() };
         status.right.push(Segment::Text { text: format!("{panes}{}×{}", size.cols, size.lines), warn: false });
         if self.config.status_bar.claude_usage
-            && let Some(week) = self.usage.get().week().cloned() {
+            && let Some(week) = self.plan_usage(state).week().cloned() {
                 let color = if week.percent >= 90.0 { palette.colors[1] } else if week.percent >= 70.0 { palette.colors[3] } else { nterm_render::palette::mix(palette.chrome, palette.foreground, 0.5) };
                 status.right.push(Segment::Badge { text: format!("week {:.0}%", week.percent), color });
             }
@@ -4063,7 +4115,7 @@ impl App {
                 .collect(),
             selected,
         });
-        let claude_working = state.tabs.iter().flat_map(|t| &t.slots).any(|s| s.claude.as_ref().is_some_and(|c| c.status == nterm_claude::Status::Working));
+        let claude_working = state.tabs.iter().flat_map(|t| &t.slots).any(|s| s.claude.as_ref().and_then(crate::claude::mark) == Some(ClaudeMark::Working));
 
         let frame_now = Instant::now();
         let dt = (frame_now - state.last_frame).as_secs_f32().min(0.1);
@@ -4857,6 +4909,27 @@ mod tests {
         let p = l.resolve(&Config::default(), &profiles).remove(0);
         assert_eq!(p.command, "wsl.exe");
         assert_eq!(p.args, ["-d", "Ubuntu", "--", "htop"]);
+    }
+
+    #[test]
+    fn a_quiet_session_is_still_resumed() {
+        use nterm_claude::protocol::encode_payload;
+        let start = SystemTime::now();
+        let mut claude = None;
+        let events = [r#"{"hook_event_name":"UserPromptSubmit","session_id":"abc","cwd":"/src/app","prompt":"build it","permission_mode":"acceptEdits"}"#];
+        crate::claude::apply_payloads(&mut claude, events.iter().map(|e| encode_payload(e.as_bytes())).collect(), start);
+        let shell = Profile { name: "Ubuntu".into(), kind: ProfileKind::Wsl, ..Default::default() };
+        let id = |claude: &Option<nterm_claude::ClaudeSession>| match saved_pane(&shell, Some("/home/me".into()), claude.as_ref()) {
+            SavedNode::Pane { claude, cwd, mode, .. } => (claude, cwd, mode),
+            _ => unreachable!(),
+        };
+        let saved = (Some("abc".to_string()), Some("/src/app".to_string()), Some("acceptEdits".to_string()));
+        assert_eq!(id(&claude), saved);
+        crate::claude::expire(&mut claude, start + Duration::from_secs(3 * 3600));
+        assert_eq!(id(&claude), saved);
+        // One that ended isn't.
+        crate::claude::apply_payloads(&mut claude, vec![encode_payload(br#"{"hook_event_name":"SessionEnd","session_id":"abc"}"#)], start);
+        assert_eq!(id(&claude), (None, Some("/home/me".into()), None));
     }
 
     #[test]
