@@ -290,6 +290,9 @@ pub struct ClaudeSession {
     pub session_crons: Vec<SessionCron>,
     /// Session cost from the status line.
     pub total_cost_usd: Option<f64>,
+    /// `total_cost_usd` when you sent your last prompt, as far as it's known;
+    /// see [`ClaudeSession::cost_since_prompt`].
+    cost_at_prompt: Option<f64>,
     /// Context use in percent: from the status line, else computed from
     /// transcript usage and the window size.
     pub context_percent: Option<f64>,
@@ -300,7 +303,8 @@ pub struct ClaudeSession {
     pub last_prompt: Option<String>,
     /// How Claude's answer to it starts, on one line.
     pub last_result: Option<String>,
-    /// The last API error (StopFailure) or failed tool, cleared on the next prompt.
+    /// The last API error (StopFailure) or failed tool, cleared on the next prompt
+    /// and when Claude answers.
     pub last_error: Option<String>,
     /// More about `last_error`, when Claude Code said more.
     pub error_details: Option<String>,
@@ -367,6 +371,7 @@ impl ClaudeSession {
             background: None,
             session_crons: Vec::new(),
             total_cost_usd: None,
+            cost_at_prompt: None,
             context_percent: None,
             context_tokens: None,
             context_window_size: None,
@@ -465,6 +470,8 @@ impl ClaudeSession {
         if self.status != Status::Ended && !restarted {
             fresh.skip_permissions = self.skip_permissions;
             fresh.permission_mode = self.permission_mode.take();
+            // In case Claude Code counts on; if it starts at 0, `apply_statusline` notices.
+            fresh.cost_at_prompt = self.total_cost_usd;
         }
         // The activity strip runs on across `/clear`: it's the same tab working.
         fresh.timeline = std::mem::take(&mut self.timeline);
@@ -504,6 +511,9 @@ impl ClaudeSession {
                 }
                 set_if_some(&mut self.title, session_title);
                 self.compacting = false;
+                if source.as_deref() == Some("startup") {
+                    self.cost_at_prompt = Some(0.0);
+                }
                 if source.as_deref() != Some("compact") {
                     // A process that just started has nothing running yet.
                     self.end_turn();
@@ -522,6 +532,7 @@ impl ClaudeSession {
                     None => {
                         self.last_prompt = Some(one_line(prompt, PROMPT_CHARS)).filter(|p| !p.is_empty());
                         self.last_result = None;
+                        self.cost_at_prompt = self.total_cost_usd.or(self.cost_at_prompt);
                         // You can't type while a dialog is open.
                         self.drop_waits(|_, w| w.asker == Asker::Unknown);
                     }
@@ -577,6 +588,8 @@ impl ClaudeSession {
             } => {
                 let goes_on = self.queued && self.hears_interrupts();
                 self.end_turn();
+                // A tool that failed on the way didn't keep Claude from answering.
+                self.set_error(None, None);
                 self.last_result = last_message.as_deref().map(|m| one_line(m, RESULT_CHARS)).filter(|m| !m.is_empty());
                 if let Some(crons) = session_crons {
                     self.session_crons = crons.clone();
@@ -924,6 +937,13 @@ impl ClaudeSession {
             parts.push(format!("{}% ctx", pct.round() as i64));
         }
         parts.join(" · ")
+    }
+
+    /// What the session has cost since your last prompt, with the background work
+    /// that reported back since. `None` if it isn't known, as for a session
+    /// nterm first saw in the middle of a turn.
+    pub fn cost_since_prompt(&self) -> Option<f64> {
+        Some((self.total_cost_usd? - self.cost_at_prompt?).max(0.0))
     }
 
     /// Claude is busy or needs the user: the tab should show it.
@@ -1400,6 +1420,8 @@ impl ClaudeSession {
         }
         if let Some(cost) = sl.cost.as_ref().and_then(|c| c.total_cost_usd) {
             self.total_cost_usd = Some(cost);
+            // Counting started over.
+            self.cost_at_prompt = self.cost_at_prompt.map(|before| if cost < before { 0.0 } else { before });
         }
         if let Some(cw) = &sl.context_window {
             set_if_some(&mut self.context_window_size, &cw.context_window_size);
@@ -1686,6 +1708,47 @@ mod tests {
         feed(&mut s, 3, r#"{"session_id":"s2","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}"#);
         feed(&mut s, 4, r#"{"session_id":"s3","hook_event_name":"SessionStart","permission_mode":"default"}"#);
         assert!(!s.skip_permissions);
+    }
+
+    #[test]
+    fn cost_since_your_last_prompt() {
+        let mut s = ClaudeSession::new(at(0));
+        let mut cents = |id: &str, event: &str, rest: &str, cost: Option<f64>| {
+            let cost = cost.map(|c| format!(r#","statusline":{{"cost":{{"total_cost_usd":{c}}}}}"#)).unwrap_or_default();
+            feed(&mut s, 1, &format!(r#"{{"session_id":"{id}","hook_event_name":"{event}"{rest}{cost}}}"#));
+            s.cost_since_prompt().map(|c| (c * 100.0).round() as i64)
+        };
+        // All of a new session's cost is the first prompt's.
+        assert_eq!(cents("a", "SessionStart", r#","source":"startup""#, None), None);
+        assert_eq!(cents("a", "UserPromptSubmit", r#","prompt":"go""#, None), None);
+        assert_eq!(cents("a", "Stop", "", Some(0.5)), Some(50));
+        assert_eq!(cents("a", "UserPromptSubmit", r#","prompt":"more""#, Some(0.75)), Some(0));
+        assert_eq!(cents("a", "Stop", "", Some(1.0)), Some(25));
+        // Background work reporting back is still about that prompt.
+        assert_eq!(cents("a", "UserPromptSubmit", r#","prompt":"<task-notification>done</task-notification>""#, Some(1.5)), Some(75));
+        // After /clear the cost starts at 0 again, or, if it ever doesn't, goes on.
+        assert_eq!(cents("b", "SessionStart", r#","source":"clear""#, None), None);
+        assert_eq!(cents("b", "UserPromptSubmit", r#","prompt":"next""#, None), None);
+        assert_eq!(cents("b", "Stop", "", Some(0.25)), Some(25));
+        assert_eq!(cents("c", "SessionStart", r#","source":"clear""#, None), None);
+        assert_eq!(cents("c", "Stop", "", Some(0.5)), Some(25));
+        // First seen in the middle: unknown until you send something.
+        assert_eq!(cents("d", "SessionStart", r#","source":"resume""#, Some(9.0)), None);
+        assert_eq!(cents("d", "UserPromptSubmit", r#","prompt":"hi""#, Some(9.0)), Some(0));
+        assert_eq!(cents("d", "Stop", "", Some(9.5)), Some(50));
+    }
+
+    #[test]
+    fn a_failed_tool_is_forgotten_when_claude_answers() {
+        let mut s = ClaudeSession::new(at(0));
+        feed(&mut s, 0, r#"{"hook_event_name":"UserPromptSubmit","prompt":"x"}"#);
+        feed(&mut s, 1, r#"{"hook_event_name":"PostToolUseFailure","tool_name":"Bash","error":"exit 1"}"#);
+        assert_eq!(s.error_text().as_deref(), Some("exit 1"));
+        feed(&mut s, 2, r#"{"hook_event_name":"Stop","last_assistant_message":"Fixed."}"#);
+        assert_eq!((s.error_text(), s.activity().as_str()), (None, "idle"));
+        // An error that ends the turn stays.
+        feed(&mut s, 3, r#"{"hook_event_name":"StopFailure","error":"overloaded"}"#);
+        assert_eq!(s.error_text().as_deref(), Some("overloaded"));
     }
 
     #[test]
