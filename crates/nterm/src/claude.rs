@@ -51,11 +51,17 @@ pub fn apply_payloads(session: &mut Option<ClaudeSession>, payloads: Vec<String>
 /// Whether the shell has taken over again from Claude Code, going by how the first
 /// command to end since Claude was last heard ended (`Signals::ended_since_claude`).
 /// Claude may be killed without a word, but its shell then says that it ended.
-/// Suspended with Ctrl+Z it ended for the shell too, though it's still there, so
-/// that counts as unknown, and so does an end without an exit code.
+/// Suspended with Ctrl+Z it ended for the shell too, though it's still there, and a
+/// tmux it runs in may only be detached. So only what a death looks like counts.
 pub fn left_to_the_shell(ended: Option<Option<i32>>) -> bool {
-    // 128 + SIGSTOP, SIGTSTP, SIGTTIN or SIGTTOU, as Linux and macOS number them.
-    ended.flatten().is_some_and(|code| !(145..=150).contains(&code))
+    ended.flatten().is_some_and(|code| match code {
+        // It crashed, or was killed on Windows. PowerShell says 1 for any failure.
+        1 => true,
+        // 128 + SIGHUP to SIGTERM. SIGSTOP, SIGTSTP and the like come after those.
+        129..=143 => true,
+        // Windows' own codes for a crash.
+        code => code < 0,
+    })
 }
 
 /// Forget sessions that ended, and mark those that went silent. A silent one may
@@ -739,8 +745,11 @@ mod tests {
 
     #[test]
     fn when_the_shell_has_taken_over() {
-        assert!(left_to_the_shell(Some(Some(137))), "killed");
-        assert!(left_to_the_shell(Some(Some(0))), "quit without a word");
+        assert!([129, 130, 134, 137, 139, 143].iter().all(|c| left_to_the_shell(Some(Some(*c)))), "killed");
+        assert!(left_to_the_shell(Some(Some(1))), "killed on Windows");
+        assert!(left_to_the_shell(Some(Some(-1073741819))), "crashed there");
+        assert!(!left_to_the_shell(Some(Some(0))), "Claude says so when it quits: suspended in fish, or tmux detached");
+        assert!(!left_to_the_shell(Some(Some(255))), "ssh lost the connection");
         assert!(!left_to_the_shell(None), "no command ended, or the shell doesn't say");
         assert!(!left_to_the_shell(Some(None)), "ended somehow");
         assert!(!left_to_the_shell(Some(Some(148))), "Ctrl+Z on Linux");

@@ -307,6 +307,7 @@ When Claude runs in a tab:
 - A session that sends nothing for 15 minutes (a long build, or a killed Claude) says "no
   news for 16m" and stays listed; it's resumed after a restart like any other. With shell
   integration a killed Claude is noticed at once: its command ended, so the session has, too.
+  Not in fish, which can't tell that from Claude suspended with Ctrl+Z.
 - The taskbar can flash when a background session finishes or asks for something while nterm isn't focused: set `flash_taskbar = true` under `[notifications]` (off by default).
 
 **After updating nterm**, the Agents tab may say "Claude hooks are out of date": sessions

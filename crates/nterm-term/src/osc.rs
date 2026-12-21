@@ -51,15 +51,16 @@ pub struct Signals {
     /// again doesn't count, and unlike `exits`, a command whose shell gave no code does.
     pub finished: u64,
     /// How the first command to end after the last of those `claude` payloads ended: its
-    /// exit code, if the shell gave one. `None` while none has: Claude Code, which runs
-    /// as a command itself, may still be there.
+    /// exit code, if the shell gave one that can be trusted. `None` while none has: Claude
+    /// Code, which runs as a command itself, may still be there.
     pub ended_since_claude: Option<Option<i32>>,
 }
 
 impl Signals {
-    fn command_ended(&mut self, code: Option<i32>) {
+    /// `stale`: `code` may be that of an earlier command.
+    fn command_ended(&mut self, code: Option<i32>, stale: bool) {
         self.finished += 1;
-        self.ended_since_claude.get_or_insert(code);
+        self.ended_since_claude.get_or_insert(code.filter(|_| !stale));
     }
 
     pub fn exit_code(&self, prompt: u64) -> Option<i32> {
@@ -111,6 +112,9 @@ pub struct OscScanner {
     /// The shell marks where its prompts end (`133;B`); without that, a mark ends at
     /// the end of the line.
     seen_b: bool,
+    /// fish started the running command. When that is suspended, fish reports the
+    /// exit code of the command before it.
+    in_fish: bool,
 }
 
 impl OscScanner {
@@ -246,7 +250,7 @@ impl OscScanner {
             Some(b'A') => {
                 // Bash sends no D for a command its history leaves out (a repeat, say).
                 if signals.command_started.take().is_some() {
-                    signals.command_ended(None);
+                    signals.command_ended(None, false);
                 }
                 signals.prompts += 1;
                 let n = signals.prompts;
@@ -254,7 +258,11 @@ impl OscScanner {
                 self.prompt_open = true;
             }
             Some(b'B') => self.seen_b = true,
-            Some(b'C') if signals.prompts > 0 => signals.command_started = Some(Instant::now()),
+            Some(b'C') if signals.prompts > 0 => {
+                signals.command_started = Some(Instant::now());
+                // Only fish names the command this way.
+                self.in_fish = rest.windows(13).any(|w| w == b";cmdline_url=");
+            }
             Some(b'D') if signals.prompts > 0 => {
                 let started = signals.command_started.take();
                 if let Some(started) = started {
@@ -265,7 +273,7 @@ impl OscScanner {
                 }
                 let code = std::str::from_utf8(&rest[1..]).ok().and_then(|r| r.trim_start_matches(';').split(';').next()?.trim().parse::<i32>().ok());
                 if started.is_some() || code.is_some() {
-                    signals.command_ended(code);
+                    signals.command_ended(code, std::mem::take(&mut self.in_fish));
                 }
                 if let Some(code) = code {
                     if signals.exits.len() >= MAX_EXITS {
@@ -481,6 +489,24 @@ mod tests {
         assert_eq!(ended(b"\x1b]133;C\x07\x1b]777;nterm-claude;x\x07"), None);
         assert_eq!(ended(b"\x1b]133;A\x07$ "), Some(None));
         assert_eq!(ended(b"\x1b]777;nterm-claude;x\x07\x1b]133;A\x07$ "), None);
+    }
+
+    /// The marks of fish 4.0.2 around a command suspended with Ctrl+Z, after one that
+    /// was killed.
+    #[test]
+    fn fish_does_not_say_how_a_command_ended() {
+        let mut scanner = OscScanner::default();
+        let mut sig = Signals::default();
+        let mut feed = |bytes: &[u8]| {
+            scanner.feed(bytes, &mut sig, &mut Vec::new());
+            sig.clone()
+        };
+        feed(b"\x1b]133;A;special_key=1\x07> \x1b]133;C;cmdline_url=sleep%20100\x07\x1b]133;D;137\x07\x1b]133;A;special_key=1\x07> ");
+        let sig = feed(b"\x1b]133;C;cmdline_url=claude\x07\x1b]777;nterm-claude;x\x07\x1b]133;D;137\x07\x1b]133;A;special_key=1\x07> ");
+        assert_eq!((sig.ended_since_claude, sig.finished, sig.exit_code(2)), (Some(None), 2, Some(137)));
+        // Another shell in the same pane does.
+        let sig = feed(b"\x1b]133;C\x07\x1b]777;nterm-claude;x\x07\x1b]133;D;137\x07");
+        assert_eq!(sig.ended_since_claude, Some(Some(137)));
     }
 
     #[test]

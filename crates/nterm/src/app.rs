@@ -5428,8 +5428,14 @@ mod tests {
     /// Claude Code runs in a shell that says `then` afterwards, and is never heard again.
     #[cfg(unix)]
     fn silent_claude(then: &str) -> Slot {
+        silent_claude_in("\\033]133;C\\007", then)
+    }
+
+    /// The same, in a shell that marks the start of a command with `start`.
+    #[cfg(unix)]
+    fn silent_claude_in(start: &str, then: &str) -> Slot {
         let hook = payload(r#"{"hook_event_name":"UserPromptSubmit","session_id":"abc-1","cwd":"/src/api","prompt":"go"}"#);
-        let script = format!("printf '\\033]133;A\\007$ \\033]133;C\\007'; printf '\\033]777;%s\\007' '{hook}'; printf '{then}\\033]0;end\\007\\033]7;file://h/home/me\\007'");
+        let script = format!("printf '\\033]133;A\\007$ {start}'; printf '\\033]777;%s\\007' '{hook}'; printf '{then}\\033]0;end\\007\\033]7;file://h/home/me\\007'");
         let shell = SavedNode::Pane { profile: "sh".into(), cwd: None, claude: None, distro: None, mode: None, tries: 0 };
         let mut slot = restored(&shell, &script);
         wait_for(&slot, |s| s.cwd.is_some());
@@ -5451,6 +5457,18 @@ mod tests {
             let mut slot = silent_claude(then);
             slot.sync_claude(SystemTime::now() + Duration::from_secs(3600));
             assert!(slot.claude.as_ref().is_some_and(|c| c.status == nterm_claude::Status::Working) && resumes(&slot), "{then}");
+        }
+    }
+
+    /// fish sends these marks by itself, also when Ctrl+Z suspends the command: the
+    /// code is that of the one before.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_suspended_in_fish_stays() {
+        for code in [0, 1, 137] {
+            let slot = silent_claude_in("\\033]133;C;cmdline_url=claude\\007", &format!("\\033]133;D;{code}\\007\\033]133;A;special_key=1\\007> "));
+            assert_eq!(slot.claude.as_ref().unwrap().status, nterm_claude::Status::Working, "{code}");
+            assert!(matches!(slot.saved(true), SavedNode::Pane { claude: Some(_), .. }), "{code}");
         }
     }
 
