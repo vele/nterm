@@ -37,6 +37,16 @@ pub struct Config {
     pub history: HistoryConfig,
     pub notifications: NotificationsConfig,
     pub panels: PanelsConfig,
+    pub claude: ClaudeConfig,
+}
+
+/// `[claude]`: how nterm starts Claude Code.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ClaudeConfig {
+    /// Arguments added to every agent started with Ctrl+Shift+N, each as it is:
+    /// nterm quotes them, so the shell expands nothing in them.
+    pub agent_args: Vec<String>,
 }
 
 /// `[panels]`: what the side panel's tabs show.
@@ -119,6 +129,7 @@ impl Default for Config {
             history: HistoryConfig::default(),
             notifications: NotificationsConfig::default(),
             panels: PanelsConfig::default(),
+            claude: ClaudeConfig::default(),
         }
     }
 }
@@ -495,6 +506,9 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # runner_minutes = true       # Runners tab: count runners' busy time in the background too
 # a32_url = ""                # agent-32 control plane (default: A32_URL, else https://app.a32.es)
 # vault_addr = ""             # HashiCorp Vault (default: VAULT_ADDR); the token is VAULT_TOKEN or ~/.vault-token
+
+[claude]
+# agent_args = ["--model", "opus"]   # added to every agent started with Ctrl+Shift+N; none by default
 
 [history]
 # enabled = true    # keep a searchable text log of every pane (Ctrl+Shift+F, then Tab)

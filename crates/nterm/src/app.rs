@@ -1132,8 +1132,9 @@ impl App {
     }
 
     /// Start Claude Code on `task` in a new tab, in a git worktree of its own
-    /// (`claude --worktree`), from the active pane's repo.
-    fn start_agent(&mut self, task: &str) {
+    /// (`claude --worktree`), from the active pane's repo; in permission mode `mode`
+    /// if you picked that.
+    fn start_agent(&mut self, task: &str, mode: Option<&str>) {
         let Some(state) = self.state.as_ref() else { return };
         let Some(tab) = state.tabs.get(state.active) else { return };
         let pane = tab.pane();
@@ -1151,12 +1152,7 @@ impl App {
         if let Some(cwd) = cwd {
             start_in(&mut profile, &cwd);
         }
-        let mut command = format!("claude --worktree {name}");
-        if !task.trim().is_empty() {
-            command.push(' ');
-            command.push_str(&input::shell_quote(profile.kind, task.trim()));
-        }
-        command.push('\r');
+        let command = crate::claude::agent_command(profile.kind, &self.config.claude.agent_args, mode, &name, task) + "\r";
         let Some(mut slot) = self.spawn(&profile) else { return };
         slot.pending = Some((command, Instant::now()));
         let Some(state) = self.state.as_mut() else { return };
@@ -1736,7 +1732,16 @@ impl App {
                 } else {
                     format!("Start Claude on \u{201c}{task}\u{201d} in worktree {}", crate::claude::worktree_name(task))
                 };
-                out.push(Command { dot: Some(CLAUDE_COLOR), ..Command::new(label, "Enter", Action::StartAgent(task.to_string())) });
+                // What the config adds shows, too.
+                let args = self.config.claude.agent_args.join(" ");
+                let hint = if args.is_empty() { "Enter".to_string() } else { format!("with {}", middle_truncate(&args, 24)) };
+                out.push(Command { dot: Some(CLAUDE_COLOR), ..Command::new(label, hint, Action::StartAgent(task.to_string(), None)) });
+                let session = state.tabs.get(state.active).and_then(|t| t.slot().claude.as_ref()).filter(|c| c.status != nterm_claude::Status::Ended);
+                if let Some(mode) = session.and_then(|c| c.permission_mode.clone())
+                    && let Some(label) = crate::claude::same_mode_label(&mode)
+                {
+                    out.push(Command { dot: Some(CLAUDE_COLOR), ..Command::new(label, "", Action::StartAgent(task.to_string(), Some(mode))) });
+                }
                 return out;
             }
             None => {}
@@ -2752,7 +2757,7 @@ impl App {
             Action::CiPanel => self.toggle_side(SideTab::Ci),
             Action::NextAttention => self.next_attention(),
             Action::NewAgent => self.ask_agent_task(),
-            Action::StartAgent(task) => self.start_agent(&task),
+            Action::StartAgent(task, mode) => self.start_agent(&task, mode.as_deref()),
             Action::OpenGitHub => {
                 let repo = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
                 match repo.as_ref().and_then(repo_url) {

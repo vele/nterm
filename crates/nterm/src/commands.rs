@@ -23,7 +23,8 @@ pub enum Action {
     NextAttention,
     /// Ask for a task, then start Claude Code on it in a new git worktree.
     NewAgent,
-    StartAgent(String),
+    /// ...on this task, in this permission mode (`None`: Claude's own default).
+    StartAgent(String, Option<String>),
     OpenGitHub,
     Copy,
     Paste,

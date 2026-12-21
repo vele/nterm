@@ -447,6 +447,41 @@ pub fn worktree_name(task: &str) -> String {
     if name.is_empty() { "agent".into() } else { name }
 }
 
+/// What to type to start Claude Code on `task` in the git worktree `name`, with the
+/// `args` of the config, and in `mode` if you asked for it.
+pub fn agent_command(kind: nterm_config::ProfileKind, args: &[String], mode: Option<&str>, name: &str, task: &str) -> String {
+    let mut out = String::from("claude");
+    let mut add = |arg: &str| {
+        out.push(' ');
+        out.push_str(arg);
+    };
+    for arg in args {
+        // Some shells split words at more than spaces: quote all but the plainest.
+        let plain = !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        add(&if plain { arg.clone() } else { crate::input::shell_quote(kind, arg) });
+    }
+    if let Some(flag) = mode.and_then(crate::session::mode_flag) {
+        add(flag);
+    }
+    // Last, so that an argument that takes several values can't swallow the task.
+    add(&format!("--worktree {name}"));
+    let task = task.trim();
+    if !task.is_empty() {
+        // "- fix it" is a task, not an option.
+        let space = if task.starts_with('-') { " " } else { "" };
+        add(&crate::input::shell_quote(kind, &format!("{space}{task}")));
+    }
+    out
+}
+
+/// The offer to start an agent in the mode of the session you are in; `None` when
+/// that's the mode it gets anyway.
+pub fn same_mode_label(mode: &str) -> Option<String> {
+    crate::session::mode_flag(mode)?;
+    let says = if mode == "bypassPermissions" { "skips ALL permission checks" } else { mode };
+    Some(format!("Same mode as this session: {says}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +629,50 @@ mod tests {
     const STOP: &str = r#"{"hook_event_name":"Stop","session_id":"a","last_assistant_message":"Done."}"#;
     const FAILED: &str = r#"{"hook_event_name":"StopFailure","session_id":"a","error":"overloaded"}"#;
     const ASK: &str = r#"{"hook_event_name":"PermissionRequest","session_id":"a","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn agents_get_the_configured_arguments_and_the_mode_only_when_asked() {
+        use nterm_config::ProfileKind::*;
+        assert_eq!(agent_command(Wsl, &[], None, "fix-it", " fix it "), "claude --worktree fix-it 'fix it'");
+        assert_eq!(agent_command(Wsl, &[], None, "agent", ""), "claude --worktree agent");
+        assert_eq!(agent_command(Wsl, &[], Some("bypassPermissions"), "a", "a"), "claude --dangerously-skip-permissions --worktree a 'a'");
+        assert_eq!(agent_command(Wsl, &[], Some("plan"), "a", ""), "claude --permission-mode plan --worktree a");
+        // Unknown modes don't reach the shell.
+        assert_eq!(agent_command(Wsl, &[], Some("x; rm"), "a", ""), "claude --worktree a");
+        let a = args(&["--model", "opus", "--add-dir", "~/my $HOME", ""]);
+        assert_eq!(agent_command(Wsl, &a, None, "a", "it's"), r"claude --model opus --add-dir '~/my $HOME' '' --worktree a 'it'\''s'");
+        assert_eq!(agent_command(PowerShell, &a, None, "a", "it's"), "claude --model opus --add-dir '~/my $HOME' '' --worktree a 'it''s'");
+        assert_eq!(agent_command(Cmd, &a, None, "a", "a & b"), r#"claude --model opus --add-dir "~/my $HOME" "" --worktree a "a & b""#);
+        // A task can't add options.
+        assert_eq!(agent_command(Wsl, &[], None, "a", "--dangerously-skip-permissions"), "claude --worktree a ' --dangerously-skip-permissions'");
+    }
+
+    #[test]
+    fn the_same_mode_is_offered_when_it_differs() {
+        assert_eq!(same_mode_label("default"), None);
+        assert_eq!(same_mode_label("who knows"), None);
+        assert_eq!(same_mode_label("plan").unwrap(), "Same mode as this session: plan");
+        assert!(same_mode_label("bypassPermissions").unwrap().contains("skips ALL permission checks"));
+    }
+
+    /// Real shells hand each argument on as it is.
+    #[cfg(unix)]
+    #[test]
+    fn posix_shells_pass_the_arguments_on() {
+        let hard = args(&["--append-system-prompt", "it's \"$HOME\" `id` $(id) \\ *", "a;b&c|d>e", "~", "#x", "!!"]);
+        let command = agent_command(nterm_config::ProfileKind::Unix, &hard, None, "w", "don't $(touch x)\nstop");
+        let mut want = hard.clone();
+        want.extend(args(&["--worktree", "w", "don't $(touch x) stop"]));
+        for shell in ["sh", "bash"] {
+            let script = format!("claude() {{ printf '%s\\n' \"$@\"; }}\n{command}\n");
+            let Ok(out) = std::process::Command::new(shell).args(["-c", &script]).output() else { continue };
+            assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), want, "{shell}");
+        }
+    }
 
     #[test]
     fn a_finished_turn_is_unread_until_you_look() {

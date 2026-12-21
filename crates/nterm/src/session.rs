@@ -453,15 +453,21 @@ pub fn resume_command(id: &str, mode: Option<&str>) -> Option<String> {
     if !valid_claude_id(id) {
         return None;
     }
-    let flag = match mode {
-        Some("bypassPermissions") => " --dangerously-skip-permissions",
-        Some("acceptEdits") => " --permission-mode acceptEdits",
-        Some("plan") => " --permission-mode plan",
-        Some("auto") => " --permission-mode auto",
-        Some("dontAsk") => " --permission-mode dontAsk",
-        _ => "",
-    };
+    let flag = mode.and_then(mode_flag).map(|f| format!(" {f}")).unwrap_or_default();
     Some(format!("claude --resume {id}{flag}"))
+}
+
+/// The arguments that start Claude Code in this permission mode; `None` for the
+/// default one and those nterm doesn't know.
+pub fn mode_flag(mode: &str) -> Option<&'static str> {
+    Some(match mode {
+        "bypassPermissions" => "--dangerously-skip-permissions",
+        "acceptEdits" => "--permission-mode acceptEdits",
+        "plan" => "--permission-mode plan",
+        "auto" => "--permission-mode auto",
+        "dontAsk" => "--permission-mode dontAsk",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

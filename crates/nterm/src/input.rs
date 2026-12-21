@@ -415,12 +415,22 @@ fn drive_path(path: &str, root: &str) -> String {
 /// An argument (a prompt, say) quoted for a shell of this kind.
 pub fn shell_quote(kind: nterm_config::ProfileKind, s: &str) -> String {
     use nterm_config::ProfileKind::*;
-    let s = s.replace(['\r', '\n'], " ");
+    // This is typed: a line break would run it, a tab complete it.
+    let s = s.replace(char::is_control, " ");
+    // Windows programs split their arguments themselves, and take a \ before the
+    // closing quote for an escape.
+    let ending = |s: &str| "\\".repeat(s.len() - s.trim_end_matches('\\').len());
+    // cmd has no escape for a quote inside quotes.
+    let double = |s: &str| format!("\"{}{}\"", s.replace('"', "'"), ending(s));
     match kind {
-        PowerShell => format!("'{}'", s.replace('\'', "''").replace(['\u{2018}', '\u{2019}'], "''")),
-        // cmd has no escape for a quote inside quotes.
-        Cmd => format!("\"{}\"", s.replace('"', "'")),
-        User | Unix if cfg!(windows) => format!("\"{}\"", s.replace('"', "'")),
+        // PowerShell also ends a string at any typographic single quote. Windows
+        // PowerShell passes double quotes on unescaped, which ends the argument.
+        PowerShell => {
+            let ending = if s.contains(' ') { ending(&s) } else { String::new() };
+            format!("'{}{ending}'", s.replace(['\'', '"', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'], "''"))
+        }
+        Cmd => double(&s),
+        User | Unix if cfg!(windows) => double(&s),
         Wsl | GitBash | User | Unix => format!("'{}'", s.replace('\'', "'\\''")),
     }
 }
@@ -560,6 +570,10 @@ mod tests {
         assert_eq!(shell_quote(PowerShell, "it's $x"), "'it''s $x'");
         assert_eq!(shell_quote(Cmd, r#"say "hi""#), r#""say 'hi'""#);
         assert_eq!(shell_quote(Wsl, "two\nlines"), "'two lines'");
+        assert_eq!(shell_quote(Wsl, "a\tb\x1b[A\u{3}"), "'a b [A '", "nothing that acts when typed");
+        assert_eq!(shell_quote(PowerShell, "\u{201a}a\u{201b} \"b\""), "'''a'' ''b'''");
+        assert_eq!(shell_quote(PowerShell, r"C:\my dir\"), r"'C:\my dir\\'");
+        assert_eq!(shell_quote(Cmd, r"C:\dir\"), r#""C:\dir\\""#);
     }
 
     #[test]
