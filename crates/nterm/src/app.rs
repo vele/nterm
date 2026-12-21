@@ -150,6 +150,9 @@ struct Slot {
     prompt_marks: Option<(PromptKey, Vec<PromptMark>)>,
     /// Typing and pasting are ignored (Windows Terminal's read-only panes).
     read_only: bool,
+    /// It only shows what one git command prints: it stays open when that is done,
+    /// and isn't saved.
+    viewer: bool,
 }
 
 /// Prompts, exits, scrollback size, and when: the scrollbar's marks are redone when these change.
@@ -159,7 +162,7 @@ type PromptMark = (f32, Option<i32>);
 
 impl Slot {
     fn new(pane: Pane) -> Self {
-        Self { pane, exit_code: None, git_cwd: None, claude: None, unread: None, pending: None, resuming: None, start_cwd: None, seen_exit: 0, prompt_marks: None, read_only: false }
+        Self { pane, exit_code: None, git_cwd: None, claude: None, unread: None, pending: None, resuming: None, start_cwd: None, seen_exit: 0, prompt_marks: None, read_only: false, viewer: false }
     }
 
     /// Pick up a saved pane where it was: remember its directory, and queue resuming
@@ -242,6 +245,20 @@ struct Tab {
     color: Option<usize>,
 }
 
+fn is_modifier(key: &Key) -> bool {
+    matches!(key, Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::AltGraph | NamedKey::Super))
+}
+
+/// Whether an event of `key` only says that the key that closed a pane is still down,
+/// or let go.
+fn still_held(closed_by: &mut Option<PhysicalKey>, key: PhysicalKey, pressed: bool, repeat: bool) -> bool {
+    let same = *closed_by == Some(key);
+    if same && !(pressed && repeat) {
+        *closed_by = None;
+    }
+    same && (repeat || !pressed)
+}
+
 /// Which of `texts`, the badges at the right end of the status bar `r` from the
 /// right, is at (x, y). Laid out as `paint_status` does.
 fn right_badge_at(r: Rect, scale: f32, cell_w: f32, texts: &[String], x: f32, y: f32) -> Option<usize> {
@@ -288,14 +305,18 @@ impl Tab {
 
     /// How to bring this tab back.
     fn saved(&self, with_claude: bool) -> SavedTab {
+        let mut tree = self.tree.clone();
+        for viewer in self.slots.iter().filter(|s| s.viewer) {
+            tree.remove(viewer.pane.id);
+        }
         let mut order = Vec::new();
-        leaf_ids(&self.tree, &mut order);
+        leaf_ids(&tree, &mut order);
         SavedTab {
             name: self.name.clone(),
             zoomed: self.zoomed,
             focus: order.iter().position(|&id| id == self.pane().id).unwrap_or(0),
             color: self.color.map(|i| TAB_COLORS[i].0.to_string()),
-            tree: saved_node(self, &self.tree, with_claude),
+            tree: saved_node(self, &tree, with_claude),
         }
     }
 
@@ -320,6 +341,19 @@ impl Tab {
 
     fn title(&self) -> &str {
         self.name.as_deref().unwrap_or_else(|| self.pane().display_title())
+    }
+
+    /// Put `slot` where the tab's viewer is, with the keyboard: returns the old pane,
+    /// or `slot` if there's no viewer yet.
+    fn replace_viewer(&mut self, slot: Slot) -> Result<PaneId, Box<Slot>> {
+        let Some(i) = self.slots.iter().position(|s| s.viewer) else { return Err(Box::new(slot)) };
+        let old = self.slots[i].pane.id;
+        self.tree.split(old, slot.pane.id, Dir::Down);
+        self.tree.remove(old);
+        self.slots[i] = slot;
+        self.focus = i;
+        self.zoomed = false;
+        Ok(old)
     }
 
     fn index_of(&self, id: PaneId) -> Option<usize> {
@@ -601,6 +635,9 @@ struct WindowState {
     scroll_drag: Option<usize>,
     /// Tabs closed this session: where they were, and how to bring them back.
     closed: Vec<(usize, SavedTab)>,
+    /// The key that closed a pane, while it's down: the pane that gets the keyboard
+    /// next isn't what it was meant for.
+    closed_by: Option<PhysicalKey>,
     /// The last bell, for the visual flash.
     bell: Option<(PaneId, Instant)>,
     theme_builder: Option<ThemeBuilder>,
@@ -822,12 +859,7 @@ impl App {
     fn split_pane(&mut self, dir: Option<Dir>) {
         let Some(state) = self.state.as_ref() else { return };
         let Some(tab) = state.tabs.get(state.active) else { return };
-        let layout = state.renderer.layout();
-        let (geoms, _) = tab_geometry(&layout, tab);
-        let area = geoms.iter().find(|g| g.slot == tab.focus).map_or(layout.content, |g| g.area);
-        let dir = dir.unwrap_or(if area.w >= area.h { Dir::Right } else { Dir::Down });
         let pane = tab.pane();
-        let target = pane.id;
         // The profile as configured (not with --exec applied), in the pane's directory.
         let mut profile = self.profiles.iter().find(|p| p.name == pane.profile.name).cloned().unwrap_or_else(|| pane.profile.clone());
         let cwd = pane.signals.lock().cwd.clone();
@@ -835,14 +867,55 @@ impl App {
             start_in(&mut profile, &cwd);
         }
         let Some(slot) = self.spawn(&profile) else { return };
+        self.put_beside(slot, dir);
+    }
+
+    /// Add a pane next to the focused one, on the roomier side unless `dir` says, and
+    /// give it the keyboard.
+    fn put_beside(&mut self, slot: Slot, dir: Option<Dir>) {
         let Some(state) = self.state.as_mut() else { return };
+        let layout = state.renderer.layout();
         let Some(tab) = state.tabs.get_mut(state.active) else { return };
-        tab.tree.split(target, slot.pane.id, dir);
+        let (geoms, _) = tab_geometry(&layout, tab);
+        let area = geoms.iter().find(|g| g.slot == tab.focus).map_or(layout.content, |g| g.area);
+        let dir = dir.unwrap_or(if area.w >= area.h { Dir::Right } else { Dir::Down });
+        tab.tree.split(tab.pane().id, slot.pane.id, dir);
         tab.slots.push(slot);
         tab.focus = tab.slots.len() - 1;
         tab.zoomed = false;
         self.relayout();
         self.after_tabs_changed();
+    }
+
+    /// Show what `git <args>` says in `dir`, in a pane beside the focused one that
+    /// runs nothing else. The next one takes its place.
+    fn view_git(&mut self, dir: &str, args: &[String]) {
+        let target = self.git_target();
+        let distro = self.git_panel.lock().ok().and_then(|g| g.target.as_ref()?.1.clone());
+        let Some(tab) = self.state.as_ref().and_then(|s| s.tabs.get(s.active)) else { return };
+        let path = args.last().cloned().unwrap_or_default();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (command, args) = nterm_git::cli::command(dir, distro.as_deref(), &args);
+        let shell = &tab.pane().profile;
+        let kind = if command == "wsl.exe" { ProfileKind::Wsl } else { shell.kind };
+        let profile = Profile { command, args, cwd: None, kind, ..shell.clone() };
+        let Some(mut slot) = self.spawn(&profile) else { return self.toast("Couldn't start git") };
+        slot.viewer = true;
+        slot.pane.title = Some(path);
+        // It's about the same place, so the git panel goes on showing that.
+        slot.pane.signals.lock().cwd = target.map(|(cwd, _)| cwd);
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get_mut(state.active) else { return };
+        // A key meant for the pager mustn't reach the other panes.
+        tab.broadcast = false;
+        match tab.replace_viewer(slot) {
+            Ok(old) => {
+                self.git.remove(old);
+                self.relayout();
+                self.after_tabs_changed();
+            }
+            Err(slot) => self.put_beside(*slot, None),
+        }
     }
 
     /// Close one pane; the last pane closes the tab.
@@ -1412,6 +1485,8 @@ impl App {
                     Self::output_redraw(state);
                 }
             }
+            // Windows would call it wsl.exe or git.exe.
+            TermEvent::Title(_) | TermEvent::ResetTitle if slot.viewer => {}
             TermEvent::Title(title) => {
                 slot.pane.title = Some(title);
                 if is_active && is_focus && tab.name.is_none() {
@@ -1471,7 +1546,7 @@ impl App {
             TermEvent::Exit => {
                 // Close quietly on success; keep a failed shell open so its output can be read.
                 match slot.exit_code {
-                    Some(code) if code != 0 => {
+                    code if slot.viewer || code.is_some_and(|c| c != 0) => {
                         slot.pane.exited = true;
                         state.window.request_redraw();
                     }
@@ -2052,6 +2127,7 @@ impl App {
                         status: status.as_ref(),
                         snap: g.snap.as_ref(),
                         ready: Self::pane_ready(state),
+                        marked: state.tabs.get(state.active).is_some_and(|t| t.pane().signals.lock().prompts > 0),
                         loading: g.busy,
                         dir: g.target.as_ref().map(|(d, _)| d.as_str()),
                         pinned: g.is_pinned(),
@@ -2159,6 +2235,7 @@ impl App {
                     });
                 });
             }
+            SideDo::View { dir, args } => self.view_git(&dir, &args),
             SideDo::PickRepo(dir) => {
                 let base = self.git_target();
                 if let Ok(mut g) = self.git_panel.lock() {
@@ -2897,8 +2974,10 @@ impl App {
             }
             Action::RunCommand(cmd) => {
                 if let Some(tab) = state.tabs.get(state.active) {
+                    // Only here, also while broadcasting: the other panes may be busy,
+                    // with Claude Code for one.
                     tab.pane().scroll(Scroll::Bottom);
-                    tab.write_input(format!("{cmd}\r").into_bytes());
+                    tab.pane().write(format!("{cmd}\r").into_bytes());
                 }
             }
             Action::SetTheme(name) => {
@@ -2982,6 +3061,11 @@ impl App {
     }
 
     fn handle_key_inner(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent, cmd: bool) {
+        if let Some(state) = self.state.as_mut()
+            && still_held(&mut state.closed_by, event.physical_key, event.state == ElementState::Pressed, event.repeat)
+        {
+            return;
+        }
         if event.state != ElementState::Pressed {
             self.key_release(&event);
             return;
@@ -3303,13 +3387,17 @@ impl App {
 
         let Some(tab) = state.tabs.get(state.active) else { return };
         if tab.pane().exited {
-            // Any key closes a pane whose shell has exited.
-            let (t, f) = (state.active, tab.focus);
-            self.close_pane(event_loop, t, f);
+            // Any key closes a pane whose shell has exited, but not one still held down
+            // from before (the q that left a pager), nor the Ctrl of a shortcut.
+            if !event.repeat && !is_modifier(&event.logical_key) {
+                let (t, f) = (state.active, tab.focus);
+                state.closed_by = Some(event.physical_key);
+                self.close_pane(event_loop, t, f);
+            }
             return;
         }
         if tab.slot().read_only {
-            if !matches!(event.logical_key, Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super)) {
+            if !is_modifier(&event.logical_key) {
                 self.toast("This pane is read-only (right-click to change)");
             }
             return;
@@ -4090,7 +4178,9 @@ impl App {
         if slot.read_only {
             left.push("read-only".into());
         }
-        if let Some(code) = slot.exit_code.filter(|_| pane.exited) {
+        if slot.viewer && pane.exited {
+            left.push("press any key to close".into());
+        } else if let Some(code) = slot.exit_code.filter(|_| pane.exited) {
             left.push(format!("exited with code {code}, press any key to close"));
         }
         status.left = left.join("   ");
@@ -4912,6 +5002,7 @@ impl ApplicationHandler<UserEvent> for App {
             scrolled_at: None,
             scroll_drag: None,
             closed: Vec::new(),
+            closed_by: None,
             bell: None,
             theme_builder: None,
             side: None,
@@ -5243,6 +5334,40 @@ mod tests {
         slot.pane.signals.lock().claude.push(hook);
         slot.sync_claude(SystemTime::now());
         assert!(matches!(slot.saved(true), SavedNode::Pane { claude: None, .. }));
+    }
+
+    #[test]
+    fn the_key_that_closed_a_pane_is_done() {
+        use winit::keyboard::KeyCode;
+        let (q, x) = (PhysicalKey::Code(KeyCode::KeyQ), PhysicalKey::Code(KeyCode::KeyX));
+        let mut closed_by = Some(q);
+        assert!(still_held(&mut closed_by, q, true, true));
+        assert!(!still_held(&mut closed_by, x, true, false), "another key types");
+        assert!(still_held(&mut closed_by, q, false, false), "released");
+        assert!(!still_held(&mut closed_by, q, true, false), "a new press types");
+        assert!(!still_held(&mut closed_by, q, false, false));
+        assert!(is_modifier(&Key::Named(NamedKey::Control)) && !is_modifier(&Key::Named(NamedKey::Enter)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_viewer_is_replaced_in_place_and_not_saved() {
+        let shell = |cwd: &str| SavedNode::Pane { profile: "sh".into(), cwd: Some(cwd.into()), claude: None, distro: None, mode: None, tries: 0 };
+        let pane = |id: PaneId, viewer: bool| {
+            let mut slot = restored(&shell(&format!("/{id}")), "");
+            slot.pane.id = id;
+            slot.viewer = viewer;
+            slot
+        };
+        let mut tab = Tab::new(pane(1, false));
+        assert!(tab.replace_viewer(pane(2, true)).is_err(), "nothing to replace");
+        tab.tree.split(1, 2, Dir::Right);
+        tab.slots.push(pane(2, true));
+        tab.focus = 0;
+        assert_eq!(tab.replace_viewer(pane(3, true)).ok(), Some(2));
+        assert_eq!((tab.tree.leaves(), tab.slots.len(), tab.pane().id), (vec![1, 3], 2, 3));
+        let saved = tab.saved(true);
+        assert_eq!((saved.tree, saved.focus), (shell("/1"), 0));
     }
 
     #[test]

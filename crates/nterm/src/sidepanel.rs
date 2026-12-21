@@ -10,7 +10,7 @@ use nterm_claude::{ClaudeSession, Status, Subagent};
 use nterm_claude::protocol::Question;
 use nterm_git::GitHubRepo;
 use nterm_git::actions::{RunState, Snapshot as Actions};
-use nterm_git::cli::Snapshot;
+use nterm_git::cli::{Change, Snapshot};
 use nterm_render::palette::{Palette, mix};
 use nterm_render::{CLAUDE_COLOR, Rgba, SideHit, SideItem};
 
@@ -57,6 +57,8 @@ pub enum Do {
     FocusPane(nterm_term::PaneId),
     /// Type this git command at the focused pane's prompt and run it.
     Run(String),
+    /// Show what git says with these arguments in this directory, in a split of its own.
+    View { dir: String, args: Vec<String> },
     /// Ask for a commit message, then commit.
     Commit,
     OpenUrl(String),
@@ -521,6 +523,8 @@ pub struct GitInfo<'a> {
     pub snap: Option<&'a Result<Snapshot, String>>,
     /// The focused pane is at a shell prompt, so commands can run there.
     pub ready: bool,
+    /// Its shell says so itself (shell integration): without that it's a guess.
+    pub marked: bool,
     pub loading: bool,
     /// The directory shown, and whether it was picked rather than the pane's own.
     pub dir: Option<&'a str>,
@@ -594,7 +598,7 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
         c.line(0, vec![s(format!("#{} ", pr.number), p.colors[2]), s(pr.title.clone(), fg), s(checks, muted)], Some(Do::OpenUrl(pr.url.clone())));
     }
     if !g.ready {
-        c.line(0, vec![s("Buttons run at a shell prompt: this pane is busy.", p.colors[3])], None);
+        c.line(0, vec![s("Pane busy: buttons are off, files open in a split.", p.colors[3])], None);
     }
     let dirty = !snap.changes.is_empty();
     let repo_url = g.status.and_then(|r| r.remote.as_ref()).map(|r| format!("https://github.com/{}/{}", r.owner, r.repo));
@@ -625,8 +629,7 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
             c if c.contains('A') => p.colors[2],
             _ => p.colors[3],
         };
-        let diff = if ch.code == "??" { None } else { run(&format!("git diff HEAD -- {}", quote(&ch.path))) };
-        c.line(0, vec![s(format!("{} ", ch.code.replace(' ', "·")), color), s(ch.path.clone(), fg)], diff);
+        c.line(0, vec![s(format!("{} ", ch.code.replace(' ', "·")), color), s(ch.path.replace(char::is_control, "?"), fg)], show_change(g, snap, ch));
     }
     if snap.changes.len() > 40 {
         c.line(0, vec![s(format!("+{} more", snap.changes.len() - 40), muted)], None);
@@ -649,6 +652,47 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
         c.line(0, vec![s(format!("{} stash entr{}", snap.stashes, if snap.stashes == 1 { "y" } else { "ies" }), muted)], None);
     }
     c
+}
+
+/// What a click on a changed file does: its diff, typed at the prompt if there surely
+/// is one there and the name means the same to every shell. Otherwise git runs in a
+/// split of its own, so nothing is typed at a program such as Claude Code.
+fn show_change(g: &GitInfo, snap: &Snapshot, ch: &Change) -> Option<Do> {
+    // Before the first commit there's no HEAD to compare with.
+    let base = if snap.unborn { "--cached" } else { "HEAD" };
+    let plain = !ch.path.starts_with('-') && ch.path.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
+    // The paths count from the root of the repository, which a shell may not be in.
+    let at_root = match (&snap.root, g.dir) {
+        (Some(root), Some(dir)) => !g.pinned && same_dir(root, dir),
+        _ => !g.pinned,
+    };
+    if g.ready && g.marked && plain && at_root && ch.code != "??" {
+        return Some(Do::Run(format!("git diff {base} -- {}", ch.path)));
+    }
+    let args: &[&str] = match ch.code.as_str() {
+        // A new folder: what's in it.
+        "??" if ch.path.ends_with('/') => &["--literal-pathspecs", "-p", "ls-files", "--others", "--exclude-standard", "--"],
+        // git doesn't know the file, so it has no diff: all of it is new.
+        "??" => &["diff", "--no-index", "--", "/dev/null"],
+        _ => &["--literal-pathspecs", "diff", base, "--"],
+    };
+    // Alone, a "-" would mean the standard input.
+    let path = if ch.path.starts_with('-') { format!("./{}", ch.path) } else { ch.path.clone() };
+    Some(Do::View {
+        dir: snap.root.clone().or_else(|| g.dir.map(str::to_string))?,
+        args: args.iter().map(|a| a.to_string()).chain([path]).collect(),
+    })
+}
+
+/// Whether two spellings (`C:/src`, `c:\src\`) are the same directory.
+fn same_dir(a: &str, b: &str) -> bool {
+    let norm = |d: &str| {
+        let d = d.replace('\\', "/");
+        let d = d.trim_end_matches('/');
+        // Windows doesn't mind the case.
+        if d.as_bytes().get(1) == Some(&b':') { d.to_lowercase() } else { d.to_string() }
+    };
+    norm(a) == norm(b)
 }
 
 /// GitHub Actions runs and deployments of `actions.repos`, led by the focused
@@ -1444,7 +1488,7 @@ mod tests {
         assert_eq!(wrap("eleven chars", 6, 2), ["eleven", "chars"]);
         assert_eq!(wrap("abcdefgh", 3, 2), ["abc", "de…"]);
         assert!(wrap(" ", 9, 3).is_empty());
-        let option = |i: usize| nterm_claude::protocol::QuestionOption { label: format!("option {i}"), ..Default::default() };
+        let option = |i: usize| nterm_claude::protocol::QuestionOption { label: format!("option {i}") };
         let q = Question { question: Some("Which?".into()), multi_select: true, options: (0..7).map(option).collect(), ..Default::default() };
         let lines = question_lines(&[q], 50);
         assert_eq!((lines.len(), lines.last()), (7, Some(&("+2 options · pick any number".to_string(), false))));
@@ -1652,10 +1696,39 @@ mod tests {
         let p = Palette::from_theme(&nterm_config::Theme::default());
         let snap: Result<Snapshot, String> = Err("fatal: not a git repository".into());
         let repos = vec!["go-order".to_string(), "go-risk".to_string()];
-        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, loading: false, dir: Some("/home/me/src/org"), pinned: false, repos: &repos });
+        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, marked: true, loading: false, dir: Some("/home/me/src/org"), pinned: false, repos: &repos });
         let picks: Vec<Do> = c.rows.iter().flatten().cloned().collect();
         assert_eq!(picks, [Do::PickRepo("/home/me/src/org/go-order".into()), Do::PickRepo("/home/me/src/org/go-risk".into())]);
         assert_eq!(short("/home/me/src/org"), "~/src/org");
+    }
+
+    #[test]
+    fn changed_files_open_beside_a_busy_pane() {
+        let snap = Snapshot { root: Some("/src/a".into()), ..Default::default() };
+        let at = |ready, marked, dir| GitInfo { status: None, snap: None, ready, marked, loading: false, dir: Some(dir), pinned: false, repos: &[] };
+        let file = |code: &str, path: &str| Change { code: code.into(), path: path.into() };
+        let typed = |cmd: &str| Some(Do::Run(cmd.into()));
+        let view = |args: &str| Some(Do::View { dir: "/src/a".into(), args: args.split('|').map(str::to_string).collect() });
+        let idle = at(true, true, "/src/a");
+        assert_eq!(show_change(&idle, &snap, &file(" M", "b/c.rs")), typed("git diff HEAD -- b/c.rs"));
+        // Claude runs there, or may, for all nterm knows: nothing is typed.
+        let diff = view("--literal-pathspecs|diff|HEAD|--|b/c.rs");
+        assert_eq!(show_change(&at(false, true, "/src/a"), &snap, &file(" M", "b/c.rs")), diff);
+        assert_eq!(show_change(&at(true, false, "/src/a"), &snap, &file(" M", "b/c.rs")), diff);
+        // The path wouldn't be right there.
+        assert_eq!(show_change(&at(true, true, "/src/a/b"), &snap, &file(" M", "b/c.rs")), diff);
+        assert_eq!(show_change(&GitInfo { pinned: true, ..at(true, true, "/src/a") }, &snap, &file(" M", "b/c.rs")), diff);
+        // Names that a shell would read differently never go through one.
+        for name in ["it's.rs", "a b.rs", "$(touch x)", "a\"b", "Ж.rs", "a;b"] {
+            assert_eq!(show_change(&idle, &snap, &file(" M", name)), view(&format!("--literal-pathspecs|diff|HEAD|--|{name}")));
+        }
+        // New files and folders, and a repository without a commit.
+        assert_eq!(show_change(&idle, &snap, &file("??", "new.rs")), view("diff|--no-index|--|/dev/null|new.rs"));
+        assert_eq!(show_change(&idle, &snap, &file("??", "-")), view("diff|--no-index|--|/dev/null|./-"));
+        assert_eq!(show_change(&idle, &snap, &file("??", "new/")), view("--literal-pathspecs|-p|ls-files|--others|--exclude-standard|--|new/"));
+        let first = Snapshot { unborn: true, ..snap.clone() };
+        assert_eq!(show_change(&idle, &first, &file("A ", "a.rs")), typed("git diff --cached -- a.rs"));
+        assert!(same_dir("C:/Src/a", r"c:\src\a\") && !same_dir("/Src", "/src"));
     }
 
     #[test]
@@ -1673,12 +1746,12 @@ mod tests {
             branches: vec!["main".into(), "dev".into()],
             ..Default::default()
         });
-        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, loading: false, dir: None, pinned: false, repos: &[] });
+        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, marked: true, loading: false, dir: None, pinned: false, repos: &[] });
         let actions: Vec<Do> = c.rows.iter().flatten().cloned().collect();
         assert!(actions.contains(&Do::Run("git diff HEAD -- a.rs".into())));
         assert!(actions.contains(&Do::Run("git switch dev".into())));
         // Busy pane: nothing runs.
-        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: false, loading: false, dir: None, pinned: false, repos: &[] });
+        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: false, marked: true, loading: false, dir: None, pinned: false, repos: &[] });
         assert!(!c.rows.iter().flatten().any(|a| matches!(a, Do::Run(_))));
         assert_eq!(c.items.len(), c.rows.len());
         assert_eq!(c.items.len(), c.buttons.len());
