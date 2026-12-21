@@ -86,6 +86,7 @@ fn status(palette_green: Rgba, muted: Rgba) -> StatusView {
             Segment::Meter { label: "CPU".into(), value: 0.23, text: " 23%".into() },
             Segment::Meter { label: "RAM".into(), value: 0.41, text: "13.1G/32.0G".into() },
             Segment::Text { text: "WSL 3.2G".into(), warn: false },
+            Segment::Badge { text: "1 needs you".into(), color: rgb(0xe0af68) },
         ],
     }
 }
@@ -333,6 +334,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     let p = r.palette().clone();
 
     let mut a = ClaudeSession::new(ago(3 * 3600));
+    a.apply(&nterm_claude::protocol::parse_json(r#"{"hook_event_name":"UserPromptSubmit","prompt":"add a side panel for agents and git","statusline":{"cost":{"total_cost_usd":3.5}}}"#)?, ago(480));
     a.title = Some("Rust terminal emulator for Windows".into());
     a.status = Status::Working;
     a.status_since = ago(95);
@@ -341,7 +343,6 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     a.total_cost_usd = Some(4.12);
     a.context_percent = Some(37.0);
     a.permission_mode = Some("bypassPermissions".into());
-    a.last_prompt = Some("add a side panel for agents and git".into());
     a.running_tools = vec![ToolActivity { name: "Bash".into(), description: "Bash: cargo test --workspace".into(), tool_use_id: None, started_at: ago(12) }];
     let sub = |kind: &str, desc: &str, started: u64, finished: Option<u64>, bg: bool, act: Option<&str>| Subagent {
         agent_id: None,
@@ -363,10 +364,16 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         sub("Explore", "Find the usage endpoint", 400, None, false, Some("Grep oauth/usage")),
         sub("Plan", "Design the git panel", 3000, Some(2400), false, None),
     ];
+    // One that asks something.
     let mut b = ClaudeSession::new(ago(7200));
-    b.status = Status::WaitingForInput;
-    b.status_since = ago(40);
-    b.attention = Some("Permission: Bash(git push)".into());
+    b.apply(
+        &nterm_claude::protocol::parse_json(
+            r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_use_id":"q","tool_input":{"questions":[{
+                "question":"The users table has 4 million rows. Should the migration run online or in one go?",
+                "options":[{"label":"Online, in batches of 10,000"},{"label":"In one go, in the nightly window"}]}]}}"#,
+        )?,
+        ago(60),
+    );
     b.model = Some("Sonnet 5.6".into());
     b.effort_level = Some("low".into());
     b.total_cost_usd = Some(0.87);
@@ -397,10 +404,57 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     c.context_percent = Some(21.0);
     c.timeline = history(&[(62, Idle), (31, Work), (22, Status::Background), (16, Work), (12, Status::Background)]);
     c.status_since = ago(12 * 60);
+    // Two that are done: one you haven't looked at yet, and one that has long been idle.
+    let done = |steps: &[&str], id: &str, model: &str, idle: u64| -> Result<ClaudeSession> {
+        let mut x = ClaudeSession::new(ago(6000));
+        for e in steps {
+            x.apply(&nterm_claude::protocol::parse_json(e)?, ago(idle));
+        }
+        x.model = Some(model.into());
+        x.session_id = Some(id.into());
+        x.context_percent = Some(18.0);
+        Ok(x)
+    };
+    let mut d = done(
+        &[
+            r#"{"hook_event_name":"UserPromptSubmit","prompt":"add dark mode","statusline":{"cost":{"total_cost_usd":0.44}}}"#,
+            r#"{"hook_event_name":"Stop","last_assistant_message":"Dark mode follows the system setting now, and the header has a switch for it.","statusline":{"cost":{"total_cost_usd":0.93}}}"#,
+        ],
+        "d",
+        "Opus 5.6",
+        3 * 60,
+    )?;
+    d.timeline = history(&[(62, Idle), (21, Work), (3, Idle)]);
+    let mut e = done(
+        &[
+            r#"{"hook_event_name":"UserPromptSubmit","prompt":"why is CI red?"}"#,
+            r#"{"hook_event_name":"Stop","last_assistant_message":"The Windows job runs out of disk space: the cache grew to 9 GB.","statusline":{"cost":{"total_cost_usd":0.21}}}"#,
+        ],
+        "e",
+        "Sonnet 5.6",
+        84 * 60,
+    )?;
+    e.timeline = history(&[(84, Idle)]);
+    let repo = |name: &str, branch: &str, pr: Option<(u64, u32, u32)>| {
+        Some(nterm_git::RepoStatus {
+            root: format!("/home/you/src/{name}").into(),
+            name: name.into(),
+            head: nterm_git::Head::Branch(branch.into()),
+            remote: None,
+            pr: pr.map(|(number, ..)| nterm_git::PullRequest { number, title: String::new(), draft: false, url: format!("https://github.com/you/{name}/pull/{number}") }),
+            checks: pr.map(|(_, passed, failed)| nterm_git::Checks::from_counts(passed, failed, 0)),
+            github_error: None,
+        })
+    };
+    fn row<'a>(tab: usize, title: &str, session: &'a ClaudeSession, repo: Option<nterm_git::RepoStatus>) -> crate::sidepanel::AgentRow<'a> {
+        crate::sidepanel::AgentRow { pane: tab as u64, place: (tab, None), tab: title.into(), session, unread: false, repo }
+    }
     let rows = vec![
-        crate::sidepanel::AgentRow { pane: 1, tab: "~/src/nterm".into(), session: &a, unread: false },
-        crate::sidepanel::AgentRow { pane: 2, tab: "~/src/api".into(), session: &b, unread: false },
-        crate::sidepanel::AgentRow { pane: 3, tab: "~/src/docs".into(), session: &c, unread: false },
+        row(1, "~/src/nterm", &a, repo("nterm", "side-panel", Some((48, 5, 1)))),
+        row(2, "~/src/api", &b, repo("api", "users-table", None)),
+        crate::sidepanel::AgentRow { unread: true, ..row(3, "~/src/web", &d, repo("web", "dark-mode", Some((12, 9, 0)))) },
+        row(4, "~/src/nterm", &e, repo("nterm", "side-panel", Some((48, 5, 1)))),
+        row(5, "~/src/docs", &c, repo("docs", "main", None)),
     ];
     let usage = crate::usage::Usage {
         limits: vec![
@@ -411,11 +465,14 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         error: None,
         seen_at: None,
     };
-    let content = crate::sidepanel::agents(&p, &usage, &rows, &[], now);
+    let content = crate::sidepanel::agents(&p, &usage, &rows, &[], 52, now);
     let pane = PaneView { term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() };
     let side = |items, active| nterm_render::SidePanelView { tabs: crate::sidepanel::Tab::labels(), active, items, ..Default::default() };
+    let agent_tabs = [("~/src/nterm", ClaudeMark::Working), ("~/src/api", ClaudeMark::NeedsInput), ("~/src/web", ClaudeMark::Done), ("~/src/nterm", ClaudeMark::Idle), ("~/src/docs", ClaudeMark::Background)]
+        .map(|(title, mark)| TabView { title, claude: Some(mark), dot: rgb(WSL), progress: None, exited: false, activity: false, color: None })
+        .into();
     let mut ui = Ui {
-        tabs: vec![TabView { title: "~/src/nterm", claude: Some(ClaudeMark::Working), dot: rgb(WSL), progress: None, exited: false, activity: false, color: None }],
+        tabs: agent_tabs,
         active: 0,
         hover: None,
         panes: vec![pane],
@@ -425,7 +482,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         commands: None,
         intro: None,
         toast: None,
-        status: StatusView { dot: Some(rgb(WSL)), right: vec![Segment::Badge { text: "week 10%".into(), color: nterm_render::palette::mix(p.chrome, p.foreground, 0.5) }, Segment::Badge { text: "◐ nterm".into(), color: p.accent }], ..Default::default() },
+        status: StatusView { dot: Some(rgb(WSL)), right: vec![Segment::Badge { text: "week 10%".into(), color: nterm_render::palette::mix(p.chrome, p.foreground, 0.5) }, Segment::Badge { text: "1 needs you · 1 done".into(), color: p.colors[3] }, Segment::Badge { text: "◐ nterm".into(), color: p.accent }], ..Default::default() },
         menu: None,
         search: None,
         agents: None,
@@ -442,11 +499,13 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     // Hooks from an older nterm, and limits only a session's status line knows.
     c.mark_quiet(now + Duration::from_secs(1200), Duration::from_secs(900));
     let usage = crate::usage::Usage { error: Some("Claude login expired".into()), seen_at: Some(ago(95)), ..usage };
-    let rows = vec![crate::sidepanel::AgentRow { pane: 3, tab: "~/src/docs".into(), session: &c, unread: false }];
+    let rows = vec![row(1, "~/src/docs", &c, repo("docs", "main", None))];
     let outdated = [crate::claude::HookPlace::Local, crate::claude::HookPlace::Wsl("Ubuntu".into())];
-    ui.side_panel = Some(side(crate::sidepanel::agents(&p, &usage, &rows, &outdated, now).items, 0));
+    ui.side_panel = Some(side(crate::sidepanel::agents(&p, &usage, &rows, &outdated, 52, now).items, 0));
     save(dir, "sidepanel-outdated.png", &r.render_to_rgba(&ui)?)?;
 
+    ui.tabs.truncate(1);
+    ui.status.right.remove(1);
     let snap: Result<nterm_git::cli::Snapshot, String> = Ok(nterm_git::cli::Snapshot {
         branch: "side-panel".into(),
         upstream: Some("origin/side-panel".into()),
@@ -592,7 +651,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     save(dir, "runnerspanel.png", &r.render_to_rgba(&ui)?)?;
 
     use crate::a32::{Fleet, Instance, Job as A32Job};
-    let agent = |dir: &str, mins: u64| A32Job { id: String::new(), kind: "claude".into(), what: dir.into(), cwd: String::new(), model: Some("opus-5-5".into()), started_at: Some(ago(mins * 60)) };
+    let agent = |dir: &str, mins: u64| A32Job { id: String::new(), kind: "claude".into(), what: dir.into(), cwd: String::new(), model: Some("opus-5-6".into()), started_at: Some(ago(mins * 60)) };
     let inst = |name: &str, plan: &str, status: &str, cpu, mem, jobs| Instance {
         id: format!("i-{name}"),
         name: name.into(),

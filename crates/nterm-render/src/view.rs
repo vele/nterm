@@ -106,6 +106,11 @@ impl Layout {
         }
     }
 
+    /// How many cells a line of the side panel has.
+    pub fn side_cols(&self) -> usize {
+        ((self.side.w - 2.0 * (14.0 * self.scale).round()).max(0.0) / self.cell_w).round() as usize
+    }
+
     /// The side panel's rows, laid out top to bottom (after `view.scroll` rows), and
     /// what a click on each part does. Shared by painting and hit-testing.
     pub fn side_panel_items(&self, view: &SidePanelView) -> Vec<(Rect, SideHit)> {

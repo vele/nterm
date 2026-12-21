@@ -2010,7 +2010,14 @@ impl App {
                     .into_iter()
                     .filter_map(|(i, si)| {
                         let slot = &state.tabs[i].slots[si];
-                        Some(crate::sidepanel::AgentRow { pane: slot.pane.id, tab: slot.pane.display_title().to_string(), session: slot.claude.as_ref()?, unread: slot.unread.is_some() })
+                        Some(crate::sidepanel::AgentRow {
+                            pane: slot.pane.id,
+                            place: (i + 1, (state.tabs[i].slots.len() > 1).then_some(si + 1)),
+                            tab: slot.pane.display_title().to_string(),
+                            session: slot.claude.as_ref()?,
+                            unread: slot.unread.is_some(),
+                            repo: self.git.get(slot.pane.id),
+                        })
                     })
                     .collect();
                 let mut outdated = Vec::new();
@@ -2021,7 +2028,7 @@ impl App {
                         }
                     }
                 }
-                crate::sidepanel::agents(palette, &self.plan_usage(state), &rows, &outdated, SystemTime::now())
+                crate::sidepanel::agents(palette, &self.plan_usage(state), &rows, &outdated, state.renderer.layout().side_cols(), SystemTime::now())
             }
             SideTab::Ci => {
                 let here = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
@@ -4631,7 +4638,7 @@ pub fn wsl_distro(p: &Profile) -> Option<String> {
 }
 
 /// Status bar pieces for a repo: branch, then PR and CI state in their colors.
-fn git_badges(repo: &RepoStatus, palette: &nterm_render::Palette) -> Vec<(String, Rgba)> {
+pub fn git_badges(repo: &RepoStatus, palette: &nterm_render::Palette) -> Vec<(String, Rgba)> {
     let muted = nterm_render::palette::mix(palette.chrome, palette.foreground, 0.6);
     let mut out = vec![(format!("⎇ {} {}", repo.name, repo.head.label()), muted)];
     let checks = repo.checks.as_ref();

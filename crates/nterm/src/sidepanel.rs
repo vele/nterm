@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use nterm_claude::{ClaudeSession, Status, Subagent};
+use nterm_claude::protocol::Question;
 use nterm_git::GitHubRepo;
 use nterm_git::actions::{RunState, Snapshot as Actions};
 use nterm_git::cli::Snapshot;
@@ -136,10 +137,14 @@ impl Content {
 /// One Claude session to list: its pane, the tab's title, the session.
 pub struct AgentRow<'a> {
     pub pane: nterm_term::PaneId,
+    /// The number of its tab, and its own in that tab when it's split.
+    pub place: (usize, Option<usize>),
     pub tab: String,
     pub session: &'a ClaudeSession,
     /// It finished a turn you haven't seen.
     pub unread: bool,
+    /// The repository Claude works in.
+    pub repo: Option<nterm_git::RepoStatus>,
 }
 
 fn s(t: impl Into<String>, c: Rgba) -> (String, Rgba, bool) {
@@ -154,8 +159,9 @@ fn since(now: SystemTime, t: SystemTime) -> String {
     ago(now.duration_since(t).unwrap_or_default())
 }
 
-/// `outdated`: where a session's hooks are older than this nterm's.
-pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[HookPlace], now: SystemTime) -> Content {
+/// `outdated`: where a session's hooks are older than this nterm's. `cols`: how
+/// many cells a line has.
+pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[HookPlace], cols: usize, now: SystemTime) -> Content {
     let fg = p.foreground;
     let muted = mix(p.chrome, fg, 0.5);
     let warn = p.colors[3];
@@ -200,13 +206,15 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[Hoo
     }
 
     c.push(SideItem::Gap, None);
-    c.push(SideItem::Section(format!("SESSIONS ({})", sessions.len())), None);
+    c.push(SideItem::Section(format!("SESSIONS ({}){}", sessions.len(), total_cost(sessions))), None);
     if sessions.is_empty() {
         c.line(0, vec![s("No Claude Code sessions.", muted)], None);
         c.line(0, vec![s("Run claude in a tab and it shows up here.", muted)], None);
     }
-    for row in sessions {
+    let shared = shared_checkouts(sessions);
+    for (row, shared) in sessions.iter().zip(shared) {
         let x = row.session;
+        let go = || Some(Do::FocusPane(row.pane));
         let (glyph, color) = match x.status {
             _ if x.no_news.is_some() => ("○", muted),
             Status::Working => ("✳", CLAUDE_COLOR),
@@ -223,8 +231,25 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[Hoo
         if !same_title(&title, &row.tab) {
             head.push(s(format!("  {}", row.tab), muted));
         }
-        c.line(0, head, Some(Do::FocusPane(row.pane)));
-        c.line(2, activity_strip(p, x, now), Some(Do::FocusPane(row.pane)));
+        c.line(0, head, go());
+        if let Some(repo) = row.repo.as_ref().filter(|r| !only_repeats(r, &[&title, &row.tab])) {
+            let mut spans = Vec::new();
+            for (text, color) in crate::app::git_badges(repo, p) {
+                let color = if spans.is_empty() { muted } else { color };
+                // The branch sign is wider than its cell.
+                let text = if spans.is_empty() { text.replacen("⎇ ", "⎇  ", 1) } else { format!("  {text}") };
+                spans.push(s(text, color));
+            }
+            c.line(2, spans, repo.pr.as_ref().map(|pr| Do::OpenUrl(pr.url.clone())).or_else(go));
+        }
+        if let Some((other, place)) = shared {
+            c.line(2, vec![s(format!("same checkout as {place}"), muted)], Some(Do::FocusPane(other)));
+        }
+        // An idle session stays short: what Claude answered says what it's about.
+        let result = x.last_result.as_ref().filter(|_| x.status == Status::Idle && x.no_news.is_none() && x.error_text().is_none());
+        if result.is_none() || x.busy_share(now, STRIP_SPAN) > 0.0 {
+            c.line(2, activity_strip(p, x, now), go());
+        }
 
         // What it's doing (or what it needs).
         let doing = match x.status {
@@ -239,14 +264,27 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[Hoo
         if x.no_news.is_none() {
             line.push(s(format!(" · {}", since(now, x.status_since)), muted));
         }
-        c.line(2, line, Some(Do::FocusPane(row.pane)));
-
         let mut facts = Vec::new();
+        if let Some(result) = result {
+            c.line(2, vec![s(result.clone(), muted)], go());
+            facts.extend([x.activity(), coarse(now.duration_since(x.status_since).unwrap_or_default())]);
+        } else {
+            c.line(2, line, go());
+        }
+        for (text, color) in question_lines(&x.questions, cols.saturating_sub(2)) {
+            c.line(2, vec![s(text, if color { fg } else { muted })], go());
+        }
+
+        // Cents that add up to the total say nothing more.
+        let since_prompt = x.cost_since_prompt().filter(|c| *c >= 0.005 && x.total_cost_usd.is_some_and(|total| total - c >= 0.005));
         if let Some(m) = x.model_and_effort() {
             facts.push(m);
         }
         if let Some(cost) = x.total_cost_usd {
-            facts.push(format!("${cost:.2}"));
+            facts.push(match since_prompt.filter(|_| result.is_some()) {
+                Some(since) => format!("${cost:.2} (+${since:.2})"),
+                None => format!("${cost:.2}"),
+            });
         }
         if let Some(pct) = x.context_percent {
             facts.push(format!("{pct:.0}% ctx"));
@@ -257,15 +295,19 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[Hoo
         if x.status == Status::Idle && x.cache_cold(now) {
             facts.push("cache cold".into());
         }
-        facts.push(format!("up {}", since(now, x.started_at)));
+        if result.is_none() {
+            facts.push(format!("up {}", since(now, x.started_at)));
+        }
         c.line(2, vec![s(facts.join(" · "), muted)], None);
-        if let Some(prompt) = &x.last_prompt {
-            c.line(2, vec![s(format!("“{prompt}”"), muted)], None);
+        if let Some(prompt) = x.last_prompt.as_ref().filter(|_| result.is_none() && x.questions.is_empty()) {
+            let cost = since_prompt.map(|c| format!("+${c:.2} since ")).unwrap_or_default();
+            c.line(2, vec![s(format!("{cost}“{prompt}”"), muted)], None);
         }
         if let Some(err) = &x.error_text() {
             c.line(2, vec![s(format!("✕ {err}"), p.colors[1])], None);
         }
-        for t in &x.running_tools {
+        // The question itself is a running tool, too.
+        for t in x.running_tools.iter().filter(|t| x.questions.is_empty() || Some(&t.description) != x.attention.as_ref()) {
             c.line(2, vec![s("▸ ", CLAUDE_COLOR), s(t.description.clone(), fg), s(format!(" · {}", since(now, t.started_at)), muted)], None);
         }
         if let Some(w) = x.workflow() {
@@ -297,6 +339,122 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[Hoo
         c.push(SideItem::Gap, None);
     }
     c
+}
+
+/// What the sessions have cost together, for their header. Claude Code computes
+/// each at the API's list prices, which isn't what a plan bills: say so.
+fn total_cost(sessions: &[AgentRow]) -> String {
+    let costs: Vec<f64> = sessions.iter().filter_map(|r| r.session.total_cost_usd).collect();
+    let total: f64 = costs.iter().sum();
+    if sessions.len() < 2 || total < 0.005 {
+        return String::new();
+    }
+    format!(" · ≈ ${total:.2} at list prices")
+}
+
+/// How long, without the seconds that only matter in the first minute.
+fn coarse(d: Duration) -> String {
+    match d.as_secs() / 60 {
+        0 => ago(d),
+        m @ 1..60 => format!("{m}m"),
+        m => format!("{}h{:02}m", m / 60, m % 60),
+    }
+}
+
+/// How many lines a question gets, and how many of its options show.
+const QUESTION_LINES: usize = 3;
+const OPTIONS_SHOWN: usize = 5;
+
+/// The first of the questions Claude asks, over a few lines `width` cells wide,
+/// and its options, numbered as Claude Code numbers them. The bool says whether
+/// a line is part of the question; the rest is muted.
+fn question_lines(questions: &[Question], width: usize) -> Vec<(String, bool)> {
+    let Some(q) = questions.first() else { return Vec::new() };
+    let mut out: Vec<(String, bool)> = wrap(q.question.as_deref().unwrap_or_default(), width, QUESTION_LINES).into_iter().map(|l| (l, true)).collect();
+    out.extend(q.options.iter().take(OPTIONS_SHOWN).enumerate().map(|(i, o)| (format!("{}. {}", i + 1, o.label.split_whitespace().collect::<Vec<_>>().join(" ")), true)));
+    let mut more = Vec::new();
+    if q.options.len() > OPTIONS_SHOWN {
+        more.push(format!("+{} options", q.options.len() - OPTIONS_SHOWN));
+    }
+    if questions.len() > 1 {
+        more.push(format!("+{} question{}", questions.len() - 1, if questions.len() == 2 { "" } else { "s" }));
+    }
+    if q.multi_select {
+        more.push("pick any number".into());
+    }
+    if !more.is_empty() {
+        out.push((more.join(" · "), false));
+    }
+    out
+}
+
+/// `text` over at most `max` lines of `width` characters, broken between words
+/// where possible; "…" ends the last line if there's more.
+fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
+    let width = width.max(2);
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        if let Some(line) = lines.last_mut().filter(|l| l.chars().count() + 1 + word.len() <= width) {
+            line.push(' ');
+            line.extend(word);
+            continue;
+        }
+        while word.len() > width {
+            lines.push(word.drain(..width).collect());
+        }
+        if !word.is_empty() {
+            lines.push(word.into_iter().collect());
+        }
+    }
+    if lines.len() > max {
+        lines.truncate(max);
+        if let Some(last) = lines.last_mut() {
+            *last = last.chars().take(width - 1).chain(['…']).collect();
+        }
+    }
+    lines
+}
+
+/// Whether a session's repository line would only repeat its `titles`: they name
+/// the repository and the branch (its main one goes without saying), and there's
+/// no pull request or CI to show.
+fn only_repeats(repo: &nterm_git::RepoStatus, titles: &[&str]) -> bool {
+    // As a word of its own: "main" isn't in "maintenance".
+    let named = |name: &str| {
+        titles.iter().any(|t| {
+            let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+            t.match_indices(name).any(|(i, _)| edge(t[..i].chars().next_back()) && edge(t[i + name.len()..].chars().next()))
+        })
+    };
+    let quiet = repo.pr.is_none() && repo.checks.is_none_or(|c| c.state == nterm_git::CheckState::None);
+    quiet && named(&repo.name) && (matches!(repo.head.label(), "main" | "master") || named(repo.head.label()))
+}
+
+/// For each session, another live one in the same checkout, where the two can
+/// overwrite each other's work: its pane, and where that is. Worktrees of one
+/// repository have a checkout each.
+fn shared_checkouts(sessions: &[AgentRow]) -> Vec<Option<(nterm_term::PaneId, String)>> {
+    let root = |r: &AgentRow| r.repo.as_ref().filter(|_| r.session.status != Status::Ended).map(|repo| repo.root.clone());
+    let roots: Vec<_> = sessions.iter().map(root).collect();
+    let n = sessions.len();
+    (0..n)
+        .map(|i| {
+            roots[i].as_ref()?;
+            // The next in line, so that following the lines visits them all.
+            let others: Vec<usize> = (1..n).map(|k| (i + k) % n).filter(|j| roots[*j] == roots[i]).collect();
+            let other = &sessions[*others.first()?];
+            let mut place = match other.place {
+                (tab, Some(pane)) if tab == sessions[i].place.0 => format!("pane {pane}"),
+                (tab, Some(pane)) => format!("tab {tab}, pane {pane}"),
+                (tab, None) => format!("tab {tab}"),
+            };
+            if others.len() > 1 {
+                place.push_str(&format!(" and {} more", others.len() - 1));
+            }
+            Some((other.pane, place))
+        })
+        .collect()
 }
 
 /// Running agents first, the newest on top, each followed by the running agents
@@ -1172,9 +1330,19 @@ mod tests {
     /// The Agents tab as text, one string a row, and its content.
     fn agents_text(usage: &Usage, sessions: &[&ClaudeSession], outdated: &[HookPlace], now: SystemTime) -> (Vec<String>, Content) {
         let palette = Palette::from_theme(&nterm_config::ThemeConfig::default().resolve());
-        let rows: Vec<AgentRow> = sessions.iter().map(|x| AgentRow { pane: 1, tab: "tab".into(), session: x, unread: false }).collect();
-        let c = agents(&palette, usage, &rows, outdated, now);
-        let text = c
+        let rows: Vec<AgentRow> = sessions.iter().map(|x| row(x)).collect();
+        let c = agents(&palette, usage, &rows, outdated, 52, now);
+        (text(&c), c)
+    }
+
+    /// A session in the only pane of tab 1.
+    fn row(session: &ClaudeSession) -> AgentRow<'_> {
+        AgentRow { pane: 1, place: (1, None), tab: "tab".into(), session, unread: false, repo: None }
+    }
+
+    /// The rows as text; sections and the like are empty.
+    fn text(c: &Content) -> Vec<String> {
+        c
             .items
             .iter()
             .map(|i| match i {
@@ -1182,8 +1350,7 @@ mod tests {
                 SideItem::Buttons(b) => b.iter().map(|(l, _)| format!("[{l}]")).collect(),
                 _ => String::new(),
             })
-            .collect();
-        (text, c)
+            .collect()
     }
 
     fn session(events: &[&str], now: SystemTime) -> ClaudeSession {
@@ -1230,6 +1397,145 @@ mod tests {
         idle.apply(&nterm_claude::protocol::parse_json(r#"{"hook_event_name":"Stop","background_tasks":[]}"#).unwrap(), now);
         let (text, _) = agents_text(&Usage::default(), &[&idle], &[], now + Duration::from_secs(301));
         assert!(text.iter().any(|t| t.contains(" · cache cold · ")), "{text:#?}");
+    }
+
+    const NOW: SystemTime = SystemTime::UNIX_EPOCH;
+
+    fn show(rows: &[AgentRow], now: SystemTime) -> (Vec<String>, Content) {
+        let p = Palette::from_theme(&nterm_config::ThemeConfig::default().resolve());
+        let c = agents(&p, &Usage::default(), rows, &[], 52, now);
+        (text(&c), c)
+    }
+
+    /// What a click on the row that starts with `line` does.
+    fn click(line: &str, (text, c): &(Vec<String>, Content)) -> Option<Do> {
+        let i = text.iter().position(|t| t.starts_with(line)).unwrap_or_else(|| panic!("{line:?} in {text:#?}"));
+        c.action(SideHit::Row(i))
+    }
+
+    const ASKS: &str = r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_use_id":"q","tool_input":{"questions":[
+        {"question":"Which of the two databases should the new service write to while the old one is still being read?","options":[{"label":"Postgres"},{"label":"Both"}]},
+        {"question":"And later?","options":[]}]}}"#;
+
+    #[test]
+    fn an_open_question_shows_with_its_options() {
+        let x = session(&[r#"{"hook_event_name":"UserPromptSubmit","prompt":"add a service"}"#, ASKS], NOW);
+        let shown = show(&[row(&x)], NOW);
+        let at = shown.0.iter().position(|t| t == "  Question · 0s").unwrap();
+        assert_eq!(
+            shown.0[at + 1..at + 6],
+            ["  Which of the two databases should the new service", "  write to while the old one is still being read?", "  1. Postgres", "  2. Both", "  +1 question"]
+        );
+        // Any of it brings you to the pane, and nothing says the same twice.
+        for line in ["  Which", "  1. Postgres", "  2. Both"] {
+            assert_eq!(click(line, &shown), Some(Do::FocusPane(1)));
+        }
+        assert!(!shown.0.iter().any(|t| t.contains("▸ Question") || t.contains("add a service")), "{:#?}", shown.0);
+        // Answered: it's gone.
+        let mut x = x;
+        x.apply(&nterm_claude::protocol::parse_json(r#"{"hook_event_name":"PostToolUse","tool_name":"AskUserQuestion","tool_use_id":"q"}"#).unwrap(), NOW);
+        assert!(!show(&[row(&x)], NOW).0.iter().any(|t| t.contains("Postgres")));
+    }
+
+    #[test]
+    fn long_questions_are_cut() {
+        assert_eq!(wrap("one two three four", 9, 3), ["one two", "three", "four"]);
+        assert_eq!(wrap("one two three four", 9, 2), ["one two", "three…"]);
+        assert_eq!(wrap("eleven chars", 6, 2), ["eleven", "chars"]);
+        assert_eq!(wrap("abcdefgh", 3, 2), ["abc", "de…"]);
+        assert!(wrap(" ", 9, 3).is_empty());
+        let option = |i: usize| nterm_claude::protocol::QuestionOption { label: format!("option {i}"), ..Default::default() };
+        let q = Question { question: Some("Which?".into()), multi_select: true, options: (0..7).map(option).collect(), ..Default::default() };
+        let lines = question_lines(&[q], 50);
+        assert_eq!((lines.len(), lines.last()), (7, Some(&("+2 options · pick any number".to_string(), false))));
+    }
+
+    #[test]
+    fn an_idle_session_shows_what_came_of_it_and_stays_short() {
+        let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"The redirect works again.","statusline":{"cost":{"total_cost_usd":2.0}}}"#;
+        let prompt = r#"{"hook_event_name":"UserPromptSubmit","prompt":"fix the login","statusline":{"cost":{"total_cost_usd":1.25}}}"#;
+        let working = session(&[prompt], NOW);
+        assert!(show(&[row(&working)], NOW).0.contains(&"  “fix the login”".to_string()));
+        let done = session(&[prompt, stop], NOW);
+        // Hours later, when the hour's strip is empty.
+        let shown = show(&[row(&done)], NOW + Duration::from_secs(2 * 3600));
+        let at = shown.0.iter().position(|t| t.starts_with("○ tab")).unwrap();
+        assert_eq!(shown.0[at + 1..], ["  The redirect works again.", "  idle · 2h00m · $2.00 (+$0.75)", ""]);
+        assert_eq!(click("  The redirect", &shown), Some(Do::FocusPane(1)));
+        // Unread, it stands out from the idle ones.
+        let shown = show(&[AgentRow { unread: true, ..row(&done) }], NOW);
+        assert!(shown.0.contains(&"✓ tab".to_string()), "{:#?}", shown.0);
+        // A turn that failed says why instead.
+        let failed = session(&[prompt, stop, r#"{"hook_event_name":"StopFailure","error":"overloaded"}"#], NOW);
+        let shown = show(&[AgentRow { unread: true, ..row(&failed) }], NOW).0;
+        assert!(shown.contains(&"✕ tab".to_string()) && shown.contains(&"  ✕ overloaded".to_string()) && !shown.iter().any(|t| t.contains("redirect")), "{shown:#?}");
+    }
+
+    #[test]
+    fn costs_add_up_and_restart_with_your_prompt() {
+        let events = |cost: f64| format!(r#"{{"hook_event_name":"PreToolUse","tool_name":"Read","statusline":{{"cost":{{"total_cost_usd":{cost}}}}}}}"#);
+        let prompt = r#"{"hook_event_name":"UserPromptSubmit","prompt":"go on"}"#;
+        let a = session(&[&events(4.0), prompt, &events(4.5)], NOW);
+        let b = session(&[&events(1.25)], NOW);
+        let header = |rows: &[AgentRow]| {
+            let c = show(rows, NOW).1;
+            c.items.iter().filter_map(|i| if let SideItem::Section(t) = i { Some(t.clone()) } else { None }).next_back().unwrap()
+        };
+        assert_eq!(header(&[row(&a), row(&b)]), "SESSIONS (2) · ≈ $5.75 at list prices");
+        assert_eq!(header(&[row(&a)]), "SESSIONS (1)", "the session says it itself");
+        let new = ClaudeSession::new(NOW);
+        assert_eq!(header(&[row(&new), row(&new)]), "SESSIONS (2)");
+        assert!(show(&[row(&a)], NOW).0.contains(&"  +$0.50 since “go on”".to_string()));
+    }
+
+    fn repo(root: &str, branch: &str, pr: Option<u64>) -> nterm_git::RepoStatus {
+        nterm_git::RepoStatus {
+            root: root.into(),
+            name: "nterm".into(),
+            head: nterm_git::Head::Branch(branch.into()),
+            remote: None,
+            pr: pr.map(|number| nterm_git::PullRequest { number, title: String::new(), draft: false, url: format!("https://pr/{number}") }),
+            checks: pr.map(|_| nterm_git::Checks::from_counts(3, 0, 0)),
+            github_error: None,
+        }
+    }
+
+    #[test]
+    fn the_repository_line_opens_the_pull_request() {
+        let x = ClaudeSession::new(NOW);
+        let with = |repo| show(&[AgentRow { repo: Some(repo), ..row(&x) }], NOW);
+        let shown = with(repo("/a", "fix", Some(12)));
+        assert_eq!(click("  ⎇  nterm fix  #12 ✓", &shown), Some(Do::OpenUrl("https://pr/12".into())));
+        assert_eq!(click("  ⎇  nterm fix", &with(repo("/a", "fix", None))), Some(Do::FocusPane(1)));
+    }
+
+    #[test]
+    fn a_repository_line_that_only_repeats_the_title() {
+        let none = |branch| repo("/a", branch, None);
+        assert!(only_repeats(&none("fix"), &["Fix it", "~/src/nterm (fix)"]));
+        assert!(only_repeats(&none("main"), &["~/src/nterm"]));
+        assert!(!only_repeats(&none("fix"), &["~/src/nterm"]), "the branch is news");
+        assert!(!only_repeats(&none("fix"), &["prefix nterm"]));
+        assert!(!only_repeats(&none("main"), &["Fix the login"]), "so is the repository");
+        assert!(!only_repeats(&repo("/a", "fix", Some(1)), &["nterm fix"]), "and a pull request");
+    }
+
+    #[test]
+    fn sessions_in_the_same_checkout_point_to_each_other() {
+        let (x, mut ended) = (ClaudeSession::new(NOW), ClaudeSession::new(NOW));
+        ended.end(NOW);
+        let at = |pane, place, session, root| AgentRow { pane, place, repo: Some(repo(root, "main", None)), ..row(session) };
+        let shared = |rows: &[AgentRow]| shared_checkouts(rows).into_iter().map(|s| s.map(|(p, t)| format!("{p}: {t}"))).collect::<Vec<_>>();
+        let some = |s: &str| Some(s.to_string());
+        let rows = [at(1, (1, None), &x, "/a"), at(2, (2, None), &x, "/a-worktree"), at(3, (3, Some(2)), &x, "/a"), AgentRow { repo: None, ..row(&x) }];
+        assert_eq!(shared(&rows), [some("3: tab 3, pane 2"), None, some("1: tab 1"), None]);
+        assert_eq!(click("  same checkout as tab 3, pane 2", &show(&rows, NOW)), Some(Do::FocusPane(3)));
+        // Next to each other in one tab; and three of them, one after the other.
+        assert_eq!(shared(&[at(1, (1, Some(1)), &x, "/a"), at(2, (1, Some(2)), &x, "/a")]), [some("2: pane 2"), some("1: pane 1")]);
+        let three = [1, 2, 3].map(|i| at(i, (i as usize, None), &x, "/a"));
+        assert_eq!(shared(&three), [some("2: tab 2 and 1 more"), some("3: tab 3 and 1 more"), some("1: tab 1 and 1 more")]);
+        // One that ended is in nobody's way.
+        assert_eq!(shared(&[at(1, (1, None), &x, "/a"), at(2, (2, None), &ended, "/a")]), [None, None]);
     }
 
     #[test]
