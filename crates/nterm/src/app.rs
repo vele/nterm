@@ -109,6 +109,8 @@ pub const USAGE: &str = "usage: nterm [-p|--profile NAME] [-e|--exec COMMAND [AR
   --test-notification        show a desktop notification, to check they work
 ";
 
+const PANE_BUSY: &str = "The pane is busy: commands run at a shell prompt";
+
 pub const PALETTE_PLACEHOLDER: &str = "Type a command, a profile, or a tab…";
 
 pub enum UserEvent {
@@ -212,6 +214,41 @@ impl Slot {
         }
         crate::claude::expire(&mut self.claude, now);
         t
+    }
+
+    /// Whether it sits at a shell prompt, so a command can be typed there. A viewer
+    /// has none: its pager would take the command for keys, some of which write files.
+    fn ready(&self) -> bool {
+        if self.read_only || self.viewer || self.pane.exited {
+            return false;
+        }
+        let term = self.pane.term.lock();
+        let signals = self.pane.signals.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        if signals.prompts > 0 {
+            signals.at_prompt() && signals.command_started.is_none()
+        } else {
+            // No shell integration: at least don't type into Claude Code.
+            self.claude.as_ref().is_none_or(|c| c.status == nterm_claude::Status::Ended)
+        }
+    }
+
+    /// Type `cmd` at the prompt and run it; false if there's no prompt to type it at.
+    fn run(&self, cmd: &str) -> bool {
+        let ready = self.ready();
+        if ready {
+            self.pane.scroll(Scroll::Bottom);
+            self.pane.write(format!("{cmd}\r").into_bytes());
+        }
+        ready
+    }
+
+    /// What closes it, for a viewer whose git is done: it may have printed little, and
+    /// has no prompt.
+    fn closing_hint(&self) -> Option<&'static str> {
+        (self.viewer && self.pane.exited).then_some("press any key to close")
     }
 
     /// How to bring this pane back.
@@ -2053,24 +2090,9 @@ impl App {
         });
     }
 
-    /// Whether the focused pane sits at a shell prompt, so a command can be typed there.
+    /// Whether a command can be typed into the focused pane.
     fn pane_ready(state: &WindowState) -> bool {
-        let Some(tab) = state.tabs.get(state.active) else { return false };
-        let slot = tab.slot();
-        if slot.read_only || slot.pane.exited {
-            return false;
-        }
-        let term = slot.pane.term.lock();
-        let signals = slot.pane.signals.lock();
-        if term.mode().contains(TermMode::ALT_SCREEN) {
-            return false;
-        }
-        if signals.prompts > 0 {
-            signals.at_prompt() && signals.command_started.is_none()
-        } else {
-            // No shell integration: at least don't type into Claude Code.
-            slot.claude.as_ref().is_none_or(|c| c.status == nterm_claude::Status::Ended)
-        }
+        state.tabs.get(state.active).is_some_and(|t| t.slot().ready())
     }
 
     /// Your plan's limits: nterm's own request, and what running sessions saw since.
@@ -2220,7 +2242,7 @@ impl App {
             SideDo::Run(cmd) => {
                 let Some(state) = self.state.as_ref() else { return };
                 if !Self::pane_ready(state) {
-                    self.toast("The pane is busy: git commands run at a shell prompt");
+                    self.toast(PANE_BUSY);
                     return;
                 }
                 self.run_action(event_loop, Action::RunCommand(cmd));
@@ -2973,11 +2995,10 @@ impl App {
                 }
             }
             Action::RunCommand(cmd) => {
-                if let Some(tab) = state.tabs.get(state.active) {
-                    // Only here, also while broadcasting: the other panes may be busy,
-                    // with Claude Code for one.
-                    tab.pane().scroll(Scroll::Bottom);
-                    tab.pane().write(format!("{cmd}\r").into_bytes());
+                // Only here, also while broadcasting: the other panes may be busy,
+                // with Claude Code for one. This one may be by now, too.
+                if state.tabs.get(state.active).is_some_and(|t| !t.slot().run(&cmd)) {
+                    self.toast(PANE_BUSY);
                 }
             }
             Action::SetTheme(name) => {
@@ -4124,7 +4145,9 @@ impl App {
         let claude = live(slot).map(|s| (s, None)).or_else(|| {
             tab.slots.iter().enumerate().filter(|(i, _)| *i != tab.focus).find_map(|(i, sl)| live(sl).map(|s| (s, Some(i))))
         });
-        if let Some((session, other)) = claude {
+        if let Some(hint) = slot.closing_hint() {
+            status.badge = Some((hint.into(), state.renderer.palette().colors[3]));
+        } else if let Some((session, other)) = claude {
             let color = if session.status == nterm_claude::Status::WaitingForInput {
                 state.renderer.palette().colors[3]
             } else {
@@ -4178,9 +4201,7 @@ impl App {
         if slot.read_only {
             left.push("read-only".into());
         }
-        if slot.viewer && pane.exited {
-            left.push("press any key to close".into());
-        } else if let Some(code) = slot.exit_code.filter(|_| pane.exited) {
+        if let Some(code) = slot.exit_code.filter(|_| pane.exited && !slot.viewer) {
             left.push(format!("exited with code {code}, press any key to close"));
         }
         status.left = left.join("   ");
@@ -5368,6 +5389,29 @@ mod tests {
         assert_eq!((tab.tree.leaves(), tab.slots.len(), tab.pane().id), (vec![1, 3], 2, 3));
         let saved = tab.saved(true);
         assert_eq!((saved.tree, saved.focus), (shell("/1"), 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_typed_into_a_viewer() {
+        let shell = SavedNode::Pane { profile: "sh".into(), cwd: None, claude: None, distro: None, mode: None, tries: 0 };
+        // It says no more than a shell without integration does, and still runs.
+        let mut slot = restored(&shell, "printf '\\033]7;file://h/src\\007'");
+        wait_for(&slot, |s| s.cwd.is_some());
+        assert!(slot.ready() && slot.run("git status"));
+        slot.viewer = true;
+        assert!(!slot.ready() && !slot.run("git stash"));
+        assert_eq!(slot.closing_hint(), None, "keys go to the pager");
+        slot.pane.exited = true;
+        assert!(!slot.ready());
+        assert_eq!(slot.closing_hint(), Some("press any key to close"));
+        slot.viewer = false;
+        assert_eq!(slot.closing_hint(), None);
+        // Nor into Claude Code, where the shell says nothing about its prompts.
+        slot.pane.exited = false;
+        slot.pane.signals.lock().claude.push(payload(r#"{"hook_event_name":"SessionStart","session_id":"a"}"#));
+        slot.sync_claude(SystemTime::now());
+        assert!(!slot.run("git stash"));
     }
 
     #[test]
