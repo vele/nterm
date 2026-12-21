@@ -1118,7 +1118,7 @@ fn paint_title_bar<T: EventListener>(layers: &mut Layers, cache: &mut GlyphCache
         } else {
             let dot_color = if tab.exited { palette.colors[1] } else { tab.color.unwrap_or(tab.dot) };
             rrect(&mut layers.chrome_fg, dot, with_alpha(dot_color, if active || tab.activity { focus } else { 0.55 * focus }), d);
-            if tab.activity && !active {
+            if tab.activity {
                 rrect(&mut layers.chrome_bg, dot.inset(-3.0 * s, -3.0 * s), with_alpha(dot_color, 0.25), d);
             }
             x += d + (8.0 * s).round();

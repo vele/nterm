@@ -233,7 +233,9 @@ Desktop notifications are off by default. With `enabled = true` under `[notifica
 nterm shows one (a Windows toast, `notify-send` on Linux, Notification Center on macOS)
 when a long command finishes or Claude Code finishes or
 needs you while you're in another window, and when a program asks for one with
-`OSC 777;notify;title;body` or `OSC 9;text`. Clicking it brings up that tab.
+`OSC 777;notify;title;body` or `OSC 9;text`. Clicking it brings up that tab. With them off,
+nothing shows outside nterm: a toast in its window says the same while you're using it, and
+the tab gets a dot until you've been there.
 `nterm --test-notification` checks they show up; `[notifications]` in the config turns
 each kind off.
 

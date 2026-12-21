@@ -404,6 +404,42 @@ fn flash(state: &WindowState, config: &Config) {
     }
 }
 
+impl WindowState {
+    /// You're typing or clicking in the active tab: its activity dot has done its job.
+    fn mark_seen(&mut self) {
+        if self.tabs.get_mut(self.active).is_some_and(|tab| std::mem::take(&mut tab.activity)) {
+            self.window.request_redraw();
+        }
+    }
+}
+
+/// How to pass on news from a pane: a finished command, or a notification a program
+/// asked for.
+#[derive(Debug, PartialEq, Eq)]
+struct Route {
+    /// A toast inside nterm. Otherwise the window isn't in use, and the settings say
+    /// whether to flash the taskbar or show a desktop notification (neither, unless
+    /// turned on).
+    toast: bool,
+    /// Mark the tab, so the news leaves a trace either way.
+    dot: bool,
+}
+
+fn route(focused: bool, active_tab: bool, focused_pane: bool) -> Route {
+    Route { toast: focused, dot: !(focused && active_tab && focused_pane) }
+}
+
+/// The toast for a notification a program asked for; it names the tab unless you're
+/// looking at it.
+fn asked_toast(title: &str, body: &str, tab: &str, watching: bool) -> String {
+    let text = match (title, body) {
+        ("", body) if watching => format!("{tab}: {body}"),
+        ("", text) | (text, "") => text.to_string(),
+        (title, body) => format!("{title}: {body}"),
+    };
+    if watching { text } else { format!("{text} · {tab}") }
+}
+
 /// Start `profile` in `cwd` (a path as the shell reported it).
 fn start_in(profile: &mut Profile, cwd: &str) {
     if profile.kind == ProfileKind::Wsl {
@@ -1167,7 +1203,6 @@ impl App {
         let Some(state) = self.state.as_mut() else { return };
         let Some((index, si)) = state.tabs.iter().enumerate().find_map(|(i, t)| t.index_of(id).map(|s| (i, s))) else { return };
         let watching = state.focused && index == state.active && si == state.tabs[index].focus;
-        let visible = state.focused && index == state.active;
         let tab_title = state.tabs[index].title().to_string();
         let slot = &mut state.tabs[index].slots[si];
         let (finished, asked) = {
@@ -1196,32 +1231,28 @@ impl App {
                 report = Some((title, body));
             }
         }
+        // Both land in the same place, and either is lost if it isn't shown now.
+        let route = route(state.focused, index == state.active, si == state.tabs[index].focus);
+        let news = report.is_some() || (self.config.notifications.programs && !asked.is_empty());
+        if news && route.dot {
+            state.tabs[index].activity = true;
+        }
+        if news && !route.toast {
+            flash(state, &self.config);
+        }
         if let Some((title, body)) = report {
-            if visible {
+            if route.toast {
                 self.toast(format!("{title} — {body}"));
             } else {
-                let tab = &mut state.tabs[index];
-                if index != state.active {
-                    tab.activity = true;
-                }
-                flash(state, &self.config);
-                if !state.focused {
-                    self.notify(id, &title, &body);
-                } else {
-                    self.toast(format!("{title} — {body}"));
-                }
+                self.notify(id, &title, &body);
             }
         }
         if self.config.notifications.programs {
             for (title, body) in asked {
-                let title = if title.is_empty() { tab_title.clone() } else { title };
-                if watching {
-                    self.toast(if body.is_empty() { title } else { format!("{title}: {body}") });
+                if route.toast {
+                    self.toast(asked_toast(&title, &body, &tab_title, watching));
                 } else {
-                    if let Some(state) = self.state.as_ref() {
-                        flash(state, &self.config);
-                    }
-                    self.notify(id, &title, &body);
+                    self.notify(id, if title.is_empty() { &tab_title } else { &title }, &body);
                 }
             }
         }
@@ -1318,6 +1349,10 @@ impl App {
         let slot = &mut tab.slots[si];
         match event {
             TermEvent::Wakeup => {
+                let first = !is_active && !tab.activity;
+                if first {
+                    tab.activity = true;
+                }
                 let (claude, news, progress) = {
                     let signals = slot.pane.signals.lock();
                     let news = !signals.notifications.is_empty() || signals.exits.back().is_some_and(|&(n, _)| n > slot.seen_exit);
@@ -1328,10 +1363,6 @@ impl App {
                     let Some(state) = self.state.as_mut() else { return };
                     Self::output_redraw(state);
                     return;
-                }
-                let first = !is_active && !tab.activity;
-                if first {
-                    tab.activity = true;
                 }
                 // The tab's bar is its focused pane's.
                 let progress = if is_focus { progress } else { tab.drawn_progress };
@@ -2902,6 +2933,7 @@ impl App {
         let shift = mods.shift_key();
         let alt = mods.alt_key();
         state.blink_epoch = Instant::now();
+        state.mark_seen();
 
         // Any key skips the intro.
         if state.intro.take().is_some() {
@@ -3317,6 +3349,9 @@ impl App {
         let Some(state) = self.state.as_mut() else { return };
         let layout = state.renderer.layout();
         let (x, y) = (state.mouse.x as f32, state.mouse.y as f32);
+        if pressed {
+            state.mark_seen();
+        }
 
         if pressed && state.intro.take().is_some() {
             state.window.request_redraw();
@@ -5064,6 +5099,28 @@ mod tests {
     fn shortens_wsl_home() {
         assert_eq!(shorten_path("/home/someone/src/app"), "~/src/app");
         assert_eq!(shorten_path("/etc"), "/etc");
+    }
+
+    #[test]
+    fn news_from_a_pane_is_never_dropped() {
+        // Another tab, or another pane of this one: a toast, and the tab's dot.
+        assert_eq!(route(true, false, true), Route { toast: true, dot: true });
+        assert_eq!(route(true, true, false), Route { toast: true, dot: true });
+        // The pane you're typing in: only the toast.
+        assert_eq!(route(true, true, true), Route { toast: true, dot: false });
+        // In another window: the dot waits in nterm, whatever the settings allow outside.
+        for (tab, pane) in [(true, true), (true, false), (false, true)] {
+            assert_eq!(route(false, tab, pane), Route { toast: false, dot: true });
+        }
+    }
+
+    #[test]
+    fn toasts_for_notifications_name_the_tab() {
+        assert_eq!(asked_toast("Build", "done in 3s", "api", false), "Build: done in 3s · api");
+        assert_eq!(asked_toast("", "Tests passed", "api", false), "Tests passed · api");
+        assert_eq!(asked_toast("Build", "", "api", false), "Build · api");
+        assert_eq!(asked_toast("", "Tests passed", "api", true), "api: Tests passed");
+        assert_eq!(asked_toast("Build", "done in 3s", "api", true), "Build: done in 3s");
     }
 
     #[test]
