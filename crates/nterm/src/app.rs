@@ -192,8 +192,16 @@ impl Slot {
 
     /// Apply what Claude Code's hooks sent.
     fn sync_claude(&mut self, now: SystemTime) -> crate::claude::Transition {
-        let payloads = std::mem::take(&mut self.pane.signals.lock().claude);
+        let (payloads, ended) = {
+            let mut signals = self.pane.signals.lock();
+            (std::mem::take(&mut signals.claude), signals.ended_since_claude)
+        };
         let t = crate::claude::apply_payloads(&mut self.claude, payloads, now);
+        if crate::claude::left_to_the_shell(ended)
+            && let Some(c) = self.claude.as_mut().filter(|c| c.status != nterm_claude::Status::Ended)
+        {
+            c.end(now);
+        }
         if self.claude.as_ref().is_some_and(|c| c.session_id.is_some()) {
             self.resuming = None;
         }
@@ -5181,6 +5189,35 @@ mod tests {
         slot.pane.signals.lock().claude.push(hook);
         slot.sync_claude(SystemTime::now());
         assert!(matches!(slot.saved(true), SavedNode::Pane { claude: None, .. }));
+    }
+
+    /// Claude Code runs in a shell that says `then` afterwards, and is never heard again.
+    #[cfg(unix)]
+    fn silent_claude(then: &str) -> Slot {
+        let hook = payload(r#"{"hook_event_name":"UserPromptSubmit","session_id":"abc-1","cwd":"/src/api","prompt":"go"}"#);
+        let script = format!("printf '\\033]133;A\\007$ \\033]133;C\\007'; printf '\\033]777;%s\\007' '{hook}'; printf '{then}\\033]0;end\\007\\033]7;file://h/home/me\\007'");
+        let shell = SavedNode::Pane { profile: "sh".into(), cwd: None, claude: None, distro: None, mode: None, tries: 0 };
+        let mut slot = restored(&shell, &script);
+        wait_for(&slot, |s| s.cwd.is_some());
+        slot.sync_claude(SystemTime::now());
+        slot
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_claude_ends_with_its_command() {
+        let resumes = |slot: &Slot| matches!(slot.saved(true), SavedNode::Pane { claude: Some(_), .. });
+        let mut slot = silent_claude("\\033]133;D;137\\007\\033]133;A\\007$ ");
+        assert_eq!(slot.claude.as_ref().unwrap().status, nterm_claude::Status::Ended);
+        assert!(!resumes(&slot));
+        slot.sync_claude(SystemTime::now() + Duration::from_secs(30));
+        assert!(slot.claude.is_none());
+        // Still going, in a shell that marks nothing more, or suspended: it stays.
+        for then in ["", "\\033]133;D;148\\007\\033]133;A\\007$ ", "\\033]133;D;148\\007\\033]133;A\\007$ \\033]133;C\\007\\033]133;D;0\\007\\033]133;A\\007$ "] {
+            let mut slot = silent_claude(then);
+            slot.sync_claude(SystemTime::now() + Duration::from_secs(3600));
+            assert!(slot.claude.as_ref().is_some_and(|c| c.status == nterm_claude::Status::Working) && resumes(&slot), "{then}");
+        }
     }
 
     #[cfg(unix)]

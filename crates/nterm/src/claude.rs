@@ -48,6 +48,16 @@ pub fn apply_payloads(session: &mut Option<ClaudeSession>, payloads: Vec<String>
     t
 }
 
+/// Whether the shell has taken over again from Claude Code, going by how the first
+/// command to end since Claude was last heard ended (`Signals::ended_since_claude`).
+/// Claude may be killed without a word, but its shell then says that it ended.
+/// Suspended with Ctrl+Z it ended for the shell too, though it's still there, so
+/// that counts as unknown, and so does an end without an exit code.
+pub fn left_to_the_shell(ended: Option<Option<i32>>) -> bool {
+    // 128 + SIGSTOP, SIGTSTP, SIGTTIN or SIGTTOU, as Linux and macOS number them.
+    ended.flatten().is_some_and(|code| !(145..=150).contains(&code))
+}
+
 /// Forget sessions that ended, and mark those that went silent. A silent one may
 /// be in the middle of a long build: it keeps its place, and its id to resume.
 pub fn expire(session: &mut Option<ClaudeSession>, now: SystemTime) {
@@ -497,6 +507,16 @@ mod tests {
         apply(&mut s, after(18), &[r#"{"hook_event_name":"SessionEnd","session_id":"a"}"#]);
         expire(&mut s, after(19));
         assert!(s.is_none());
+    }
+
+    #[test]
+    fn when_the_shell_has_taken_over() {
+        assert!(left_to_the_shell(Some(Some(137))), "killed");
+        assert!(left_to_the_shell(Some(Some(0))), "quit without a word");
+        assert!(!left_to_the_shell(None), "no command ended, or the shell doesn't say");
+        assert!(!left_to_the_shell(Some(None)), "ended somehow");
+        assert!(!left_to_the_shell(Some(Some(148))), "Ctrl+Z on Linux");
+        assert!(!left_to_the_shell(Some(Some(146))), "Ctrl+Z on macOS");
     }
 
     #[test]

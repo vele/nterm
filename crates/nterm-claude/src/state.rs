@@ -471,6 +471,18 @@ impl ClaudeSession {
         *self = fresh;
     }
 
+    /// The session is over: Claude Code said so, or is seen to be gone.
+    pub fn end(&mut self, now: SystemTime) {
+        self.end_turn();
+        self.background = None;
+        self.waits.clear();
+        self.attention = None;
+        self.questions.clear();
+        self.no_news = None;
+        self.finish_everything(now);
+        self.set_status(Status::Ended, now);
+    }
+
     /// An event of the main conversation.
     fn apply_to_main(&mut self, msg: &HookMessage, now: SystemTime) {
         let tool_event = matches!(
@@ -499,12 +511,7 @@ impl ClaudeSession {
                     self.finish_everything(now);
                 }
             }
-            HookEvent::SessionEnd { .. } => {
-                self.end_turn();
-                self.background = None;
-                self.finish_everything(now);
-                self.set_status(Status::Ended, now);
-            }
+            HookEvent::SessionEnd { .. } => self.end(now),
             HookEvent::UserPromptSubmit { prompt } => {
                 let report = prompt.trim_start().strip_prefix(REPORT_TAG);
                 // Reports only come when their turn starts.

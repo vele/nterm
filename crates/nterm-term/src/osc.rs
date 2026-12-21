@@ -50,9 +50,18 @@ pub struct Signals {
     /// How many commands have ended. Unlike `prompts`, a prompt that's merely drawn
     /// again doesn't count, and unlike `exits`, a command whose shell gave no code does.
     pub finished: u64,
+    /// How the first command to end after the last of those `claude` payloads ended: its
+    /// exit code, if the shell gave one. `None` while none has: Claude Code, which runs
+    /// as a command itself, may still be there.
+    pub ended_since_claude: Option<Option<i32>>,
 }
 
 impl Signals {
+    fn command_ended(&mut self, code: Option<i32>) {
+        self.finished += 1;
+        self.ended_since_claude.get_or_insert(code);
+    }
+
     pub fn exit_code(&self, prompt: u64) -> Option<i32> {
         self.exits.iter().rev().find(|(p, _)| *p == prompt).map(|(_, c)| *c)
     }
@@ -237,7 +246,7 @@ impl OscScanner {
             Some(b'A') => {
                 // Bash sends no D for a command its history leaves out (a repeat, say).
                 if signals.command_started.take().is_some() {
-                    signals.finished += 1;
+                    signals.command_ended(None);
                 }
                 signals.prompts += 1;
                 let n = signals.prompts;
@@ -256,7 +265,7 @@ impl OscScanner {
                 }
                 let code = std::str::from_utf8(&rest[1..]).ok().and_then(|r| r.trim_start_matches(';').split(';').next()?.trim().parse::<i32>().ok());
                 if started.is_some() || code.is_some() {
-                    signals.finished += 1;
+                    signals.command_ended(code);
                 }
                 if let Some(code) = code {
                     if signals.exits.len() >= MAX_EXITS {
@@ -297,6 +306,7 @@ impl OscScanner {
                 signals.claude.remove(0);
             }
             signals.claude.push(payload.to_string());
+            signals.ended_since_claude = None;
             return true;
         } else if let Some(rest) = text.strip_prefix("777;notify;") {
             let (title, body) = rest.split_once(';').unwrap_or((rest, ""));
@@ -452,6 +462,25 @@ mod tests {
         // Without C (and no Enter seen), there's no duration.
         scanner.feed(b"\x1b]133;D;1\x07\x1b]133;A\x07", &mut sig, &mut out);
         assert_eq!((sig.exit_code(2), sig.duration(2)), (Some(1), None));
+    }
+
+    #[test]
+    fn how_the_command_after_claudes_last_word_ended() {
+        let mut scanner = OscScanner::default();
+        let mut sig = Signals::default();
+        let mut ended = |bytes: &[u8]| {
+            scanner.feed(bytes, &mut sig, &mut Vec::new());
+            sig.ended_since_claude
+        };
+        // `claude` runs and says something; prompts drawn again end nothing.
+        assert_eq!(ended(b"\x1b]133;A\x07$ \x1b]133;C\x07\x1b]777;nterm-claude;x\x07"), None);
+        // It's gone. What runs later says nothing about it.
+        assert_eq!(ended(b"\x1b]133;D;137\x07\x1b]133;A\x07$ "), Some(Some(137)));
+        assert_eq!(ended(b"\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ "), Some(Some(137)));
+        // Back again, then ended without a code: bash leaves out a repeated command's.
+        assert_eq!(ended(b"\x1b]133;C\x07\x1b]777;nterm-claude;x\x07"), None);
+        assert_eq!(ended(b"\x1b]133;A\x07$ "), Some(None));
+        assert_eq!(ended(b"\x1b]777;nterm-claude;x\x07\x1b]133;A\x07$ "), None);
     }
 
     #[test]
