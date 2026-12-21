@@ -1445,6 +1445,7 @@ dependencies = [
  "log",
  "nterm-config",
  "nterm-term",
+ "unicode-width",
  "wgpu",
  "winit",
 ]

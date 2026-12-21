@@ -1,6 +1,8 @@
 //! Layout, hit testing and painting: terminal grid, title bar with tabs and window
 //! controls, status bar, and the profile menu.
 
+use std::borrow::Cow;
+
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
@@ -8,6 +10,7 @@ use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use nterm_term::Progress;
+use unicode_width::UnicodeWidthChar;
 
 use crate::Instance;
 use crate::atlas::{CellMetrics, GlyphCache, GlyphKey};
@@ -108,7 +111,27 @@ impl Layout {
 
     /// How many cells a line of the side panel has.
     pub fn side_cols(&self) -> usize {
-        ((self.side.w - 2.0 * (14.0 * self.scale).round()).max(0.0) / self.cell_w).round() as usize
+        // Rounded down, as `text` does it.
+        ((self.side.w - 2.0 * (14.0 * self.scale).round()).max(0.0) / self.cell_w).floor() as usize
+    }
+
+    /// The status bar's right segments that show, from the right: `spare` ones go while
+    /// the left side has less than [`LEFT_CELLS`] for what Claude is doing.
+    fn status_right<'a>(&self, status: &'a StatusView) -> Vec<&'a Segment> {
+        let s = self.scale;
+        let gap = (18.0 * s).round();
+        // The margins, the dot and the gap between the sides.
+        let edges = 2.0 * (12.0 * s).round() + (7.0 * s).round() + (8.0 * s).round() + gap;
+        let width = |i: &usize| status.right[*i].width(self) + gap;
+        let mut shown: Vec<usize> = (0..status.right.len()).collect();
+        for spare in &status.spare {
+            let left = self.status.w - edges - shown.iter().map(width).sum::<f32>();
+            if status.badge.is_none() || left >= LEFT_CELLS * self.cell_w {
+                break;
+            }
+            shown.retain(|i| i != spare);
+        }
+        shown.iter().rev().map(|&i| &status.right[i]).collect()
     }
 
     /// The side panel's rows, laid out top to bottom (after `view.scroll` rows), and
@@ -357,6 +380,20 @@ pub enum Segment {
     Meter { label: String, value: f32, text: String },
 }
 
+/// How many cells the left side of the status bar gets, if need be, when it has a badge.
+const LEFT_CELLS: f32 = 40.0;
+
+impl Segment {
+    /// How wide it is in the status bar.
+    fn width(&self, layout: &Layout) -> f32 {
+        let text = |t: &str| cells(t) as f32 * layout.cell_w;
+        match self {
+            Segment::Text { text: t, .. } | Segment::Badge { text: t, .. } => text(t),
+            Segment::Meter { label, text: t, .. } => text(label) + text(t) + (36.0 * layout.scale).round() + 2.0 * (6.0 * layout.scale).round(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct StatusView {
     pub dot: Option<Rgba>,
@@ -365,6 +402,9 @@ pub struct StatusView {
     pub left: String,
     pub progress: Option<Progress>,
     pub right: Vec<Segment>,
+    /// Indexes into `right` of what may go when there's no room for the badge, the
+    /// least useful first.
+    pub spare: Vec<usize>,
 }
 
 /// One Claude Code session in the agents panel.
@@ -737,26 +777,49 @@ pub(crate) fn glyph(out: &mut Vec<Instance>, cache: &mut GlyphCache, x: f32, y: 
     }
 }
 
+/// How many cells a character takes, here and in the grid: two if it's a wide one
+/// (Chinese, Japanese, Korean, most emoji).
+pub fn char_cells(c: char) -> usize {
+    c.width().unwrap_or(1).max(1)
+}
+
+/// How many cells `s` takes.
+pub fn cells(s: &str) -> usize {
+    s.chars().map(char_cells).sum()
+}
+
+/// The start of `s` that fits in `max` cells.
+pub fn fit_cells(s: &str, max: usize) -> &str {
+    let mut used = 0;
+    let end = s.char_indices().find(|(_, c)| {
+        used += char_cells(*c);
+        used > max
+    });
+    &s[..end.map_or(s.len(), |(i, _)| i)]
+}
+
+/// `s` cut to `max` cells, with an ellipsis if there's more.
+pub fn shorten(s: &str, max: usize) -> Cow<'_, str> {
+    if max == 0 || cells(s) <= max {
+        return fit_cells(s, max).into();
+    }
+    format!("{}…", fit_cells(s, max - 1)).into()
+}
+
 /// Monospace text, truncated with an ellipsis to fit `max_w`. Returns the width drawn.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn text(out: &mut Vec<Instance>, cache: &mut GlyphCache, x: f32, y: f32, s: &str, color: Rgba, bold: bool, max_w: f32) -> f32 {
     let cw = cache.metrics.width;
-    let max_chars = (max_w / cw).floor().max(0.0) as usize;
-    let count = s.chars().count();
     let mut cx = x;
-    for (i, c) in s.chars().enumerate() {
-        if i >= max_chars {
-            break;
-        }
-        let c = if count > max_chars && i + 1 == max_chars { '…' } else { c };
+    for c in shorten(s, (max_w / cw).floor().max(0.0) as usize).chars() {
         glyph(out, cache, cx, y, GlyphKey { c, bold, italic: false }, color);
-        cx += cw;
+        cx += char_cells(c) as f32 * cw;
     }
     cx - x
 }
 
 pub(crate) fn text_width(cache: &GlyphCache, s: &str) -> f32 {
-    s.chars().count() as f32 * cache.metrics.width
+    cells(s) as f32 * cache.metrics.width
 }
 
 /// Top y that vertically centers a line of text in `r`.
@@ -1219,7 +1282,7 @@ fn paint_status(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, 
 
     // Right segments, laid out from the right edge.
     let mut x = r.w - (12.0 * s).round();
-    for seg in status.right.iter().rev() {
+    for seg in layout.status_right(status) {
         match seg {
             Segment::Text { text: t, warn: w } => {
                 x -= text_width(cache, t);
@@ -1374,9 +1437,8 @@ fn paint_search(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, 
     } else {
         // Show the end of long queries.
         let n = (query_max / cw) as usize;
-        let skip = search.query.chars().count().saturating_sub(n);
-        let shown: String = search.query.chars().skip(skip).collect();
-        qx += text(&mut layers.overlay_fg, cache, qx, ty, &shown, fg, false, query_max);
+        let shown = search.query.char_indices().map(|(i, _)| &search.query[i..]).find(|end| cells(end) <= n).unwrap_or_default();
+        qx += text(&mut layers.overlay_fg, cache, qx, ty, shown, fg, false, query_max);
     }
     // Blinking caret.
     if (time * 1.6).fract() < 0.6 {
@@ -1428,8 +1490,8 @@ fn paint_search(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, 
         let hay = if smart { row.text.clone() } else { row.text.to_lowercase() };
         let needle = if smart { search.query.to_string() } else { needle.clone() };
         if let Some(byte) = hay.find(&needle).filter(|_| !needle.is_empty()) {
-            let start = hay[..byte].chars().count() as f32;
-            let len = needle.chars().count() as f32;
+            let start = cells(&hay[..byte]) as f32;
+            let len = cells(&needle) as f32;
             let avail = (r.x + r.w - x - pad) / cw;
             if start < avail {
                 let hl = Rect { x: x + start * cw, y: ty, w: (len.min(avail - start)) * cw, h: ch };
@@ -1647,12 +1709,13 @@ fn paint_commands(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette
         }
         x += cw * 1.6;
         let hw = text_width(cache, &item.hint);
-        let max_chars = ((r.x + r.w - pad - hw - x - cw) / cw).floor().max(0.0) as usize;
+        let max = ((r.x + r.w - pad - hw - x - cw) / cw).floor().max(0.0) as usize;
         let base = if selected { fg } else { mix(panel, fg, 0.82) };
-        for (ci, c) in item.label.chars().take(max_chars).enumerate() {
+        for (ci, c) in fit_cells(&item.label, max).chars().enumerate() {
             let hit = item.matched.contains(&ci);
             let color = if hit { palette.accent } else { base };
-            glyph(&mut layers.overlay_fg, cache, x + ci as f32 * cw, ty, GlyphKey { c, bold: hit, italic: false }, color);
+            glyph(&mut layers.overlay_fg, cache, x, ty, GlyphKey { c, bold: hit, italic: false }, color);
+            x += char_cells(c) as f32 * cw;
         }
         text(&mut layers.overlay_fg, cache, r.x + r.w - pad - hw, ty, &item.hint, mix(panel, fg, 0.38), false, hw + 1.0);
     }
@@ -1879,7 +1942,7 @@ fn paint_side_panel(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palet
                     let ty = text_y(rr, ch);
                     let lw = cw * 9.0;
                     text(&mut layers.chrome_fg, cache, rr.x, ty, label, muted, false, lw);
-                    let tw = (t.chars().count() as f32 + 1.0) * cw;
+                    let tw = (cells(t) as f32 + 1.0) * cw;
                     let bar = Rect { x: rr.x + lw, y: (rr.y + rr.h / 2.0 - 3.0 * s).round(), w: (rr.w - lw - tw).max(cw * 4.0), h: (6.0 * s).round() };
                     rrect(&mut layers.chrome_bg, bar, mix(bg, fg, 0.1), bar.h / 2.0);
                     rrect(&mut layers.chrome_fg, Rect { w: (bar.w * value.clamp(0.0, 1.0)).max(bar.h), ..bar }, *color, bar.h / 2.0);
@@ -2042,6 +2105,79 @@ fn paint_toast(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, l
     rrect(&mut layers.overlay_bg, r.inset(-1.0, -1.0), with_alpha(mix(panel, palette.accent, 0.4), alpha), h / 2.0 + 1.0);
     rrect(&mut layers.overlay_bg, r, with_alpha(panel, alpha), h / 2.0);
     text(&mut layers.overlay_fg, cache, r.x + pad, text_y(r, layout.cell_h), msg, with_alpha(fg, alpha), false, r.w - 2.0 * pad);
+}
+
+#[cfg(test)]
+mod chrome_tests {
+    use super::*;
+
+    fn layout(width: f32, scale: f32, cell_w: f32, side_cols: usize) -> Layout {
+        let m = CellMetrics { width: cell_w, height: cell_w * 2.0, baseline: cell_w * 1.5, font_px: cell_w * 1.6 };
+        Layout::new(width, 1040.0, &m, 12.0, true, scale, side_cols)
+    }
+
+    #[test]
+    fn a_side_panel_line_has_the_cells_that_fit() {
+        assert_eq!(layout(1280.0, 1.0, 7.0, 52).side_cols(), 52);
+        // Kept to half the window: 480 - 2 * 21 is 39.8 cells.
+        assert_eq!(layout(960.0, 1.5, 11.0, 52).side_cols(), 39);
+        assert_eq!(layout(960.0, 1.5, 11.0, 0).side_cols(), 0);
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells() {
+        assert_eq!(["abc", "移行", "Жё", "✳ ⎇ ● …", "ｶﾞ", "✨"].map(cells), [3, 4, 2, 7, 2, 2]);
+        assert_eq!([0, 1, 2, 3, 4, 9].map(|n| fit_cells("移a行", n)), ["", "", "移", "移a", "移a", "移a行"]);
+        assert_eq!([0, 1, 4, 5].map(|n| shorten("移a行", n).into_owned()), ["", "…", "移a…", "移a行"]);
+        assert_eq!([3, 4].map(|n| shorten("abcd", n).into_owned()), ["ab…", "abcd"]);
+
+        let mut cache = GlyphCache::new(&["JetBrains Mono".into()], 16.0, 1.2);
+        let cw = cache.metrics.width;
+        let mut drawn = |s: &str, max: f32| {
+            let mut out = Vec::new();
+            let w = text(&mut out, &mut cache, 0.0, 0.0, s, [1.0; 4], false, max * cw);
+            (w / cw, out.last().map_or(0.0, |i| (i.pos[0] / cw).floor()))
+        };
+        // The last glyph starts after the wide ones.
+        assert_eq!(drawn("ЖЖx", 9.0), (3.0, 2.0));
+        assert_eq!(drawn("移行x", 9.0), (5.0, 4.0));
+        assert_eq!(drawn("移行x", 4.0), (3.0, 2.0));
+        assert_eq!(text_width(&cache, "移行x"), 5.0 * cw);
+    }
+
+    /// A bar in the default window, with two sessions that want you or none.
+    #[test]
+    fn the_status_bar_keeps_room_for_what_claude_does() {
+        let text = |t: &str| Segment::Text { text: t.into(), warn: false };
+        let badge = |t: &str| Segment::Badge { text: t.into(), color: [1.0; 4] };
+        let meter = |l: &str, t: &str| Segment::Meter { label: l.into(), value: 0.5, text: t.into() };
+        let mut status = StatusView {
+            badge: Some(("✳ Opus 5.6 · medium · Edit app.rs · 1 agent · $0.42 · 37% ctx".into(), [1.0; 4])),
+            right: vec![
+                badge("⎇ payments feature/retry"), badge("#1234 ✗ 1 failing"), text("12 procs · 1.2G"), meter("CPU", " 23%"), meter("RAM", "13.1G/32.0G"),
+                text("WSL 3.2G"), text("pane 1/2 · 80×40"), badge("week 41%"), badge("2 need you · 1 done"), badge("◐ nterm"),
+            ],
+            spare: vec![5, 2, 6, 4, 3, 7, 0],
+            ..Default::default()
+        };
+        let shown = |status: &StatusView, width: f32| {
+            let l = layout(width, 1.0, 7.0, 0);
+            let names = l.status_right(status).into_iter().map(|s| match s {
+                Segment::Text { text, .. } | Segment::Badge { text, .. } => text.clone(),
+                Segment::Meter { label, .. } => label.clone(),
+            });
+            names.rev().collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&status, 2000.0).len(), 10, "room for all");
+        // The least useful go first, and only as many as it takes.
+        assert_eq!(shown(&status, 1280.0), ["⎇ payments feature/retry", "#1234 ✗ 1 failing", "CPU", "RAM", "week 41%", "2 need you · 1 done", "◐ nterm"]);
+        assert_eq!(shown(&status, 900.0), ["⎇ payments feature/retry", "#1234 ✗ 1 failing", "2 need you · 1 done", "◐ nterm"]);
+        // What isn't spare stays however small it is.
+        assert_eq!(shown(&status, 400.0), ["#1234 ✗ 1 failing", "2 need you · 1 done", "◐ nterm"]);
+        // Without a badge on the left, nothing goes.
+        status.badge = None;
+        assert_eq!(shown(&status, 700.0).len(), 10);
+    }
 }
 
 #[cfg(test)]

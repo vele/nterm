@@ -291,7 +291,8 @@ When Claude runs in a tab:
   still and nterm says "waiting on 2 agents, 1 workflow" until Claude picks up their results.
   Shells and monitors left running are only counted ("idle · 1 shell running").
 - The status bar shows the model, what it's doing (e.g. "Edit src/app.rs"), running
-  subagents, cost and context use.
+  subagents, cost and context use. In a narrow window memory, processes and the like make
+  room for that.
 - Ctrl+Shift+A opens the side panel with every session and its agents; click one to jump to it.
   It shows "Opus 5.6 · medium", with "fast" in fast mode, and a workflow's agents as one
   line ("workflow docs-check: 3 running, 12 done").

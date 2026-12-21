@@ -303,7 +303,7 @@ fn right_badge_at(r: Rect, scale: f32, cell_w: f32, texts: &[String], x: f32, y:
     let mut left = r.x + r.w - (12.0 * scale).round();
     r.contains(x, y).then_some(())?;
     texts.iter().position(|t| {
-        left -= t.chars().count() as f32 * cell_w;
+        left -= nterm_render::cells(t) as f32 * cell_w;
         let hit = x >= left - gap / 2.0;
         left -= gap;
         hit
@@ -4213,10 +4213,15 @@ impl App {
                 status.right.push(Segment::Badge { text, color });
             }
         }
+        // What may go when the bar is short of room (`spare`, below).
+        let branch = (!status.right.is_empty()).then_some(0);
+        let (mut wsl_vm, mut processes, mut meters, mut week_at) = (None, None, None, None);
         if let Some(t) = tree {
+            processes = Some(status.right.len());
             status.right.push(Segment::Text { text: format!("{} {} · {}", t.processes, if t.processes == 1 { "proc" } else { "procs" }, human_bytes(t.mem)), warn: false });
         }
         if snap.mem_total > 0 {
+            meters = Some(status.right.len());
             status.right.push(Segment::Meter {
                 label: "CPU".into(),
                 value: snap.cpu / 100.0,
@@ -4229,16 +4234,21 @@ impl App {
             });
         }
         if let Some(wsl) = snap.wsl_vm_mem {
+            wsl_vm = Some(status.right.len());
             status.right.push(Segment::Text { text: format!("WSL {}", human_bytes(wsl)), warn: false });
         }
         let size = pane.size();
         let panes = if tab.slots.len() > 1 { format!("pane {}/{} · ", tab.focus + 1, tab.slots.len()) } else { String::new() };
+        let size_at = Some(status.right.len());
         status.right.push(Segment::Text { text: format!("{panes}{}×{}", size.cols, size.lines), warn: false });
         if self.config.status_bar.claude_usage
             && let Some(week) = self.plan_usage(state).week().cloned() {
                 let color = if week.percent >= 90.0 { palette.colors[1] } else if week.percent >= 70.0 { palette.colors[3] } else { nterm_render::palette::mix(palette.chrome, palette.foreground, 0.5) };
+                week_at = Some(status.right.len());
                 status.right.push(Segment::Badge { text: format!("week {:.0}%", week.percent), color });
             }
+        // The least useful first. The pull request and what wants you stay.
+        status.spare = [wsl_vm, processes, size_at, meters.map(|cpu| cpu + 1), meters, week_at, branch].into_iter().flatten().collect();
         // Rightmost, so clicks there are easy to find (see `right_badge_at`).
         let (all, here) = Self::attention(state);
         if let Some((text, needs_you)) = crate::claude::attention_badge(&all, here) {

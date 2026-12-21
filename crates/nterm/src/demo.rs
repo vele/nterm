@@ -88,6 +88,7 @@ fn status(palette_green: Rgba, muted: Rgba) -> StatusView {
             Segment::Text { text: "WSL 3.2G".into(), warn: false },
             Segment::Badge { text: "1 needs you".into(), color: rgb(0xe0af68) },
         ],
+        spare: Vec::new(),
     }
 }
 
@@ -211,6 +212,7 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
         left: String::new(),
         progress: None,
         right: vec![Segment::Badge { text: "⎇ api main".into(), color: muted }, Segment::Text { text: format!("{}×{}", l.cols, l.lines), warn: false }],
+        spare: Vec::new(),
     };
     let frame = |term, pane: PaneView<'_, VoidListener>, status| Ui {
         tabs: vec![
@@ -771,6 +773,7 @@ fn render_themes(dir: &Path) -> Result<()> {
                     Segment::Badge { text: "⎇ main".into(), color: muted },
                     Segment::Badge { text: "#42 ✓".into(), color: p.colors[2] },
                 ],
+                spare: Vec::new(),
             },
             menu: None,
             search: None,
