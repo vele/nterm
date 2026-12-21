@@ -6,6 +6,8 @@
 
 use std::time::{Duration, Instant};
 
+use nterm_term::Progress;
+
 /// At most one frame for output in this long, however many pieces it arrives in.
 const OUTPUT_GAP: Duration = Duration::from_millis(16);
 /// The same while you're in another window.
@@ -50,6 +52,12 @@ fn output_wait(focused: bool, since_key: Duration, since_use: Option<Duration>, 
     let in_use = focused || since_use.is_some_and(|t| t < IN_USE);
     let gap = if in_use { OUTPUT_GAP } else { OUTPUT_GAP_UNFOCUSED };
     gap.saturating_sub(since_frame)
+}
+
+/// Whether output in a background tab changes what the window shows. `first` is the first
+/// since you left the tab, which marks it; `drawn` is the progress its bar showed last.
+pub fn background_output_shows(first: bool, drawn: Option<Progress>, progress: Option<Progress>) -> bool {
+    first || drawn != progress
 }
 
 /// What on screen changes by itself.
@@ -386,6 +394,20 @@ mod tests {
         assert!(sim.pace.fire(sim.now));
         sim.draw();
         assert_eq!(sim.frames, [(1000, Cause::Output, 3)]);
+    }
+
+    #[test]
+    fn background_progress_is_drawn_when_it_moves() {
+        let at = |n| Some(Progress::Normal(n));
+        // The first output marks the tab; more of it shows nothing new.
+        assert!(background_output_shows(true, None, None));
+        assert!(!background_output_shows(false, None, None));
+        assert!(!background_output_shows(false, at(41), at(41)));
+        // The bar appears, moves, changes color, goes away.
+        assert!(background_output_shows(false, None, at(0)));
+        assert!(background_output_shows(false, at(41), at(42)));
+        assert!(background_output_shows(false, at(42), Some(Progress::Error(42))));
+        assert!(background_output_shows(false, at(42), None));
     }
 
     /// The timer used to be set again after every event, so events closer together than

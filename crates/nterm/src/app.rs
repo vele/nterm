@@ -28,7 +28,7 @@ use crate::quickselect::{Mode as QuickMode, Pick, QuickSelect};
 use crate::sidepanel::{Do as SideDo, GitPanel, SidePanel, Tab as SideTab};
 use crate::themebuilder::{Focus as TbFocus, Input as TbInput, ThemeBuilder};
 use crate::links::{FileTarget, Link};
-use crate::pace::{Cause, FrameCount, Moving, Pacer, animation_interval};
+use crate::pace::{Cause, FrameCount, Moving, Pacer, animation_interval, background_output_shows};
 use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
 use crate::session::{SavedNode, SavedTab, Session};
@@ -162,6 +162,8 @@ struct Tab {
     zoomed: bool,
     /// Output arrived while in the background.
     activity: bool,
+    /// The progress its bar showed in the last frame.
+    drawn_progress: Option<Progress>,
     /// A name you gave the tab, shown instead of the program's title.
     name: Option<String>,
     /// Typing goes to every pane.
@@ -197,7 +199,7 @@ const MAX_CLOSED: usize = 10;
 impl Tab {
     fn new(slot: Slot) -> Self {
         let tree = Node::Leaf(slot.pane.id);
-        Self { slots: vec![slot], focus: 0, tree, zoomed: false, activity: false, name: None, broadcast: false, color: None }
+        Self { slots: vec![slot], focus: 0, tree, zoomed: false, activity: false, drawn_progress: None, name: None, broadcast: false, color: None }
     }
 
     /// How to bring this tab back.
@@ -874,6 +876,7 @@ impl App {
             tree,
             zoomed: saved.zoomed && n > 1,
             activity: false,
+            drawn_progress: None,
             name: saved.name,
             broadcast: false,
             color: saved.color.and_then(|c| TAB_COLORS.iter().position(|(name, _)| *name == c)),
@@ -1260,10 +1263,10 @@ impl App {
         let slot = &mut tab.slots[si];
         match event {
             TermEvent::Wakeup => {
-                let (claude, news) = {
+                let (claude, news, progress) = {
                     let signals = slot.pane.signals.lock();
                     let news = !signals.notifications.is_empty() || signals.exits.back().is_some_and(|&(n, _)| n > slot.seen_exit);
-                    (!signals.claude.is_empty(), news)
+                    (!signals.claude.is_empty(), news, signals.progress)
                 };
                 if news {
                     self.check_finished(id);
@@ -1275,7 +1278,9 @@ impl App {
                 if first {
                     tab.activity = true;
                 }
-                if claude || is_active || first {
+                // The tab's bar is its focused pane's.
+                let progress = if is_focus { progress } else { tab.drawn_progress };
+                if claude || is_active || background_output_shows(first, tab.drawn_progress, progress) {
                     Self::output_redraw(state);
                 }
             }
@@ -4107,6 +4112,9 @@ impl App {
             .collect();
         let scrollbar_fading = scrollbars.iter().flatten().any(|b| b.alpha > 0.0 && b.alpha < 1.0) || scrolled.is_some_and(|t| t < 1.5);
         let signals: Vec<_> = state.tabs.iter().map(|t| t.pane().signals.lock().progress).collect();
+        for (t, p) in state.tabs.iter_mut().zip(&signals) {
+            t.drawn_progress = *p;
+        }
         let tabs: Vec<TabView> = state
             .tabs
             .iter()
