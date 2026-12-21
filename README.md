@@ -13,6 +13,9 @@ so you can search back through days of output.
   when it needs you; it stands still while a finished turn waits for agents or workflows
   in the background. The status bar shows the model, the current tool, subagents, cost and
   context. Ctrl+Shift+A lists every session in every tab, with its subagents.
+- **One key to whoever needs you.** Ctrl+Shift+J goes to the Claude session that has waited
+  for you longest, then to those that finished while you weren't looking. The status bar
+  counts them ("2 need you · 1 done"), and their tabs are marked until you've been there.
 - **Agents in their own worktrees.** Ctrl+Shift+N asks what Claude should work on, then
   opens a tab running `claude --worktree` on it, on its own branch, so several agents can
   work on one repo without stepping on each other.
@@ -53,9 +56,10 @@ so you can search back through days of output.
 - **Modern keyboard protocol.** Programs that ask get the kitty keyboard protocol, so
   Shift+Enter makes a new line in Claude Code and Ctrl+I is not Tab in neovim.
 - **A side panel for agents, git, CI, runners, agent-32 and secrets.** Ctrl+Shift+A docks a panel listing every Claude
-  Code session: what it's doing, its model and effort level, cost and context, its last
-  prompt, and the agents it started (running ones first, with what each is doing, and its
-  model where that's another one). Under each session a strip shows its last hour, two
+  Code session: its repository, branch and pull request, what it's doing or asking (the
+  question and its options) or last answered, its model and effort level, cost and context,
+  and the agents it started (running ones first, with what each is doing, and its
+  model where that's another one). In each session a strip shows its last hour, two
   minutes a cell: orange while it worked, yellow while it waited for you, low and dim while
   only background agents ran, a low line while idle, so a stalled agent stands out. Your Claude plan usage
   sits on top: the 5-hour window and the week, read with Claude Code's own login, or
@@ -63,7 +67,8 @@ so you can search back through days of output.
   Ctrl+Shift+G switches it to git: branch, ahead/behind, the pull request and its checks,
   changed files (click one for its diff), branches (click to switch), recent commits, and
   buttons for fetch, pull, push, diff, log, commit, stash. Commands run at the pane's
-  prompt, so you see them.
+  prompt, so you see them. While Claude (or anything else) runs in the pane, a changed file
+  opens its diff in a split instead, where any key closes it once git is done.
   The **CI** tab leads with the focused split: its repo, branch, PR, checks and the runs
   on that branch. Below it is GitHub Actions for the repositories open in panes, any in
   `[panels] ci_repos`, and every repository your token sees that was pushed to in the last
@@ -176,6 +181,7 @@ Cmd+Shift+[ / ] switch tabs, zoom and clear. Ctrl stays the terminal's Ctrl.
 | Ctrl+Alt+1…9 | Go to tab N |
 | Ctrl+Shift+F | Search the scrollback; **Tab** switches to all history on disk |
 | Ctrl+Shift+N | New Claude agent, in a git worktree of its own |
+| Ctrl+Shift+J, or click "2 need you" in the status bar | Next Claude session that needs you, else one that finished unseen |
 | Ctrl+Shift+Space | Quick select: type a label to copy that URL, path, hash, IP or number; Shift+label types it |
 | Ctrl+Shift+O | Open a link or file on screen by its label |
 | Ctrl+Shift+M | Copy mode: arrows or hjkl, w/b/e, 0/$, PgUp/PgDn, g/G, [ and ] between prompts; v / V / Ctrl+V select; y or Enter copies |
@@ -274,6 +280,11 @@ When Claude runs in a tab:
 - The tab shows a ✳ that pulses while it works, or a yellow ● when it needs your input. A
   question stays marked until you answer it, whatever Claude's agents do meanwhile, and so
   does an agent's permission prompt after Claude's own turn has ended.
+- A session that finishes while you aren't looking at its pane gets a green ✓ (a red ✕ if an
+  error ended its turn) on its tab and in the Agents tab, until you go there or a new prompt
+  starts. Ctrl+Shift+J, or a click on the count in the status bar, goes to the next session:
+  those that need you first, the longest waiting one leading, then the finished ones,
+  the oldest first. Press it again for the one after that.
 - A message you send while Claude works belongs to the same stretch of work: the tab isn't
   marked finished until Claude has answered that too, also when Esc cuts the first answer short.
 - A turn that ends while subagents or workflows still run isn't finished: the ✳ stands
@@ -284,8 +295,18 @@ When Claude runs in a tab:
 - Ctrl+Shift+A opens the side panel with every session and its agents; click one to jump to it.
   It shows "Opus 5.6 · medium", with "fast" in fast mode, and a workflow's agents as one
   line ("workflow docs-check: 3 running, 12 done").
+- There, a session that asks something shows the question and its numbered options; answer it
+  in its pane. An idle one shows how Claude's last answer starts. Below the title is the
+  repository with its branch, pull request and checks: click it to open the pull request.
+  "same checkout as tab 3" means that two sessions work on the same files, where they can
+  overwrite each other's changes; click it to go to the other. Worktrees don't count.
+- Costs are Claude Code's own estimate at the API's list prices: with a Pro or Max plan it's
+  not what you pay, only a measure of how much a session used. The panel adds them up above
+  the sessions, and says what each took since your last prompt ("+$0.62 since …", or "$4.12
+  (+$0.62)"), work that background agents reported back included.
 - A session that sends nothing for 15 minutes (a long build, or a killed Claude) says "no
-  news for 16m" and stays listed; it's resumed after a restart like any other.
+  news for 16m" and stays listed; it's resumed after a restart like any other. With shell
+  integration a killed Claude is noticed at once: its command ended, so the session has, too.
 - The taskbar can flash when a background session finishes or asks for something while nterm isn't focused: set `flash_taskbar = true` under `[notifications]` (off by default).
 
 **After updating nterm**, the Agents tab may say "Claude hooks are out of date": sessions
@@ -299,6 +320,20 @@ palette) asks for a task, then opens a tab in the current repo running
 `.claude/worktrees/<name>` on a branch of its own, so each agent edits its own checkout.
 The tab is named after the worktree. Leave the task empty to start Claude there and tell
 it yourself.
+
+Agents start in Claude's default permission mode. If the session in the pane you're in runs
+in another one, a second choice starts the agent in the same mode, and says so when that
+skips all permission checks (`--dangerously-skip-permissions`). For arguments that every
+agent should get, list them in the config; none are added unless you do:
+
+```toml
+[claude]
+agent_args = ["--model", "opus", "--add-dir", "/home/me/notes"]
+```
+
+Each one reaches Claude as it is written: nterm quotes it for the tab's shell, so `~` and
+`$HOME` aren't expanded. PowerShell and cmd can't pass a double quote on reliably; there it
+becomes a single one, in the task too.
 
 **Sessions come back.** nterm saves its tabs, splits, directories and tab names every few
 seconds and when the window closes, and reopens them next time. A pane that was running
@@ -332,7 +367,8 @@ does it (your own prompt, oh-my-posh included, still shows).
 `%APPDATA%\nterm\config.toml`, created on first run with every option commented out.
 Changes apply as soon as you save. You can set fonts (Consolas at 9 pt by default, as
 in Hyper; JetBrains Mono is bundled as the fallback; Ctrl+= / Ctrl+- zoom), the
-theme, padding, the status bar, history retention, the cursor (`blink`, `smooth`), the
+theme, padding, the status bar, history retention, arguments for new Claude agents
+(`agent_args` under `[claude]`), the cursor (`blink`, `smooth`), the
 startup animation (`window.intro = false` turns it off), and extra `[[profiles]]`.
 Themes you save in the theme builder go to `themes/<name>.toml` next to `config.toml`;
 `[theme] name = "<name>"` picks one.
