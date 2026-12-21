@@ -25,7 +25,8 @@ const BACKGROUND_EVERY: Duration = Duration::from_secs(60);
 /// How often to list the token's organizations again.
 const ORGS_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How often to look for a login that works, by itself, after GitHub refused the
-/// one there is. A click on refresh looks right away.
+/// one there is: while the panel shows, or once if the login worked until then (each
+/// look starts `gh`, and WSL with it). A click on refresh looks right away.
 const LOGIN_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A gap between samples longer than this (asleep, offline) isn't counted.
 const MAX_GAP: Duration = Duration::from_secs(5 * 60);
@@ -233,7 +234,7 @@ fn poll(state: &Mutex<State>, rx: &Receiver<Wake>, mut poller: Poller, notify: i
         }
         wait = if active { ACTIVE_EVERY } else { BACKGROUND_EVERY };
         set(state, &notify, |s| s.snap.loading = true);
-        let snap = poller.round(clicked, Instant::now(), SystemTime::now());
+        let snap = poller.round(active, clicked, Instant::now(), SystemTime::now());
         set(state, &notify, |s| s.snap = snap);
     }
 }
@@ -269,6 +270,8 @@ struct Poller {
     busy_since: HashMap<String, Option<SystemTime>>,
     /// When it last looked for a login that works.
     login_at: Option<Instant>,
+    /// The login has listed runners since.
+    worked: bool,
     checked: Option<SystemTime>,
 }
 
@@ -288,6 +291,7 @@ impl Poller {
             last: HashMap::new(),
             busy_since: HashMap::new(),
             login_at: None,
+            worked: false,
             checked: None,
         }
     }
@@ -297,6 +301,11 @@ impl Poller {
         !self.orgs.is_empty() && self.orgs.iter().all(|o| self.no_access.contains(o))
     }
 
+    fn looked(&mut self, now: Instant) {
+        self.login_at = Some(now);
+        self.worked = false;
+    }
+
     /// Ask every organization again, also those that said no or had no runners.
     fn start_over(&mut self) {
         self.no_access.clear();
@@ -304,9 +313,11 @@ impl Poller {
         self.orgs_at = None;
     }
 
-    /// Ask GitHub once, and say what to show. `now` and `at` are the same moment.
-    fn round(&mut self, clicked: bool, now: Instant, at: SystemTime) -> Snapshot {
-        let asked = self.ask(clicked, now);
+    /// Ask GitHub once, and say what to show. `active`: the panel shows. `now` and `at`
+    /// are the same moment.
+    fn round(&mut self, active: bool, clicked: bool, now: Instant, at: SystemTime) -> Snapshot {
+        let asked = self.ask(active, clicked, now);
+        self.worked |= !asked.answered.is_empty();
         self.count(&asked.answered, at);
         if asked.error.is_none() && asked.reached {
             self.checked = Some(at);
@@ -322,10 +333,10 @@ impl Poller {
     /// List the runners, looking for another login if this one is refused: the token
     /// may have been replaced since, and on Windows, WSL's gh login may have the access
     /// this one lacks.
-    fn ask(&mut self, clicked: bool, now: Instant) -> Asked {
-        let look = clicked || self.login_at.is_none_or(|t| now.saturating_duration_since(t) >= LOGIN_EVERY);
+    fn ask(&mut self, active: bool, clicked: bool, now: Instant) -> Asked {
+        let look = clicked || self.login_at.is_none_or(|t| (active || self.worked) && now.saturating_duration_since(t) >= LOGIN_EVERY);
         if look && self.all_denied() {
-            self.login_at = Some(now);
+            self.looked(now);
             self.client.forget_token();
             self.start_over();
         } else if clicked {
@@ -341,12 +352,12 @@ impl Poller {
         }
         if asked.rejected {
             // The client looks its token up again after a 401.
-            self.login_at = Some(now);
+            self.looked(now);
             self.start_over();
             asked = self.list(now);
         }
         if self.all_denied() {
-            self.login_at = Some(now);
+            self.looked(now);
             if self.client.use_wsl_token() {
                 log::info!("runners: the GitHub token was refused by every organization; trying WSL's gh login");
                 self.start_over();
@@ -722,6 +733,8 @@ mod tests {
         /// (name, busy). Anything not listed is refused.
         answers: Arc<Mutex<HashMap<(&'static str, &'static str), Answer>>>,
         calls: Arc<Mutex<usize>>,
+        /// How often a token was looked up.
+        lookups: Arc<Mutex<usize>>,
         /// What each `gh` login has, by [`Login`].
         own: Arc<Mutex<&'static str>>,
         wsl: Arc<Mutex<Option<&'static str>>>,
@@ -734,7 +747,7 @@ mod tests {
             use std::io::{BufRead, BufReader, Write};
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let fake = Self { url, answers: Arc::default(), calls: Arc::default(), own: Arc::default(), wsl: Arc::default() };
+            let fake = Self { url, answers: Arc::default(), calls: Arc::default(), lookups: Arc::default(), own: Arc::default(), wsl: Arc::default() };
             let (answers, calls) = (fake.answers.clone(), fake.calls.clone());
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
@@ -764,9 +777,13 @@ mod tests {
 
         fn poller(&self) -> Poller {
             let (own, wsl) = (self.own.clone(), self.wsl.clone());
-            let find = move |login| match login {
-                Login::Own => Some(own.lock().unwrap().to_string()).filter(|t| !t.is_empty()),
-                Login::Wsl => wsl.lock().unwrap().map(str::to_string),
+            let lookups = self.lookups.clone();
+            let find = move |login| {
+                *lookups.lock().unwrap() += 1;
+                match login {
+                    Login::Own => Some(own.lock().unwrap().to_string()).filter(|t| !t.is_empty()),
+                    Login::Wsl => wsl.lock().unwrap().map(str::to_string),
+                }
             };
             Poller::new(GitHubClient::with(&self.url, Box::new(find)), None, Box::new(|| ("2026-12-21".into(), UNIX_EPOCH)))
         }
@@ -775,13 +792,15 @@ mod tests {
     /// A poller and a clock to poll it by.
     struct Clock {
         poller: Poller,
+        /// The panel shows.
+        active: bool,
         start: Instant,
         secs: u64,
     }
 
     impl Clock {
         fn new(fake: &FakeGitHub) -> Self {
-            Self { poller: fake.poller(), start: Instant::now(), secs: 0 }
+            Self { poller: fake.poller(), active: true, start: Instant::now(), secs: 0 }
         }
 
         fn at(&self) -> SystemTime {
@@ -791,7 +810,7 @@ mod tests {
         fn after(&mut self, secs: u64, clicked: bool) -> Snapshot {
             self.secs += secs;
             let now = self.start + Duration::from_secs(self.secs);
-            self.poller.round(clicked, now, self.at())
+            self.poller.round(self.active, clicked, now, self.at())
         }
     }
 
@@ -836,6 +855,43 @@ mod tests {
         fake.answer("wider", "acme", 200, &[("run1-01", true)]);
         assert_eq!(names(&c.after(10, false)), ["run1-01"]);
         assert_eq!(names(&c.after(10, true)), ["run1-01", "run2-01"]);
+    }
+
+    #[test]
+    fn looks_for_a_login_only_while_the_panel_shows() {
+        let fake = FakeGitHub::new();
+        *fake.own.lock().unwrap() = "narrow";
+        fake.answer("wide", "acme", 200, &[("run1-01", true)]);
+        let lookups = || *fake.lookups.lock().unwrap();
+        let mut c = Clock::new(&fake);
+        c.active = false;
+        // Eight hours closed: this system's login and WSL's, once each.
+        for _ in 0..8 * 60 {
+            assert!(c.after(60, false).error.is_some());
+        }
+        assert_eq!(lookups(), 2);
+        // Opening the panel finds the repaired login at once.
+        *fake.own.lock().unwrap() = "wide";
+        c.active = true;
+        assert_eq!(names(&c.after(1, false)), ["run1-01"]);
+        // Closed again, the login that worked is replaced: that's worth one look.
+        c.active = false;
+        fake.answer("wide", "acme", 403, &[]);
+        fake.answer("wider", "acme", 200, &[("run1-01", true)]);
+        *fake.own.lock().unwrap() = "wider";
+        c.after(60, false);
+        for _ in 0..5 {
+            c.after(60, false);
+        }
+        assert_eq!(names(&c.after(60, false)), ["run1-01"]);
+        *fake.own.lock().unwrap() = "narrow";
+        fake.answer("wider", "acme", 403, &[]);
+        c.after(600, false);
+        let before = lookups();
+        for _ in 0..60 {
+            assert!(names(&c.after(60, false)).is_empty());
+        }
+        assert!(lookups() - before <= 2, "{} more", lookups() - before);
     }
 
     #[test]
