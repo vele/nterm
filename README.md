@@ -301,6 +301,7 @@ When Claude runs in a tab:
   repository with its branch, pull request and checks: click it to open the pull request.
   "same checkout as tab 3" means that two sessions work on the same files, where they can
   overwrite each other's changes; click it to go to the other. Worktrees don't count.
+  A worktree that Claude made is listed under its repository's name.
 - Costs are Claude Code's own estimate at the API's list prices: with a Pro or Max plan it's
   not what you pay, only a measure of how much a session used. The panel adds them up above
   the sessions, and says what each took since your last prompt ("+$0.62 since …", or "$4.12

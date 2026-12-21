@@ -448,13 +448,16 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
             github_error: None,
         })
     };
+    // Started with Ctrl+Shift+N, in a worktree.
+    let agent = repo("web", "worktree-follow-the-system-dark-mode", Some((12, 9, 0)))
+        .map(|web| nterm_git::RepoStatus { root: "/home/you/src/web/.claude/worktrees/follow-the-system-dark-mode".into(), name: "follow-the-system-dark-mode".into(), ..web });
     fn row<'a>(tab: usize, title: &str, session: &'a ClaudeSession, repo: Option<nterm_git::RepoStatus>) -> crate::sidepanel::AgentRow<'a> {
         crate::sidepanel::AgentRow { pane: tab as u64, place: (tab, None), tab: title.into(), session, unread: false, repo }
     }
     let rows = vec![
         row(1, "~/src/nterm", &a, repo("nterm", "side-panel", Some((48, 5, 1)))),
         row(2, "~/src/api", &b, repo("api", "users-table", None)),
-        crate::sidepanel::AgentRow { unread: true, ..row(3, "~/src/web", &d, repo("web", "dark-mode", Some((12, 9, 0)))) },
+        crate::sidepanel::AgentRow { unread: true, ..row(3, "follow-the-system-dark-mode", &d, agent) },
         row(4, "~/src/nterm", &e, repo("nterm", "side-panel", Some((48, 5, 1)))),
         row(5, "~/src/docs", &c, repo("docs", "main", None)),
     ];
@@ -470,7 +473,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     let content = crate::sidepanel::agents(&p, &usage, &rows, &[], 52, now);
     let pane = PaneView { term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() };
     let side = |items, active| nterm_render::SidePanelView { tabs: crate::sidepanel::Tab::labels(), active, items, ..Default::default() };
-    let agent_tabs = [("~/src/nterm", ClaudeMark::Working), ("~/src/api", ClaudeMark::NeedsInput), ("~/src/web", ClaudeMark::Done), ("~/src/nterm", ClaudeMark::Idle), ("~/src/docs", ClaudeMark::Background)]
+    let agent_tabs = [("~/src/nterm", ClaudeMark::Working), ("~/src/api", ClaudeMark::NeedsInput), ("follow-the-system-dark-mode", ClaudeMark::Done), ("~/src/nterm", ClaudeMark::Idle), ("~/src/docs", ClaudeMark::Background)]
         .map(|(title, mark)| TabView { title, claude: Some(mark), dot: rgb(WSL), progress: None, exited: false, activity: false, color: None })
         .into();
     let mut ui = Ui {

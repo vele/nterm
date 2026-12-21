@@ -12,7 +12,7 @@ use nterm_git::GitHubRepo;
 use nterm_git::actions::{RunState, Snapshot as Actions};
 use nterm_git::cli::{Change, Snapshot};
 use nterm_render::palette::{Palette, mix};
-use nterm_render::{CLAUDE_COLOR, Rgba, SideHit, SideItem};
+use nterm_render::{CLAUDE_COLOR, Rgba, SideHit, SideItem, cells, fit_cells, shorten};
 
 use crate::claude::{HookPlace, ago};
 use crate::usage::{Usage, resets};
@@ -235,14 +235,7 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[Hoo
         }
         c.line(0, head, go());
         if let Some(repo) = row.repo.as_ref().filter(|r| !only_repeats(r, &[&title, &row.tab])) {
-            let mut spans = Vec::new();
-            for (text, color) in crate::app::git_badges(repo, p) {
-                let color = if spans.is_empty() { muted } else { color };
-                // The branch sign is wider than its cell.
-                let text = if spans.is_empty() { text.replacen("⎇ ", "⎇  ", 1) } else { format!("  {text}") };
-                spans.push(s(text, color));
-            }
-            c.line(2, spans, repo.pr.as_ref().map(|pr| Do::OpenUrl(pr.url.clone())).or_else(go));
+            c.line(2, repo_line(repo, p, cols.saturating_sub(2)), repo.pr.as_ref().map(|pr| Do::OpenUrl(pr.url.clone())).or_else(go));
         }
         if let Some((other, place)) = shared {
             c.line(2, vec![s(format!("same checkout as {place}"), muted)], Some(Do::FocusPane(other)));
@@ -390,29 +383,51 @@ fn question_lines(questions: &[Question], width: usize) -> Vec<(String, bool)> {
     out
 }
 
-/// `text` over at most `max` lines of `width` characters, broken between words
+/// A session's repository: its name, the branch, the pull request and its checks in
+/// `width` cells. The last two get their room first: a click opens the pull request,
+/// and a failing check mustn't be what is cut.
+fn repo_line(repo: &nterm_git::RepoStatus, p: &Palette, width: usize) -> Vec<(String, Rgba, bool)> {
+    let news: Vec<_> = crate::app::git_badges(repo, p).into_iter().skip(1).map(|(text, color)| s(format!("  {text}"), color)).collect();
+    // The branch sign is wider than its cell.
+    let sign = "⎇  ";
+    let room = width.saturating_sub(cells(sign) + news.iter().map(|(t, ..)| cells(t)).sum::<usize>());
+    let branch = format!("{} {}", repo_name(repo), repo.head.label());
+    let mut line = vec![s(format!("{sign}{}", shorten(&branch, room.max(1))), mix(p.chrome, p.foreground, 0.5))];
+    line.extend(news);
+    line
+}
+
+/// The repository's name. In a worktree that Claude Code made, in
+/// `<repository>/.claude/worktrees/<name>`, the folder only says what the branch does.
+fn repo_name(repo: &nterm_git::RepoStatus) -> String {
+    let mut up = repo.root.iter().rev().skip(1);
+    match (up.next(), up.next(), up.next()) {
+        (Some(w), Some(c), Some(name)) if w == "worktrees" && c == ".claude" => name.to_string_lossy().into_owned(),
+        _ => repo.name.clone(),
+    }
+}
+
+/// `text` over at most `max` lines of `width` cells, broken between words
 /// where possible; "…" ends the last line if there's more.
 fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
     let width = width.max(2);
     let mut lines: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
-        let mut word: Vec<char> = word.chars().collect();
-        if let Some(line) = lines.last_mut().filter(|l| l.chars().count() + 1 + word.len() <= width) {
+    for mut word in text.split_whitespace() {
+        if let Some(line) = lines.last_mut().filter(|l| cells(l) + 1 + cells(word) <= width) {
             line.push(' ');
-            line.extend(word);
+            line.push_str(word);
             continue;
         }
-        while word.len() > width {
-            lines.push(word.drain(..width).collect());
-        }
-        if !word.is_empty() {
-            lines.push(word.into_iter().collect());
+        while !word.is_empty() {
+            let (line, rest) = word.split_at(fit_cells(word, width).len());
+            lines.push(line.to_string());
+            word = rest;
         }
     }
     if lines.len() > max {
         lines.truncate(max);
         if let Some(last) = lines.last_mut() {
-            *last = last.chars().take(width - 1).chain(['…']).collect();
+            *last = format!("{}…", fit_cells(last, width - 1));
         }
     }
     lines
@@ -430,7 +445,7 @@ fn only_repeats(repo: &nterm_git::RepoStatus, titles: &[&str]) -> bool {
         })
     };
     let quiet = repo.pr.is_none() && repo.checks.is_none_or(|c| c.state == nterm_git::CheckState::None);
-    quiet && named(&repo.name) && (matches!(repo.head.label(), "main" | "master") || named(repo.head.label()))
+    quiet && named(&repo_name(repo)) && (matches!(repo.head.label(), "main" | "master") || named(repo.head.label()))
 }
 
 /// For each session, another live one in the same checkout, where the two can
@@ -1487,6 +1502,9 @@ mod tests {
         assert_eq!(wrap("one two three four", 9, 2), ["one two", "three…"]);
         assert_eq!(wrap("eleven chars", 6, 2), ["eleven", "chars"]);
         assert_eq!(wrap("abcdefgh", 3, 2), ["abc", "de…"]);
+        // Chinese, Japanese and Korean characters take two cells.
+        assert_eq!(wrap("移行はオンラインで実行しますか", 9, 3), ["移行はオ", "ンライン", "で実行し…"]);
+        assert_eq!(wrap("OLD か NEW", 6, 3), ["OLD か", "NEW"]);
         assert!(wrap(" ", 9, 3).is_empty());
         let option = |i: usize| nterm_claude::protocol::QuestionOption { label: format!("option {i}") };
         let q = Question { question: Some("Which?".into()), multi_select: true, options: (0..7).map(option).collect(), ..Default::default() };
@@ -1551,6 +1569,29 @@ mod tests {
         let shown = with(repo("/a", "fix", Some(12)));
         assert_eq!(click("  ⎇  nterm fix  #12 ✓", &shown), Some(Do::OpenUrl("https://pr/12".into())));
         assert_eq!(click("  ⎇  nterm fix", &with(repo("/a", "fix", None))), Some(Do::FocusPane(1)));
+    }
+
+    /// What agents started with Ctrl+Shift+N get: a worktree and a branch with a long name.
+    #[test]
+    fn the_pull_request_always_fits() {
+        let p = Palette::from_theme(&nterm_config::ThemeConfig::default().resolve());
+        let line = |repo: &nterm_git::RepoStatus, width| repo_line(repo, &p, width).iter().map(|(t, ..)| t.as_str()).collect::<String>();
+        let name = crate::claude::worktree_name("Fix the login redirect in the new Safari");
+        let mut agent = repo(&format!("/src/nterm/.claude/worktrees/{name}"), &format!("worktree-{name}"), Some(12));
+        agent.name = name;
+        assert_eq!(line(&agent, 50), "⎇  nterm worktree-fix-the-login-redirect-in  #12 ✓");
+        assert_eq!(line(&agent, 40), "⎇  nterm worktree-fix-the-login-…  #12 ✓");
+        agent.checks = Some(nterm_git::Checks::from_counts(3, 1, 0));
+        for width in [24, 30, 50, 80] {
+            let line = line(&agent, width);
+            assert!(line.ends_with("  #12 ✗ 1 failing") && cells(&line) <= width, "{line}");
+        }
+        let long = nterm_git::RepoStatus { name: "payments-gateway-service".into(), ..repo("/a", "feature/PAY-1234-retry-webhooks-with-backoff", Some(1234)) };
+        assert_eq!(line(&long, 50), "⎇  payments-gateway-service feature/PAY-…  #1234 ✓");
+        // As the panel shows it.
+        let x = ClaudeSession::new(NOW);
+        let shown = show(&[AgentRow { repo: Some(agent), ..row(&x) }], NOW).0;
+        assert!(shown.iter().any(|t| t.ends_with("…  #12 ✗ 1 failing") && cells(t) <= 52), "{shown:#?}");
     }
 
     #[test]
