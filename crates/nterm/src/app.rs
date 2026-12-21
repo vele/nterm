@@ -28,6 +28,7 @@ use crate::quickselect::{Mode as QuickMode, Pick, QuickSelect};
 use crate::sidepanel::{Do as SideDo, GitPanel, SidePanel, Tab as SideTab};
 use crate::themebuilder::{Focus as TbFocus, Input as TbInput, ThemeBuilder};
 use crate::links::{FileTarget, Link};
+use crate::pace::{Cause, FrameCount, Moving, Pacer, animation_interval};
 use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
 use crate::session::{SavedNode, SavedTab, Session};
@@ -455,11 +456,12 @@ struct WindowState {
     toast: Option<(String, Instant)>,
     /// Where the cursor is drawn while it glides, in (column, line) cells.
     cursor_anim: Option<(f32, f32)>,
-    last_frame: Instant,
     /// Blinking restarts from here (on key presses) and stops a while after.
     blink_epoch: Instant,
-    /// Something is animating; redraw again after this long.
-    next_frame: Option<Duration>,
+    /// When to draw next.
+    pace: Pacer,
+    /// Frames drawn and what for, for the log.
+    frames: FrameCount,
     /// Frames in a row Windows wouldn't show, to back off retrying.
     skipped_frames: u32,
     focused: bool,
@@ -1233,6 +1235,13 @@ impl App {
         }
     }
 
+    /// Draw what a program printed: now, or with whatever else arrives in the next moment.
+    fn output_redraw(state: &mut WindowState) {
+        if state.pace.output(Instant::now(), state.focused, state.blink_epoch) {
+            state.window.request_redraw();
+        }
+    }
+
     fn handle_term_event(&mut self, event_loop: &ActiveEventLoop, id: PaneId, event: TermEvent) {
         let Some(state) = self.state.as_mut() else { return };
         let Some((index, si)) = state.tabs.iter().enumerate().find_map(|(i, t)| t.index_of(id).map(|s| (i, s))) else { return };
@@ -1242,24 +1251,23 @@ impl App {
         let slot = &mut tab.slots[si];
         match event {
             TermEvent::Wakeup => {
-                let news = {
+                let (claude, news) = {
                     let signals = slot.pane.signals.lock();
-                    if !signals.claude.is_empty() {
-                        state.window.request_redraw();
-                    }
-                    !signals.notifications.is_empty() || signals.exits.back().is_some_and(|&(n, _)| n > slot.seen_exit)
+                    let news = !signals.notifications.is_empty() || signals.exits.back().is_some_and(|&(n, _)| n > slot.seen_exit);
+                    (!signals.claude.is_empty(), news)
                 };
                 if news {
                     self.check_finished(id);
                     let Some(state) = self.state.as_mut() else { return };
-                    state.window.request_redraw();
+                    Self::output_redraw(state);
                     return;
                 }
-                if is_active {
-                    state.window.request_redraw();
-                } else if !tab.activity {
+                let first = !is_active && !tab.activity;
+                if first {
                     tab.activity = true;
-                    state.window.request_redraw();
+                }
+                if claude || is_active || first {
+                    Self::output_redraw(state);
                 }
             }
             TermEvent::Title(title) => {
@@ -1267,11 +1275,11 @@ impl App {
                 if is_active && is_focus && tab.name.is_none() {
                     state.window.set_title(&format!("{} — nterm", slot.pane.display_title()));
                 }
-                state.window.request_redraw();
+                Self::output_redraw(state);
             }
             TermEvent::ResetTitle => {
                 slot.pane.title = None;
-                state.window.request_redraw();
+                Self::output_redraw(state);
             }
             TermEvent::PtyWrite(text) => slot.pane.write(text.into_bytes()),
             TermEvent::ClipboardStore(_, text) => {
@@ -4024,10 +4032,11 @@ impl App {
         self.monitor.set_paused(minimized);
         if minimized {
             if let Some(state) = self.state.as_mut() {
-                state.next_frame = None;
+                state.pace.rest();
             }
             return;
         }
+        let started = Instant::now();
         let status = match self.state.as_ref() {
             Some(state) => self.status_view(state),
             None => return,
@@ -4117,9 +4126,8 @@ impl App {
         });
         let claude_working = state.tabs.iter().flat_map(|t| &t.slots).any(|s| s.claude.as_ref().and_then(crate::claude::mark) == Some(ClaudeMark::Working));
 
-        let frame_now = Instant::now();
-        let dt = (frame_now - state.last_frame).as_secs_f32().min(0.1);
-        state.last_frame = frame_now;
+        let (cause, since_frame) = state.pace.begin(started);
+        let dt = since_frame.as_secs_f32().min(0.1);
         let intro = state.intro.map(|t| t.elapsed().as_secs_f32()).filter(|&t| t < INTRO_SECONDS);
         if intro.is_none() {
             state.intro = None;
@@ -4263,22 +4271,20 @@ impl App {
         drop(ui);
         drop(guards);
 
-        // Animations redraw on a timer rather than every vsync: smooth ones at ~60 fps,
-        // the rest (caret, spinners, pulsing Claude marks, blinking) slower.
+        // Animations redraw on a timer rather than every vsync, each as often as it needs.
         let flashing = state.bell.is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(220));
         if !flashing {
             state.bell = None;
         }
-        state.next_frame = if intro.is_some() || gliding || toast.is_some() || scrollbar_fading || flashing {
-            Some(Duration::from_millis(16))
-        } else if blinking || state.search.is_some() || state.commands.is_some() || state.theme_builder.as_ref().is_some_and(|t| t.input.is_some()) {
-            Some(Duration::from_millis(33))
-        } else if claude_working || signals.iter().any(|p| matches!(p, Some(Progress::Indeterminate))) {
-            // Smooth while you're in the window, gentler on the CPU while you aren't.
-            Some(Duration::from_millis(if state.focused { 40 } else { 100 }))
-        } else {
-            None
+        let moving = Moving {
+            smooth: intro.is_some() || gliding || toast.is_some() || scrollbar_fading || flashing,
+            caret: blinking || state.search.is_some() || state.commands.is_some() || state.theme_builder.as_ref().is_some_and(|t| t.input.is_some()),
+            sweeping: signals.iter().any(|p| matches!(p, Some(Progress::Indeterminate))),
+            working: claude_working,
+            ages: state.side.is_some() || state.agents.is_some(),
         };
+        let now = Instant::now();
+        state.pace.schedule(now + animation_interval(state.focused, moving), Cause::Animation);
         // A skipped frame would leave stale (or black) pixels: try again soon, backing
         // off to once a second while Windows keeps refusing (e.g. a locked screen).
         if presented {
@@ -4286,13 +4292,13 @@ impl App {
         } else {
             let retry = Duration::from_millis(100 << state.skipped_frames.min(3)).min(Duration::from_secs(1));
             state.skipped_frames = state.skipped_frames.saturating_add(1);
-            state.next_frame = Some(state.next_frame.map_or(retry, |n| n.min(retry)));
+            state.pace.schedule(now + retry, Cause::Other);
         }
         // Come back when the link preview is due.
         if let Some(wait) = tip_wait.filter(|w| !w.is_zero()) {
-            let wait = wait + Duration::from_millis(5);
-            state.next_frame = Some(state.next_frame.map_or(wait, |n| n.min(wait)));
+            state.pace.schedule(now + wait + Duration::from_millis(5), Cause::Input);
         }
+        state.frames.add(cause, now - started);
     }
 }
 
@@ -4726,9 +4732,9 @@ impl ApplicationHandler<UserEvent> for App {
             intro: self.config.window.intro.then(Instant::now),
             toast: None,
             cursor_anim: None,
-            last_frame: Instant::now(),
             blink_epoch: Instant::now(),
-            next_frame: None,
+            pace: Pacer::new(Instant::now()),
+            frames: FrameCount::new(Instant::now()),
             skipped_frames: 0,
             focused: true,
             clipboard: arboard::Clipboard::new().ok(),
@@ -4761,11 +4767,15 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Term(id, ev) => self.handle_term_event(event_loop, id, ev),
             UserEvent::Sysmon | UserEvent::Git => {
-                if let Some(s) = self.state.as_ref() {
+                if let Some(s) = self.state.as_mut() {
+                    s.pace.ask(if matches!(event, UserEvent::Sysmon) { Cause::Monitor } else { Cause::Panels });
                     s.window.request_redraw();
                 }
             }
             UserEvent::ConfigTick => {
+                if let Some(line) = self.state.as_mut().and_then(|s| s.frames.report(Instant::now())) {
+                    log::info!("{line}");
+                }
                 self.reload_config();
                 self.send_pending();
                 self.session_tick += 1;
@@ -4789,6 +4799,10 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        use WindowEvent::{CursorMoved, KeyboardInput, ModifiersChanged, MouseInput, MouseWheel};
+        if let (Some(state), KeyboardInput { .. } | ModifiersChanged(_) | WindowEvent::Ime(_) | CursorMoved { .. } | MouseInput { .. } | MouseWheel { .. }) = (self.state.as_mut(), &event) {
+            state.pace.input();
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.save_session(false);
@@ -4835,10 +4849,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => self.handle_key(event_loop, event),
             WindowEvent::Ime(Ime::Commit(text)) => {
-                if let Some(state) = self.state.as_ref()
-                    && let Some(tab) = state.tabs.get(state.active) {
+                if let Some(state) = self.state.as_mut() {
+                    // Typing as much as a key press is, so its echo is drawn as soon.
+                    state.blink_epoch = Instant::now();
+                    if let Some(tab) = state.tabs.get(state.active) {
                         tab.write_input(text.into_bytes());
                     }
+                }
             }
             WindowEvent::CursorMoved { position, .. } => self.handle_mouse_move(position),
             WindowEvent::CursorLeft { .. } => {
@@ -4857,16 +4874,17 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
-        if let StartCause::ResumeTimeReached { .. } = cause
-            && let Some(state) = self.state.as_ref() {
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {
+        // Whatever woke us, the timer may have run out meanwhile.
+        if let Some(state) = self.state.as_mut()
+            && state.pace.fire(Instant::now()) {
                 state.window.request_redraw();
             }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        match self.state.as_ref().and_then(|s| s.next_frame) {
-            Some(d) => event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + d)),
+        match self.state.as_ref().and_then(|s| s.pace.deadline()) {
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }

@@ -7,6 +7,7 @@ mod claude;
 mod commands;
 mod demo;
 mod links;
+mod pace;
 mod panes;
 mod input;
 mod search;
