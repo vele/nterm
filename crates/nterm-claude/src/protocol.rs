@@ -11,8 +11,9 @@
 //! The JSON is the hook's stdin JSON, trimmed by the script to the fields nterm
 //! needs (see `scripts/nterm-hook.sh`), plus two optional objects the script
 //! adds: `statusline` (a snapshot from nterm's status line command: model,
-//! cost, context use) and `usage` (the last token usage from the transcript),
-//! and `wsl_distro` (`$WSL_DISTRO_NAME`).
+//! effort, cost, context use, plan limits) and `usage` (the last token usage
+//! from the transcript), and `wsl_distro` (`$WSL_DISTRO_NAME`) and
+//! `hook_version` ([`crate::install::HOOK_VERSION`] of the hook that sent it).
 //!
 //! Decoding is lenient: unknown events, unknown fields and fields of an
 //! unexpected type are skipped rather than failing the whole message.
@@ -21,7 +22,7 @@ use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::transcript::TranscriptUsage;
@@ -81,6 +82,9 @@ impl std::error::Error for DecodeError {
 /// One decoded hook message: the event plus the fields every event carries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HookMessage {
+    /// The version of the hook that sent this; hooks from before versions were
+    /// sent count as 1.
+    pub hook_version: u32,
     /// The event and its event-specific fields.
     pub event: HookEvent,
     /// Claude Code's session id.
@@ -95,6 +99,11 @@ pub struct HookMessage {
     pub agent_id: Option<String>,
     /// The subagent's type, such as `Explore`, or the `--agent` name.
     pub agent_type: Option<String>,
+    /// The model the event ran on; inside a subagent, that subagent's.
+    pub model: Option<String>,
+    /// The effort level in force (`low` to `max`); inside a subagent, that
+    /// subagent's. Only events of a running turn have it.
+    pub effort: Option<String>,
     /// `$WSL_DISTRO_NAME` where the hook ran, if inside WSL.
     pub wsl_distro: Option<String>,
     /// The latest status line snapshot, when nterm's status line is installed.
@@ -142,14 +151,36 @@ pub enum HookEvent {
     /// and [`HookMessage::agent_type`].
     SubagentStart,
     /// A subagent finished; id and type as for [`HookEvent::SubagentStart`].
-    SubagentStop,
-    /// The main agent finished its turn.
-    Stop {
-        /// Work still in flight (background shells, subagents, ...), if reported.
+    SubagentStop {
+        /// The whole session's work in flight, as for [`HookEvent::Stop`].
         background_tasks: Option<Vec<BackgroundTask>>,
     },
+    /// The main agent finished its turn.
+    Stop {
+        /// Work still in flight (background shells, subagents, ...). `None`
+        /// means it wasn't reported, not that there is none.
+        background_tasks: Option<Vec<BackgroundTask>>,
+        /// Wakeups the session has scheduled, if reported.
+        session_crons: Option<Vec<SessionCron>>,
+        /// The start of Claude's final message.
+        last_message: Option<String>,
+    },
     /// The turn ended because of an API error (`rate_limit`, `server_error`, ...).
-    StopFailure { error: Option<String> },
+    StopFailure {
+        error: Option<String>,
+        details: Option<String>,
+        /// The error as the conversation shows it.
+        message: Option<String>,
+    },
+    /// The turn was interrupted; no Stop follows.
+    Interrupt {
+        /// `user`, `session` (another Claude session) or `system`.
+        source: Option<String>,
+        /// `stop`, `permission_denied`, `rewind` or `other`.
+        reason: Option<String>,
+        /// `terminal` or `client`.
+        via: Option<String>,
+    },
     /// Compaction is about to run (`trigger`: manual or auto).
     PreCompact { trigger: Option<String> },
     /// Compaction finished.
@@ -181,9 +212,10 @@ impl HookEvent {
             Self::PostToolUseFailure { .. } => "PostToolUseFailure",
             Self::Notification { .. } => "Notification",
             Self::SubagentStart => "SubagentStart",
-            Self::SubagentStop => "SubagentStop",
+            Self::SubagentStop { .. } => "SubagentStop",
             Self::Stop { .. } => "Stop",
             Self::StopFailure { .. } => "StopFailure",
+            Self::Interrupt { .. } => "Interrupt",
             Self::PreCompact { .. } => "PreCompact",
             Self::PostCompact { .. } => "PostCompact",
             Self::PostModelSwitch { .. } => "PostModelSwitch",
@@ -215,6 +247,35 @@ impl ToolCall {
     pub fn is_agent(&self) -> bool {
         matches!(self.tool_name.as_str(), "Agent" | "Task")
     }
+
+    /// What `AskUserQuestion` asks, as far as the hook could forward it: the
+    /// options, then the later questions, are left out when they don't fit.
+    pub fn questions(&self) -> Vec<Question> {
+        let questions = self.tool_input.get("questions").and_then(Value::as_array);
+        questions.into_iter().flatten().filter_map(|q| Question::deserialize(q).ok()).collect()
+    }
+}
+
+/// One question of an `AskUserQuestion` call.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct Question {
+    #[serde(deserialize_with = "lenient")]
+    pub question: Option<String>,
+    /// A label of a word or two.
+    #[serde(deserialize_with = "lenient")]
+    pub header: Option<String>,
+    #[serde(rename = "multiSelect", deserialize_with = "lenient")]
+    pub multi_select: bool,
+    #[serde(deserialize_with = "lenient")]
+    pub options: Vec<QuestionOption>,
+}
+
+/// One answer a [`Question`] offers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct QuestionOption {
+    pub label: String,
 }
 
 /// The parts of a PostToolUse `tool_response` nterm reads.
@@ -237,6 +298,19 @@ pub struct BackgroundTask {
     pub status: Option<String>,
     pub description: Option<String>,
     pub agent_type: Option<String>,
+    /// For `workflow`: the workflow's name.
+    pub name: Option<String>,
+}
+
+/// One entry of Stop's `session_crons`: a prompt the session will send itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct SessionCron {
+    pub id: Option<String>,
+    /// A cron expression, such as `0 9 * * 1-5`.
+    pub schedule: Option<String>,
+    /// `false` for a wakeup that fires once.
+    pub recurring: Option<bool>,
 }
 
 /// The status line JSON fields nterm uses. Deserializes from the full status
@@ -250,6 +324,56 @@ pub struct StatusLine {
     pub model: Option<ModelInfo>,
     pub cost: Option<Cost>,
     pub context_window: Option<ContextWindow>,
+    /// The session's effort level; absent when the model has none.
+    #[serde(deserialize_with = "lenient")]
+    pub effort: Option<Effort>,
+    #[serde(deserialize_with = "lenient")]
+    pub fast_mode: Option<bool>,
+    /// The claude.ai plan's limits, as of the session's last response.
+    #[serde(deserialize_with = "lenient")]
+    pub rate_limits: Option<RateLimits>,
+    #[serde(deserialize_with = "lenient")]
+    pub prompt_cache: Option<PromptCache>,
+    /// When nterm's status line saved this, in Unix seconds.
+    #[serde(deserialize_with = "lenient")]
+    pub saved_at: Option<u64>,
+}
+
+/// `effort` in the status line JSON and in hook events.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct Effort {
+    /// `low`, `medium`, `high`, `xhigh` or `max`.
+    pub level: Option<String>,
+}
+
+/// `rate_limits` in the status line JSON. Claude Code drops a window once it
+/// has reset.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct RateLimits {
+    pub five_hour: Option<RateWindow>,
+    pub seven_day: Option<RateWindow>,
+}
+
+/// One window of [`RateLimits`].
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct RateWindow {
+    /// 0 to 100.
+    pub used_percentage: Option<f64>,
+    /// In Unix seconds.
+    pub resets_at: Option<f64>,
+}
+
+/// `prompt_cache` in the status line JSON: the main conversation's cache.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct PromptCache {
+    /// When the cached conversation goes cold, in Unix seconds.
+    pub expires_at: Option<f64>,
+    /// Tokens the next request writes again once it has.
+    pub recache_tokens_if_cold: Option<u64>,
 }
 
 /// `model` in the status line JSON.
@@ -341,6 +465,13 @@ fn typed<T: for<'de> Deserialize<'de>>(map: &Map<String, Value>, key: &str) -> O
     T::deserialize(value).ok()
 }
 
+/// A field that is left at its default when it has an unexpected type, so that
+/// one odd field doesn't lose the rest of the object.
+fn lenient<'de, D: Deserializer<'de>, T: for<'a> Deserialize<'a> + Default>(d: D) -> Result<T, D::Error> {
+    let value = Value::deserialize(d)?;
+    Ok(T::deserialize(value).unwrap_or_default())
+}
+
 fn tool_call(map: &Map<String, Value>) -> ToolCall {
     ToolCall {
         tool_name: str_of(map, "tool_name").unwrap_or_default(),
@@ -391,12 +522,23 @@ fn from_map(map: &Map<String, Value>) -> HookMessage {
             title: str_of(map, "title"),
         },
         Some("SubagentStart") => HookEvent::SubagentStart,
-        Some("SubagentStop") => HookEvent::SubagentStop,
+        Some("SubagentStop") => HookEvent::SubagentStop {
+            background_tasks: typed(map, "background_tasks"),
+        },
         Some("Stop") => HookEvent::Stop {
             background_tasks: typed(map, "background_tasks"),
+            session_crons: typed(map, "session_crons"),
+            last_message: str_of(map, "last_assistant_message"),
         },
         Some("StopFailure") => HookEvent::StopFailure {
             error: str_of(map, "error"),
+            details: str_of(map, "error_details"),
+            message: str_of(map, "last_assistant_message"),
+        },
+        Some("Interrupt") => HookEvent::Interrupt {
+            source: str_of(map, "source"),
+            reason: str_of(map, "reason"),
+            via: str_of(map, "via"),
         },
         Some("PreCompact") => HookEvent::PreCompact {
             trigger: str_of(map, "trigger"),
@@ -425,6 +567,7 @@ fn from_map(map: &Map<String, Value>) -> HookMessage {
     };
 
     HookMessage {
+        hook_version: map.get("hook_version").and_then(Value::as_u64).map_or(1, |v| v as u32),
         event,
         session_id: str_of(map, "session_id"),
         cwd: str_of(map, "cwd"),
@@ -432,6 +575,8 @@ fn from_map(map: &Map<String, Value>) -> HookMessage {
         permission_mode: str_of(map, "permission_mode"),
         agent_id: str_of(map, "agent_id").filter(|s| !s.is_empty()),
         agent_type: str_of(map, "agent_type").filter(|s| !s.is_empty()),
+        model: str_of(map, "model"),
+        effort: typed::<Effort>(map, "effort").and_then(|e| e.level),
         wsl_distro: str_of(map, "wsl_distro"),
         statusline,
         usage: typed(map, "usage"),
@@ -545,14 +690,16 @@ mod tests {
     #[test]
     fn subagent_stop_and_stop() {
         let msg = round_trip(SUBAGENT_STOP);
-        assert_eq!(msg.event, HookEvent::SubagentStop);
+        assert_eq!(msg.event, HookEvent::SubagentStop { background_tasks: Some(Vec::new()) });
         assert_eq!(msg.agent_id.as_deref(), Some("def456"));
         assert_eq!(msg.agent_type.as_deref(), Some("Explore"));
 
         let msg = round_trip(STOP);
-        let HookEvent::Stop { background_tasks } = msg.event else {
+        let HookEvent::Stop { background_tasks, session_crons, last_message } = msg.event else {
             panic!("wrong event")
         };
+        assert_eq!(session_crons.unwrap()[0].schedule.as_deref(), Some("0 9 * * 1-5"));
+        assert!(last_message.unwrap().starts_with("I've completed"));
         let tasks = background_tasks.unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].kind.as_deref(), Some("shell"));
@@ -588,6 +735,16 @@ mod tests {
                 r#"{"session_id":"abc123","hook_event_name":"StopFailure","error":"rate_limit","error_details":"429 Too Many Requests"}"#,
                 HookEvent::StopFailure {
                     error: Some("rate_limit".into()),
+                    details: Some("429 Too Many Requests".into()),
+                    message: None,
+                },
+            ),
+            (
+                r#"{"session_id":"abc123","hook_event_name":"Interrupt","source":"user","reason":"stop","via":"terminal"}"#,
+                HookEvent::Interrupt {
+                    source: Some("user".into()),
+                    reason: Some("stop".into()),
+                    via: Some("terminal".into()),
                 },
             ),
             (
@@ -657,6 +814,47 @@ mod tests {
         assert_eq!(sl.context_window.unwrap().used_percentage, None);
         assert_eq!(msg.usage.unwrap().context_tokens(), 1102);
         assert_eq!(msg.wsl_distro.as_deref(), Some("Ubuntu"));
+    }
+
+    #[test]
+    fn effort_limits_and_cache() {
+        let json = r#"{"hook_event_name":"Stop","session_id":"a","effort":{"level":"high"},"hook_version":2,
+            "statusline":{"model":{"id":"claude-opus-5-6"},"effort":{"level":"medium"},"fast_mode":true,
+              "rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1800000000},"seven_day":{"used_percentage":41}},
+              "prompt_cache":{"expires_at":1800000300,"recache_tokens_if_cold":193000},"saved_at":1799990000}}"#;
+        let msg = round_trip(json);
+        assert_eq!(msg.hook_version, 2);
+        assert_eq!(msg.effort.as_deref(), Some("high"));
+        let sl = msg.statusline.unwrap();
+        assert_eq!(sl.effort.unwrap().level.as_deref(), Some("medium"));
+        assert_eq!(sl.fast_mode, Some(true));
+        let limits = sl.rate_limits.unwrap();
+        assert_eq!(limits.five_hour.unwrap().resets_at, Some(1_800_000_000.0));
+        assert_eq!(limits.seven_day.unwrap(), RateWindow { used_percentage: Some(41.0), resets_at: None });
+        assert_eq!(sl.prompt_cache.unwrap().recache_tokens_if_cold, Some(193_000));
+        assert_eq!(sl.saved_at, Some(1_799_990_000));
+
+        // Hooks from before versions were sent, and a new field of an unknown shape.
+        let json = r#"{"hook_event_name":"Stop","statusline":{"model":{"id":"claude-opus-5-6"},"fast_mode":"auto","rate_limits":[1]}}"#;
+        let msg = round_trip(json);
+        assert_eq!(msg.hook_version, 1);
+        let sl = msg.statusline.unwrap();
+        assert_eq!((sl.model.unwrap().id.as_deref(), sl.fast_mode, sl.rate_limits), (Some("claude-opus-5-6"), None, None));
+    }
+
+    #[test]
+    fn questions_in_full_and_trimmed() {
+        let json = r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_use_id":"q","tool_input":{"questions":[
+            {"question":"Which database?","header":"Database","multiSelect":false,"options":[
+              {"label":"Postgres","description":"What the API uses"},{"label":"SQLite","description":"One file"}]},
+            {"question":"Which regions?","multiSelect":true}]}}"#;
+        let HookEvent::PreToolUse(call) = round_trip(json).event else { panic!("wrong event") };
+        let q = call.questions();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].header.as_deref(), Some("Database"));
+        assert_eq!(q[0].options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Postgres", "SQLite"]);
+        assert!(q[1].multi_select && q[1].options.is_empty());
+        assert!(ToolCall::default().questions().is_empty());
     }
 
     #[test]

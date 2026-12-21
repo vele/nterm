@@ -41,10 +41,16 @@ pub const HOOK_EVENTS: &[&str] = &[
     "SubagentStop",
     "Stop",
     "StopFailure",
+    "Interrupt",
     "PreCompact",
     "PostCompact",
     "PostModelSwitch",
 ];
+
+/// The version of what the hooks and status line send, which goes out with every
+/// event (`hook_version`). Raise it, here and in `scripts/nterm-hook.sh`, when
+/// that or [`HOOK_EVENTS`] changes: nterm offers to update older hooks.
+pub const HOOK_VERSION: u32 = 2;
 
 /// The hook script (POSIX sh).
 pub const HOOK_SCRIPT: &str = include_str!("../scripts/nterm-hook.sh");
@@ -425,8 +431,14 @@ fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Copies the nterm executable to be the native hook. A copy that's busy (a
-/// hook running right now) is left as it is.
+/// Whether nterm's hooks were installed into this Claude Code settings
+/// directory before.
+pub fn hooks_installed(claude_dir: &Path) -> bool {
+    [HOOK_FILE, NATIVE_HOOK_FILE].iter().any(|f| claude_dir.join(SCRIPT_DIR).join(f).is_file())
+}
+
+/// Copies the nterm executable to be the native hook. Windows won't replace a
+/// copy that's running (a hook at work right now) but lets it be renamed.
 fn install_native_hook(exe: &Path, dest: &Path) -> Result<()> {
     if let Some(dir) = dest.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -438,12 +450,20 @@ fn install_native_hook(exe: &Path, dest: &Path) -> Result<()> {
     }
     let tmp = dest.with_extension("exe.new");
     fs::copy(exe, &tmp).with_context(|| format!("copying {} to {}", exe.display(), tmp.display()))?;
-    if let Err(e) = fs::rename(&tmp, dest) {
+    let aside = dest.with_extension("old.exe");
+    let _ = fs::remove_file(&aside);
+    if fs::rename(&tmp, dest).is_ok() {
+        return Ok(());
+    }
+    let moved = fs::rename(dest, &aside).and_then(|()| fs::rename(&tmp, dest));
+    if let Err(e) = moved {
         let _ = fs::remove_file(&tmp);
         if !dest.exists() {
-            return Err(e).with_context(|| format!("installing {}", dest.display()));
+            let _ = fs::rename(&aside, dest);
         }
+        return Err(e).with_context(|| format!("installing {}", dest.display()));
     }
+    let _ = fs::remove_file(&aside); // still running: the next install removes it
     Ok(())
 }
 
@@ -826,11 +846,39 @@ mod tests {
         }
         // Again: unchanged.
         assert!(!install_hooks_with(&tmp.0, &options).unwrap().settings_changed);
+        assert!(hooks_installed(&tmp.0) && !hooks_installed(&tmp.0.join("elsewhere")));
         let un = uninstall_hooks(&tmp.0).unwrap();
         assert_eq!(un.removed.len(), HOOK_EVENTS.len());
         assert!(!dest.exists());
         let settings = read(&tmp.0.join("settings.json"));
         assert!(settings.get("statusLine").is_none() && settings.get("hooks").is_none());
+    }
+
+    /// Not a test of its own: what the next one runs.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn busy_for_two_seconds() {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaces_a_native_hook_that_is_running() {
+        let tmp = TempDir::new();
+        let (dest, newer) = (tmp.0.join(NATIVE_HOOK_FILE), tmp.0.join("nterm.exe"));
+        fs::copy(std::env::current_exe().unwrap(), &dest).unwrap();
+        fs::write(&newer, b"MZ newer").unwrap();
+        let mut running = std::process::Command::new(&dest)
+            .args(["--ignored", "--exact", "install::tests::busy_for_two_seconds"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        install_native_hook(&newer, &dest).unwrap();
+        assert!(running.try_wait().unwrap().is_none(), "it was still running");
+        assert_eq!(fs::read(&dest).unwrap(), b"MZ newer");
+        running.wait().unwrap();
     }
 
     #[test]

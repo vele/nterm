@@ -346,7 +346,7 @@ impl ClaudeSession {
                 _ => {}
             },
             HookEvent::SubagentStart => self.subagent_start(msg, now),
-            HookEvent::SubagentStop => {
+            HookEvent::SubagentStop { .. } => {
                 // Unknown ids are Claude Code's internal agents (prompt
                 // suggestions, /btw): ignore them.
                 if let Some(i) = sub {
@@ -363,7 +363,7 @@ impl ClaudeSession {
                 }
                 self.set_status(Status::Idle, now);
             }
-            HookEvent::StopFailure { error } => {
+            HookEvent::StopFailure { error, .. } => {
                 self.running_tools.clear();
                 self.attention = None;
                 self.compacting = false;
@@ -388,7 +388,7 @@ impl ClaudeSession {
                 }
             }
             HookEvent::CwdChanged { new_cwd } => set_if_some(&mut self.cwd, new_cwd),
-            HookEvent::StatusLine | HookEvent::Other { .. } => {}
+            HookEvent::Interrupt { .. } | HookEvent::StatusLine | HookEvent::Other { .. } => {}
         }
 
         self.prune_subagents();
