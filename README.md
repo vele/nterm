@@ -333,7 +333,10 @@ Themes you save in the theme builder go to `themes/<name>.toml` next to `config.
 nterm draws when something changes: output arriving in pieces shares a frame (up to about
 60 a second, or 10 while you're in another window and not scrolling this one), the ✳ pulses
 at 10, and minimized it draws nothing. Once an hour it logs how many frames it drew, what
-for, and how long drawing took, to `nterm.log` next to `config.toml`.
+for, and how long drawing took, to its log (below).
+
+Each run writes a log next to `config.toml`, `nterm-<date>-<time>-<process id>.log`. The last
+five are kept, so after a crash the log that says why is still there.
 
 ## Layout
 

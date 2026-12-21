@@ -2729,7 +2729,7 @@ impl App {
                     let report = crate::claude::run_installer(false, &distros);
                     log::info!("claude hooks:\n{report}");
                     let summary = if report.contains("failed") {
-                        "Claude hooks: something failed, see nterm.log"
+                        "Claude hooks: something failed, see the log next to config.toml"
                     } else if report.starts_with("No Claude") {
                         "No Claude Code config found"
                     } else {

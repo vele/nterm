@@ -8,6 +8,7 @@ mod commands;
 mod demo;
 mod links;
 mod pace;
+mod logs;
 mod panes;
 mod input;
 mod search;
@@ -86,15 +87,12 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Log to `nterm.log` next to the config (release builds have no console); `RUST_LOG` overrides the level.
+/// Log to a file next to the config (release builds have no console); `RUST_LOG` overrides the level.
 fn init_logging() {
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("nterm=info,wgpu=warn"));
     if let Some(dir) = nterm_config::Config::path().parent() {
         std::fs::create_dir_all(dir).ok();
-        let log = dir.join("nterm.log");
-        // Keep the last run's log: after a crash it's the one that says why.
-        let _ = std::fs::rename(&log, dir.join("nterm.prev.log"));
-        if let Ok(file) = std::fs::File::create(&log) {
+        if let Ok(file) = logs::create(dir) {
             builder.target(env_logger::Target::Pipe(Box::new(file)));
         }
     }
