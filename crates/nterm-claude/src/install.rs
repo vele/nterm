@@ -107,6 +107,8 @@ impl Default for InstallOptions {
 
 /// The native hook's file name; nterm runs as the hook when started under it.
 pub const NATIVE_HOOK_FILE: &str = "nterm-hook.exe";
+/// The one before it, left behind if it was running during an update.
+const OLD_NATIVE_HOOK_FILE: &str = "nterm-hook.old.exe";
 const NATIVE_MARKER: &str = "nterm/nterm-hook.exe";
 
 /// What happened to the `statusLine` setting.
@@ -371,13 +373,13 @@ pub fn uninstall_hooks(claude_dir: &Path) -> Result<UninstallReport> {
 
     let script_dir = claude_dir.join(SCRIPT_DIR);
     let mut scripts_removed = Vec::new();
-    for file in [HOOK_FILE, STATUSLINE_FILE, CHAIN_CMD_FILE, CHAIN_JSON_FILE, NATIVE_HOOK_FILE] {
+    for file in [HOOK_FILE, STATUSLINE_FILE, CHAIN_CMD_FILE, CHAIN_JSON_FILE, NATIVE_HOOK_FILE, OLD_NATIVE_HOOK_FILE] {
         let path = script_dir.join(file);
         match fs::remove_file(&path) {
             Ok(()) => scripts_removed.push(path),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             // The hook executable may be running right now; it's harmless left behind.
-            Err(_) if file == NATIVE_HOOK_FILE => {}
+            Err(_) if file == NATIVE_HOOK_FILE || file == OLD_NATIVE_HOOK_FILE => {}
             Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
         }
     }
@@ -450,7 +452,7 @@ fn install_native_hook(exe: &Path, dest: &Path) -> Result<()> {
     }
     let tmp = dest.with_extension("exe.new");
     fs::copy(exe, &tmp).with_context(|| format!("copying {} to {}", exe.display(), tmp.display()))?;
-    let aside = dest.with_extension("old.exe");
+    let aside = dest.with_file_name(OLD_NATIVE_HOOK_FILE);
     let _ = fs::remove_file(&aside);
     if fs::rename(&tmp, dest).is_ok() {
         return Ok(());
@@ -847,9 +849,11 @@ mod tests {
         // Again: unchanged.
         assert!(!install_hooks_with(&tmp.0, &options).unwrap().settings_changed);
         assert!(hooks_installed(&tmp.0) && !hooks_installed(&tmp.0.join("elsewhere")));
+        // An update while the hook ran left the old one behind.
+        fs::write(dest.with_file_name("nterm-hook.old.exe"), b"MZ old").unwrap();
         let un = uninstall_hooks(&tmp.0).unwrap();
         assert_eq!(un.removed.len(), HOOK_EVENTS.len());
-        assert!(!dest.exists());
+        assert!(!dest.parent().unwrap().exists(), "nothing of nterm's stays");
         let settings = read(&tmp.0.join("settings.json"));
         assert!(settings.get("statusLine").is_none() && settings.get("hooks").is_none());
     }
@@ -891,6 +895,11 @@ mod tests {
         let settings_path = tmp.0.join("settings.json");
         let settings = read(&settings_path);
         assert_eq!(settings["statusLine"]["command"], STATUSLINE_COMMAND);
+        // Spelled out, as the state model needs them: without the last, Esc leaves
+        // a session at work.
+        for event in ["UserPromptSubmit", "Stop", "SubagentStop", "Notification", "Interrupt"] {
+            assert_eq!(settings["hooks"][event][0]["hooks"][0]["command"], HOOK_COMMAND, "{event}");
+        }
 
         // An older nterm entry (different timeout) plus a stray duplicate.
         let mut settings = settings;
