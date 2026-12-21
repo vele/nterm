@@ -10,7 +10,8 @@ so you can search back through days of output.
 ![nterm with Claude Code working in a WSL tab](docs/hero.png)
 
 - **Claude Code aware.** A ✳ on the tab pulses while Claude works and turns into a yellow ●
-  when it needs you. The status bar shows the model, the current tool, subagents, cost and
+  when it needs you; it stands still while a finished turn waits for agents or workflows
+  in the background. The status bar shows the model, the current tool, subagents, cost and
   context. Ctrl+Shift+A lists every session in every tab, with its subagents.
 - **Agents in their own worktrees.** Ctrl+Shift+N asks what Claude should work on, then
   opens a tab running `claude --worktree` on it, on its own branch, so several agents can
@@ -52,11 +53,13 @@ so you can search back through days of output.
 - **Modern keyboard protocol.** Programs that ask get the kitty keyboard protocol, so
   Shift+Enter makes a new line in Claude Code and Ctrl+I is not Tab in neovim.
 - **A side panel for agents, git, CI, runners, agent-32 and secrets.** Ctrl+Shift+A docks a panel listing every Claude
-  Code session: what it's doing, its model, cost and context, its last prompt, and the
-  agents it started (running ones first, with what each is doing). Under each session a
-  strip shows its last hour, two minutes a cell: orange while it worked, yellow while it
-  waited for you, a low line while idle, so a stalled agent stands out. Your Claude plan usage
-  sits on top: the 5-hour window and the week, read with Claude Code's own login.
+  Code session: what it's doing, its model and effort level, cost and context, its last
+  prompt, and the agents it started (running ones first, with what each is doing, and its
+  model where that's another one). Under each session a strip shows its last hour, two
+  minutes a cell: orange while it worked, yellow while it waited for you, low and dim while
+  only background agents ran, a low line while idle, so a stalled agent stands out. Your Claude plan usage
+  sits on top: the 5-hour window and the week, read with Claude Code's own login, or
+  taken from what running sessions last saw when that fails.
   Ctrl+Shift+G switches it to git: branch, ahead/behind, the pull request and its checks,
   changed files (click one for its diff), branches (click to switch), recent commits, and
   buttons for fetch, pull, push, diff, log, commit, stash. Commands run at the pane's
@@ -263,11 +266,24 @@ its state to nterm through a private OSC 777 sequence. That works inside WSL, ov
 in containers, without any networking.
 
 When Claude runs in a tab:
-- The tab shows a ✳ that pulses while it works, or a yellow ● when it needs your input.
+- The tab shows a ✳ that pulses while it works, or a yellow ● when it needs your input. A
+  question stays marked until you answer it, whatever Claude's agents do meanwhile.
+- A turn that ends while subagents or workflows still run isn't finished: the ✳ stands
+  still and nterm says "waiting on 2 agents, 1 workflow" until Claude picks up their results.
+  Shells and monitors left running are only counted ("idle · 1 shell running").
 - The status bar shows the model, what it's doing (e.g. "Edit src/app.rs"), running
   subagents, cost and context use.
 - Ctrl+Shift+A opens the side panel with every session and its agents; click one to jump to it.
+  It shows "Opus 5.6 · medium", with "fast" in fast mode, and a workflow's agents as one
+  line ("workflow docs-check: 3 running, 12 done").
+- A session that sends nothing for 15 minutes (a long build, or a killed Claude) says "no
+  news for 16m" and stays listed; it's resumed after a restart like any other.
 - The taskbar can flash when a background session finishes or asks for something while nterm isn't focused: set `flash_taskbar = true` under `[notifications]` (off by default).
+
+**After updating nterm**, the Agents tab may say "Claude hooks are out of date": sessions
+there still use the hooks of an older nterm, which know less. **Update** installs the
+current ones where those sessions run, on Windows itself or in their WSL distro. Nothing
+changes until you click it. For a remote machine, run `nterm --install-claude-hooks` there.
 
 **Parallel agents.** Ctrl+Shift+N (or "New Claude agent in its own worktree" in the
 palette) asks for a task, then opens a tab in the current repo running
