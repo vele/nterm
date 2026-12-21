@@ -31,7 +31,7 @@ use crate::links::{FileTarget, Link};
 use crate::pace::{Cause, FrameCount, Moving, Pacer, animation_interval, background_output_shows};
 use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
-use crate::session::{MIN_SIZE, Resuming, SavedNode, SavedTab, Session, Shape};
+use crate::session::{MIN_SIZE, Resuming, SavedNode, SavedTab, Session, Shape, Typed};
 
 /// What to open in the first tab, from the command line.
 #[derive(Default, Debug)]
@@ -174,20 +174,20 @@ impl Slot {
     /// Type the queued command once the shell is ready: it has reported its directory,
     /// or it's had a moment to start. A shell that exited isn't going to be.
     fn send_pending(&mut self) {
-        let (ready, finished) = {
+        let (ready, now) = {
             let signals = self.pane.signals.lock();
-            (signals.cwd.is_some(), signals.finished)
+            (signals.cwd.is_some(), Typed::now(&signals))
         };
         if self.pending.as_ref().is_some_and(|(_, at)| !self.pane.exited && (ready || at.elapsed() > Duration::from_millis(2500)))
             && let Some((text, _)) = self.pending.take()
         {
             if let Some(r) = self.resuming.as_mut() {
-                r.typed = Some((Instant::now(), finished));
+                r.typed = Some(now);
             }
             self.pane.write(text.into_bytes());
         }
         // Back at the prompt without a word from Claude: resuming it failed.
-        self.resuming.take_if(|r| r.ended(finished));
+        self.resuming.take_if(|r| r.ended(now.finished));
     }
 
     /// Apply what Claude Code's hooks sent.
@@ -204,7 +204,7 @@ impl Slot {
     /// How to bring this pane back.
     fn saved(&self, with_claude: bool) -> SavedNode {
         if let Some(r) = self.resuming.as_ref().filter(|_| with_claude) {
-            return r.saved(self.pane.profile.name.clone(), Instant::now());
+            return r.saved(self.pane.profile.name.clone(), &self.pane.signals.lock(), Instant::now());
         }
         let shell_cwd = self.pane.signals.lock().cwd.clone().or_else(|| self.start_cwd.clone());
         saved_pane(&self.pane.profile, shell_cwd, self.claude.as_ref().filter(|_| with_claude))
@@ -776,7 +776,7 @@ impl App {
         }
         if state.tabs.is_empty() {
             // Everything was closed on purpose: next time starts fresh.
-            if self.saves_session() && crate::session::may_save() {
+            if self.saves_session() {
                 crate::session::clear();
             }
             event_loop.exit();
@@ -937,8 +937,7 @@ impl App {
     }
 
     fn save_session(&mut self, running: bool) {
-        // Another window may have the file, and may have closed since the last look.
-        if !self.saves_session() || !crate::session::may_save() {
+        if !self.saves_session() {
             return;
         }
         if let Some(session) = self.snapshot(running) {
@@ -5182,6 +5181,23 @@ mod tests {
         slot.pane.signals.lock().claude.push(hook);
         slot.sync_claude(SystemTime::now());
         assert!(matches!(slot.saved(true), SavedNode::Pane { claude: None, .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resume_that_takes_long_is_not_given_up() {
+        // The shell says it runs the resume command, and Claude never gets anywhere.
+        let mut node = saved_claude();
+        for _ in 0..4 {
+            let mut slot = restored(&node, "printf '\\033]133;A\\007$ \\033]7;file://h/home/me\\007'; read x; printf '\\033]133;C\\007'");
+            wait_for(&slot, |s| s.cwd.is_some());
+            slot.send_pending();
+            wait_for(&slot, |s| s.command_started.is_some());
+            slot.resuming.as_mut().unwrap().typed.as_mut().unwrap().at -= Duration::from_secs(61);
+            slot.send_pending();
+            node = slot.saved(true);
+            assert_eq!(node, saved_claude());
+        }
     }
 
     #[cfg(unix)]

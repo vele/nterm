@@ -79,8 +79,8 @@ so you can search back through days of output.
   restarts. Click a host to list its idle and offline runners, a runner to open its
   settings page. Listing runners needs the `admin:org` scope; on Windows, if the Windows
   `gh` login lacks it, nterm uses WSL's `gh` login instead. If neither can, the tab says which
-  `gh` command fixes that, and finds out by itself within five minutes once you've run it
-  (or click to refresh). When GitHub can't be reached, the last list stays, with the error
+  `gh` command fixes that, and while it's open finds out by itself within five minutes once
+  you've run it (or click to refresh). When GitHub can't be reached, the last list stays, with the error
   below it. The **a32**
   tab lists your agent-32 instances with CPU,
   memory and the Claude/Codex agents running on each, buttons to start, stop, restart or
@@ -307,12 +307,16 @@ Claude Code gets `claude --resume <session>` typed into it, in the same permissi
 a PowerShell tab, inside WSL in the project's directory. The conversation picks up where it
 was. A session stays saved until the resumed Claude reports in, so closing nterm again before it
 is up loses nothing; if resuming fails, nterm stops trying (at once where the shell marks its
-prompts, else after three starts). Closing every tab starts the next launch fresh. Turn
+commands, else after three starts). Closing every tab starts the next launch fresh. Turn
 either part off with `restore_session = false` or `restore_claude = false` under `[window]`.
 
-With several windows open, the first one is the one that's saved; when it closes, the next
-takes over. After a crash, just start nterm again: its tabs come back right away. A window
-opened for one thing, with `-p` or `-e`, is never saved and leaves the saved tabs alone.
+With several windows open, the first one is the one that's saved, also when you close them all.
+A minute after it closes or crashes, the next one takes over and is saved from then on; the
+first one's tabs are kept, and come back in the next window you open. Once both are closed,
+the one used last comes back first (with more tabs, if they closed together) and the other in
+a second window, for a week. After a crash, just start nterm again: its tabs come back right
+away. A window opened for one thing, with `-p` or `-e`, is never saved and leaves the saved
+tabs alone.
 
 ### GitHub
 

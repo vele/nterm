@@ -3,12 +3,15 @@
 //! The running nterm rewrites `session.json` (next to config.toml) every few seconds
 //! and once more when the window closes. The file names the process that writes it, so
 //! a second nterm started while the first is still running starts with a plain tab and
-//! leaves the session alone, until the first one is gone; then it saves its own tabs.
+//! leaves the session alone. A minute after the first one is gone the second starts
+//! saving its own tabs there, and the first one's move to `session.prev.json`, for the
+//! next nterm to reopen. A window goes on saving to the file it was restored from.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
+use nterm_term::Signals;
 use serde::{Deserialize, Serialize};
 
 use crate::panes::Dir;
@@ -18,9 +21,12 @@ pub const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// How old a `running` file has to be to count as left behind by a crash, when it
 /// doesn't say which process it belongs to (nterm 0.17 and older).
 const STALE_AFTER: Duration = Duration::from_secs(20);
-/// How long a window that was already open leaves a crashed window's file alone: time
-/// to start nterm again and get those tabs back.
-const CRASH_GRACE: Duration = Duration::from_secs(60);
+/// How long a window that was already open leaves the file of one that closed or
+/// crashed alone: time to close them all, or to start nterm again and get those tabs back.
+const TAKE_OVER_AFTER: Duration = Duration::from_secs(60);
+/// How long a closed window's tabs come back in a second window. Older ones would be
+/// a surprise there, and make room for newer ones.
+const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
 /// The smallest the window gets, in logical pixels.
 pub const MIN_SIZE: (f64, f64) = (420.0, 240.0);
 
@@ -157,14 +163,27 @@ pub struct Resuming {
     pub mode: Option<String>,
     /// [`SavedNode::Pane`]'s `tries`, as restored.
     pub tries: u32,
-    /// When the resume command was typed, and how many commands had ended in the pane
-    /// by then ([`nterm_term::Signals::finished`]).
-    pub typed: Option<(Instant, u64)>,
+    /// The resume command was typed.
+    pub typed: Option<Typed>,
+}
+
+/// When a command was typed into a pane, and the pane's [`Signals`] by then.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Typed {
+    pub at: Instant,
+    pub finished: u64,
+    pub prompts: u64,
+}
+
+impl Typed {
+    pub fn now(signals: &Signals) -> Self {
+        Self { at: Instant::now(), finished: signals.finished, prompts: signals.prompts }
+    }
 }
 
 impl Resuming {
     /// A resume that didn't work isn't tried for ever. Where the shell marks its
-    /// prompts, [`Self::ended`] sees it fail; elsewhere this many starts are enough.
+    /// commands, [`Self::ended`] sees it fail; elsewhere this many starts are enough.
     const MAX_TRIES: u32 = 3;
     /// How long Claude gets to report in before a start counts as a try.
     const TRY_TAKES: Duration = Duration::from_secs(60);
@@ -184,12 +203,19 @@ impl Resuming {
     /// The resume command ran and is over, with `finished` commands ended in the pane:
     /// Claude didn't start, or has been and gone.
     pub fn ended(&self, finished: u64) -> bool {
-        self.typed.is_some_and(|(_, before)| finished > before)
+        self.typed.is_some_and(|t| finished > t.finished)
+    }
+
+    /// The shell shows that the resume command is still going, however long it takes:
+    /// it marks where commands start, or it marks its prompts and there's been none
+    /// since (the first one doesn't count, a slow shell shows it after the typing).
+    fn running(typed: Typed, signals: &Signals) -> bool {
+        signals.command_started.is_some() || (signals.prompts > 0 && signals.prompts <= typed.prompts.max(1))
     }
 
     /// The pane to save.
-    pub fn saved(&self, profile: String, now: Instant) -> SavedNode {
-        let waited = self.typed.is_some_and(|(at, _)| now.saturating_duration_since(at) >= Self::TRY_TAKES);
+    pub fn saved(&self, profile: String, signals: &Signals, now: Instant) -> SavedNode {
+        let waited = self.typed.is_some_and(|t| now.saturating_duration_since(t.at) >= Self::TRY_TAKES && !Self::running(t, signals));
         SavedNode::Pane {
             profile,
             cwd: self.cwd.clone(),
@@ -261,9 +287,37 @@ fn holder(session: &Session, age: Option<Duration>, me: Owner, started: &dyn Fn(
     if alive.unwrap_or_else(|| age.is_some_and(|a| a < STALE_AFTER)) { Holder::Other } else { Holder::Crashed }
 }
 
-fn read(path: &Path) -> Option<Session> {
-    let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).inspect_err(|e| log::warn!("ignoring {}: {e}", path.display())).ok()
+/// What a session file has in it.
+enum Stored {
+    Missing,
+    /// There, but not to be read right now (a backup has it open, say): it may be
+    /// anyone's.
+    Unreadable,
+    /// Not a session.
+    Broken,
+    Session(Session),
+}
+
+fn read(path: &Path) -> Stored {
+    match std::fs::read(path) {
+        Ok(json) => match serde_json::from_slice(&json) {
+            Ok(session) => Stored::Session(session),
+            Err(e) => {
+                log::warn!("ignoring {}: {e}", path.display());
+                Stored::Broken
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::Missing,
+        Err(e) => {
+            log::warn!("could not read {}: {e}", path.display());
+            Stored::Unreadable
+        }
+    }
+}
+
+/// The session file at `path`, and where its tabs go when another window takes it over.
+fn files(path: &Path) -> [PathBuf; 2] {
+    [path.to_path_buf(), path.with_extension("prev.json")]
 }
 
 /// How long ago `path` was written.
@@ -271,47 +325,94 @@ fn age(path: &Path) -> Option<Duration> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok())
 }
 
-/// The saved session to restore, unless another nterm window is using it. It belongs
-/// to this window from here on.
+/// The saved session to restore, unless other nterm windows are using them all. It
+/// belongs to this window from here on.
 pub fn load() -> Option<Session> {
     load_from(&path(), Owner::me(), &nterm_sysmon::started)
 }
 
 fn load_from(path: &Path, me: Owner, started: &dyn Fn(u32) -> Option<u64>) -> Option<Session> {
-    let mut session = read(path)?;
-    if holder(&session, age(path), me, started) == Holder::Other {
-        log::info!("another nterm window owns the session; starting fresh");
-        return None;
+    let mut others = false;
+    let mut free = Vec::new();
+    for file in files(path) {
+        let Stored::Session(session) = read(&file) else { continue };
+        let age = age(&file);
+        if holder(&session, age, me, started) == Holder::Other {
+            others = true;
+        } else if !session.tabs.is_empty() {
+            free.push((file, session, age.unwrap_or_default()));
+        }
     }
-    if session.tabs.is_empty() {
-        return None;
+    if others {
+        free.retain(|(_, _, age)| *age < KEPT_FOR);
     }
+    let second = free.pop();
+    let (file, mut session) = match (free.pop(), second) {
+        (Some((_, a, a_age)), Some((file, b, b_age))) if goes_first((b.tabs.len(), b_age), (a.tabs.len(), a_age)) => (file, b),
+        (Some((file, session, _)), _) | (None, Some((file, session, _))) => (file, session),
+        (None, None) => {
+            if others {
+                log::info!("another nterm window owns the session; starting fresh");
+            }
+            return None;
+        }
+    };
     // Say so right away: an nterm started in the next few seconds would restore the
     // same tabs, and resume the same Claude sessions.
     session.running = true;
     session.owner = Some(me);
-    save_to(path, &session);
+    save_to(&file, &session);
     Some(session)
 }
 
-/// Whether this window may write the session file: it's this window's, or its window
-/// is gone.
-pub fn may_save() -> bool {
-    may_save_to(&path(), Owner::me(), &nterm_sysmon::started)
+/// Whether session `a` is the one to reopen rather than `b`, given how many tabs each
+/// has and how long ago it was saved: the last one used, or the one with more tabs if
+/// their windows were closed together.
+fn goes_first(a: (usize, Duration), b: (usize, Duration)) -> bool {
+    if a.1.abs_diff(b.1) < TAKE_OVER_AFTER { a.0 > b.0 } else { a.1 < b.1 }
 }
 
-fn may_save_to(path: &Path, me: Owner, started: &dyn Fn(u32) -> Option<u64>) -> bool {
-    let Some(session) = read(path) else { return true };
-    let age = age(path);
-    match holder(&session, age, me, started) {
-        Holder::Free | Holder::Me => true,
-        Holder::Other => false,
-        Holder::Crashed => age.is_none_or(|a| a >= CRASH_GRACE),
-    }
-}
-
+/// Save this window's tabs, if there's a file for them: its own, or that of a window
+/// that's gone.
 pub fn save(session: &Session) {
-    save_to(&path(), session);
+    save_for(&path(), Owner::me(), &nterm_sysmon::started, session);
+}
+
+fn save_for(path: &Path, me: Owner, started: &dyn Fn(u32) -> Option<u64>, session: &Session) -> bool {
+    let Some(file) = file_for(path, me, started) else { return false };
+    save_to(&file, session);
+    true
+}
+
+/// The file this window saves to. Taking over from a window that's gone moves that
+/// one's tabs out of the way; while there's nowhere to put them, this window isn't saved.
+fn file_for(path: &Path, me: Owner, started: &dyn Fn(u32) -> Option<u64>) -> Option<PathBuf> {
+    let [main, prev] = files(path);
+    let last = match read(&main) {
+        Stored::Session(session) if session.owner == Some(me) => return Some(main),
+        Stored::Session(session) => Some(session),
+        Stored::Missing | Stored::Broken => None,
+        Stored::Unreadable => return None,
+    };
+    let kept = match read(&prev) {
+        Stored::Session(session) if session.owner == Some(me) => return Some(prev),
+        Stored::Session(session) => Some(session),
+        Stored::Missing | Stored::Broken => None,
+        Stored::Unreadable => return None,
+    };
+    let Some(last) = last else { return Some(main) };
+    let last_age = age(&main);
+    if holder(&last, last_age, me, started) == Holder::Other || last_age.is_some_and(|a| a < TAKE_OVER_AFTER) {
+        return None;
+    }
+    if let Some(kept) = kept {
+        let kept_age = age(&prev);
+        if holder(&kept, kept_age, me, started) == Holder::Other || kept_age.is_none_or(|a| a < KEPT_FOR) {
+            return None;
+        }
+    }
+    std::fs::rename(&main, &prev).inspect_err(|e| log::warn!("could not keep {}: {e}", main.display())).ok()?;
+    Some(main)
 }
 
 fn save_to(path: &Path, session: &Session) {
@@ -326,9 +427,18 @@ fn save_to(path: &Path, session: &Session) {
     }
 }
 
-/// Forget the session (every tab was closed, so the next start is a fresh one).
+/// Forget this window's session (every tab was closed, so the next start is a fresh
+/// one). Another window's stays.
 pub fn clear() {
-    let _ = std::fs::remove_file(path());
+    clear_for(&path(), Owner::me());
+}
+
+fn clear_for(path: &Path, me: Owner) {
+    for file in files(path) {
+        if matches!(read(&file), Stored::Session(s) if s.owner == Some(me)) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 /// A Claude Code session id is a UUID; anything else in the file is ignored rather
@@ -422,6 +532,7 @@ mod tests {
 
     const ME: Owner = Owner { pid: 10, started: 1_800_000_000 };
     const THEM: Owner = Owner { pid: 20, started: 1_800_000_100 };
+    const NEXT: Owner = Owner { pid: 30, started: 1_800_000_200 };
 
     fn session(running: bool, owner: Option<Owner>) -> Session {
         let tree = SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/home/me/src".into()), claude: None, distro: None, mode: None, tries: 0 };
@@ -444,9 +555,12 @@ mod tests {
             self.0.join("session.json")
         }
 
-        /// Make the file look saved this long ago.
-        fn aged(&self, ago: Duration) {
-            std::fs::File::options().write(true).open(self.file()).unwrap().set_modified(SystemTime::now() - ago).unwrap();
+        /// Make the files look saved this much longer ago.
+        fn aged(&self, by: Duration) {
+            for file in files(&self.file()).iter().filter(|f| f.exists()) {
+                let at = std::fs::metadata(file).unwrap().modified().unwrap();
+                std::fs::File::options().write(true).open(file).unwrap().set_modified(at - by).unwrap();
+            }
         }
     }
 
@@ -464,6 +578,21 @@ mod tests {
         (pid == THEM.pid).then_some(THEM.started)
     }
 
+    fn me_alive(pid: u32) -> Option<u64> {
+        (pid == ME.pid).then_some(ME.started)
+    }
+
+    /// A session with this many tabs.
+    fn tabs(n: usize, running: bool, owner: Owner) -> Session {
+        let one = session(running, Some(owner));
+        Session { tabs: vec![one.tabs[0].clone(); n], ..one }
+    }
+
+    /// How many tabs a window started now gets (0: a plain one).
+    fn start(dir: &Dir, me: Owner, started: &dyn Fn(u32) -> Option<u64>) -> usize {
+        load_from(&dir.file(), me, started).map_or(0, |s| s.tabs.len())
+    }
+
     #[test]
     fn restarting_right_after_a_crash_restores_the_tabs() {
         let dir = Dir::new("crash");
@@ -471,8 +600,8 @@ mod tests {
         let got = load_from(&dir.file(), ME, &nobody).expect("the owner is dead");
         assert_eq!(got.tabs, session(true, None).tabs);
         // It's this window's now, and nobody else's.
-        assert!(may_save_to(&dir.file(), ME, &nobody));
-        assert!(load_from(&dir.file(), THEM, &|pid| (pid == ME.pid).then_some(ME.started)).is_none());
+        assert!(save_for(&dir.file(), ME, &nobody, &got));
+        assert!(load_from(&dir.file(), THEM, &me_alive).is_none());
     }
 
     #[test]
@@ -482,7 +611,7 @@ mod tests {
         // Even one that hasn't saved for a while: the computer slept, say.
         dir.aged(Duration::from_secs(3600));
         assert!(load_from(&dir.file(), ME, &them_alive).is_none());
-        assert!(!may_save_to(&dir.file(), ME, &them_alive));
+        assert!(!save_for(&dir.file(), ME, &them_alive, &session(true, Some(ME))));
         // Another process with the same id, started later, isn't that window.
         let reused = |pid: u32| (pid == THEM.pid).then_some(THEM.started + 500);
         assert!(load_from(&dir.file(), ME, &reused).is_some());
@@ -490,17 +619,96 @@ mod tests {
 
     #[test]
     fn a_second_window_takes_over_when_the_first_is_gone() {
-        let dir = Dir::new("second");
-        assert!(may_save_to(&dir.file(), ME, &nobody), "no file yet");
-        save_to(&dir.file(), &session(true, Some(THEM)));
-        assert!(!may_save_to(&dir.file(), ME, &them_alive));
-        save_to(&dir.file(), &session(false, Some(THEM)));
-        assert!(may_save_to(&dir.file(), ME, &them_alive), "closed, though its process hasn't quite exited");
-        // After a crash it waits, so that starting nterm again gets those tabs back.
-        save_to(&dir.file(), &session(true, Some(THEM)));
-        assert!(!may_save_to(&dir.file(), ME, &nobody));
-        dir.aged(CRASH_GRACE);
-        assert!(may_save_to(&dir.file(), ME, &nobody));
+        for running in [false, true] {
+            let dir = Dir::new("second");
+            assert!(save_for(&dir.file(), THEM, &nobody, &tabs(10, true, THEM)), "no file yet");
+            assert!(!save_for(&dir.file(), ME, &them_alive, &tabs(1, true, ME)));
+            // The first closes, or crashes. The second leaves it time to come back.
+            save_to(&dir.file(), &tabs(10, running, THEM));
+            assert!(!save_for(&dir.file(), ME, &nobody, &tabs(1, true, ME)));
+            dir.aged(TAKE_OVER_AFTER);
+            assert!(save_for(&dir.file(), ME, &nobody, &tabs(1, true, ME)));
+            assert!(save_for(&dir.file(), ME, &nobody, &tabs(2, true, ME)));
+            // Started again after all, the first gets its tabs back, and both are saved.
+            assert_eq!(start(&dir, NEXT, &me_alive), 10);
+            let both = |pid: u32| me_alive(pid).or((pid == NEXT.pid).then_some(NEXT.started));
+            assert!(save_for(&dir.file(), ME, &both, &tabs(3, true, ME)));
+            assert!(save_for(&dir.file(), NEXT, &both, &tabs(11, true, NEXT)));
+            assert_eq!(start(&dir, THEM, &both), 0);
+            // Closed together, the one with more tabs is first, however often.
+            assert!(save_for(&dir.file(), NEXT, &both, &tabs(11, false, NEXT)));
+            assert!(save_for(&dir.file(), ME, &both, &tabs(3, false, ME)));
+            for pid in 40..43 {
+                let me = Owner { pid, ..NEXT };
+                assert_eq!(start(&dir, me, &nobody), 11);
+                dir.aged(Duration::from_secs(3600));
+                assert!(save_for(&dir.file(), me, &nobody, &tabs(11, false, me)));
+            }
+            // And the other comes back in a second window.
+            assert_eq!(start(&dir, THEM, &nobody), 11);
+            assert_eq!(start(&dir, Owner { pid: 50, ..NEXT }, &them_alive), 3);
+        }
+    }
+
+    #[test]
+    fn closing_all_windows_keeps_the_first_ones_tabs() {
+        let dir = Dir::new("all");
+        save_to(&dir.file(), &tabs(10, true, THEM));
+        // "Close all windows": the first closes, then the second saves on its way out.
+        save_to(&dir.file(), &tabs(10, false, THEM));
+        assert!(!save_for(&dir.file(), ME, &them_alive, &tabs(1, true, ME)));
+        assert!(!save_for(&dir.file(), ME, &nobody, &tabs(1, false, ME)));
+        // Closing its last tab doesn't forget them either.
+        clear_for(&dir.file(), ME);
+        assert_eq!(start(&dir, NEXT, &nobody), 10);
+        clear_for(&dir.file(), NEXT);
+        assert_eq!(start(&dir, THEM, &nobody), 0);
+    }
+
+    #[test]
+    fn a_third_window_does_not_replace_tabs_nobody_reopened() {
+        let dir = Dir::new("third");
+        save_to(&dir.file(), &tabs(10, false, THEM));
+        dir.aged(TAKE_OVER_AFTER);
+        assert!(save_for(&dir.file(), ME, &nobody, &tabs(2, false, ME)));
+        dir.aged(TAKE_OVER_AFTER);
+        assert!(!save_for(&dir.file(), NEXT, &nobody, &tabs(1, true, NEXT)));
+        // The last one used is first. Nobody has come back for the others in a week:
+        // they don't show up in a second window, and give up their place.
+        assert_eq!(start(&dir, ME, &nobody), 2);
+        dir.aged(KEPT_FOR);
+        assert_eq!(start(&dir, NEXT, &me_alive), 0);
+        assert!(save_for(&dir.file(), NEXT, &nobody, &tabs(1, true, NEXT)));
+        assert_eq!(start(&dir, THEM, &nobody), 1);
+    }
+
+    #[test]
+    fn reopens_the_only_tabs_there_are_however_old() {
+        let dir = Dir::new("holiday");
+        let [main, prev] = files(&dir.file());
+        for file in [main, prev] {
+            save_to(&file, &tabs(10, false, THEM));
+            dir.aged(KEPT_FOR * 4);
+            assert_eq!(start(&dir, ME, &nobody), 10);
+            clear_for(&dir.file(), ME);
+            assert!(!file.exists());
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_left_alone() {
+        // A directory is there but can't be read, on any system.
+        for which in 0..2 {
+            let dir = Dir::new("locked");
+            let file = files(&dir.file())[which].clone();
+            std::fs::create_dir(&file).unwrap();
+            assert!(!save_for(&dir.file(), ME, &nobody, &tabs(1, true, ME)));
+            assert!(file.is_dir());
+            // One that's no session is no loss.
+            std::fs::remove_dir(&file).unwrap();
+            std::fs::write(&file, "{").unwrap();
+            assert!(save_for(&dir.file(), ME, &nobody, &tabs(1, true, ME)));
+        }
     }
 
     #[test]
@@ -510,7 +718,7 @@ mod tests {
         let old = r#"{"running":true,"active":0,"maximized":true,"width":1280.0,"height":800.0,"tabs":[{"zoomed":false,"focus":0,"tree":{"kind":"pane","profile":"Ubuntu"}}]}"#;
         std::fs::write(dir.file(), old).unwrap();
         assert!(load_from(&dir.file(), ME, &nobody).is_none());
-        assert!(!may_save_to(&dir.file(), ME, &nobody));
+        assert!(!save_for(&dir.file(), ME, &nobody, &session(true, Some(ME))));
         dir.aged(STALE_AFTER);
         assert!(load_from(&dir.file(), ME, &nobody).is_some_and(|s| s.maximized && s.tabs.len() == 1));
         // The same when the system wouldn't say when the owner started.
@@ -576,21 +784,37 @@ mod tests {
     #[test]
     fn a_resume_that_never_works_is_given_up() {
         let t0 = Instant::now();
-        let mut node = SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/src".into()), claude: Some("abc-1".into()), distro: Some("Ubuntu".into()), mode: Some("plan".into()), tries: 0 };
-        // Closed before Claude had time to start, however often: still there.
-        for _ in 0..10 {
-            let (mut r, command) = Resuming::from_saved(&node).unwrap();
+        let late = t0 + Duration::from_secs(90);
+        let first = SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/src".into()), claude: Some("abc-1".into()), distro: Some("Ubuntu".into()), mode: Some("plan".into()), tries: 0 };
+        // Typed with `before` prompts shown, and saved with these signals.
+        let round = |node: &SavedNode, before: u64, signals: &Signals, now: Instant| {
+            let (mut r, command) = Resuming::from_saved(node).unwrap();
             assert_eq!(command, "claude --resume abc-1 --permission-mode plan");
-            assert_eq!(r.saved("Ubuntu".into(), t0), node, "not typed yet");
-            r.typed = Some((t0, 0));
-            assert_eq!(r.saved("Ubuntu".into(), t0 + Duration::from_secs(20)), node);
+            assert_eq!(&r.saved("Ubuntu".into(), signals, now), node, "not typed yet");
+            r.typed = Some(Typed { at: t0, finished: 0, prompts: before });
+            r.saved("Ubuntu".into(), signals, now)
+        };
+        // Closed before Claude had time to start, however often: still there. The same
+        // while the shell shows that the command is still going.
+        let unmarked = Signals::default();
+        let marked = |prompts, command_started| Signals { prompts, command_started, ..Signals::default() };
+        for (before, signals, now) in [
+            (0, &unmarked, t0 + Duration::from_secs(20)),
+            (1, &marked(1, Some(t0)), late),
+            (2, &marked(2, None), late),
+            // The shell was slow, and showed its first prompt after the typing.
+            (0, &marked(1, None), late),
+        ] {
+            assert_eq!(round(&first, before, signals, now), first, "{signals:?}");
         }
-        // Three starts that gave it a minute are enough.
-        for _ in 0..3 {
-            let (mut r, _) = Resuming::from_saved(&node).unwrap();
-            r.typed = Some((t0, 0));
-            node = r.saved("Ubuntu".into(), t0 + Duration::from_secs(90));
+        // Three starts that gave it a minute are enough, where the shell marks nothing,
+        // or only its prompts (cmd.exe can't do more) and there's a new one.
+        for (before, signals) in [(0, &unmarked), (1, &marked(2, None))] {
+            let mut node = first.clone();
+            for _ in 0..3 {
+                node = round(&node, before, signals, late);
+            }
+            assert!(Resuming::from_saved(&node).is_none());
         }
-        assert!(Resuming::from_saved(&node).is_none());
     }
 }
