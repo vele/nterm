@@ -33,8 +33,8 @@ so you can search back through days of output.
   with hue, saturation and lightness sliders (or a hex value) and save it as your own.
 - **Windows-native, WSL-first.** ConPTY, DX12, frameless window with tabs in the title
   bar. WSL distros, PowerShell, Git Bash and cmd are detected automatically.
-- **Live resources.** CPU and memory for each tab's process tree, the whole system and
-  the WSL VM; `OSC 9;4` progress bars on tabs.
+- **Live resources.** CPU and memory of the whole system every second, and the processes
+  and memory of each tab and the WSL VM every five; `OSC 9;4` progress bars on tabs.
 - **Links that go somewhere.** URLs, `OSC 8` hyperlinks and file paths in the output
   (`src/app.rs:120:5`, as compilers and Claude print them) are links: rest the mouse on one
   to see where it goes (GitHub PRs, issues and repos show their title, state and CI),
@@ -337,7 +337,7 @@ took, to `nterm.log` next to `config.toml`.
 | `nterm-render` | wgpu renderer: one instanced pipeline, glyph atlas, shapes and glows drawn in the shader, the intro; renders to a window or offscreen |
 | `nterm-term` | Panes: ConPTY/PTY, alacritty_terminal grid, OSC scanner (progress, cwd, Claude events), history recorder |
 | `nterm-config` | TOML config, theme, shell profile detection (WSL distros, PowerShell, Git Bash, cmd) |
-| `nterm-sysmon` | CPU and memory per pane process tree, system-wide, and the WSL VM |
+| `nterm-sysmon` | System-wide CPU and memory; processes and memory per pane, and the WSL VM |
 | `nterm-git` | Repo, branch, PR and CI status for the pane's directory (works on WSL paths) |
 | `nterm-claude` | Claude Code hook protocol, session and subagent state, hook installer |
 

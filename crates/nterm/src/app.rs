@@ -1187,7 +1187,8 @@ impl App {
             tab.activity = false;
             state.window.set_title(&format!("{} — nterm", tab.title()));
         }
-        self.monitor.watch(state.tabs.iter().flat_map(|t| t.slots.iter().filter_map(|s| s.pane.pid)).collect());
+        let focused_pid = state.tabs.get(state.active).and_then(|t| t.pane().pid);
+        self.monitor.watch(state.tabs.iter().flat_map(|t| t.slots.iter().filter_map(|s| s.pane.pid)).collect(), focused_pid);
         state.window.request_redraw();
     }
 
@@ -4029,7 +4030,7 @@ impl App {
         // Nothing to draw while minimized: building a frame Windows won't show
         // cost as much as showing it. Restoring the window resizes and redraws it.
         let minimized = self.state.as_ref().is_some_and(|s| s.window.is_minimized() == Some(true));
-        self.monitor.set_paused(minimized);
+        self.monitor.set_paused(minimized || !self.config.status_bar.enabled);
         if minimized {
             if let Some(state) = self.state.as_mut() {
                 state.pace.rest();
