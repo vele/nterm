@@ -75,10 +75,27 @@ pub(crate) struct FoundPr {
     pub head_sha: String,
 }
 
+/// Whose `gh` login a token comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Login {
+    /// This system's (or `GITHUB_TOKEN`).
+    Own,
+    /// WSL's, on Windows.
+    Wsl,
+}
+
+/// Looks up a login's token.
+pub(crate) type FindToken = Box<dyn Fn(Login) -> Option<String> + Send>;
+
 /// Blocking GitHub client holding the token and the rate-limit back-off.
 pub(crate) struct GitHubClient {
     agent: Agent,
+    /// Where the API is, and how to find a token for it; tests have their own.
+    api: String,
+    find: FindToken,
     token: Option<String>,
+    /// The login `token` is from.
+    login: Login,
     token_checked: Option<Instant>,
     backoff_until: Option<Instant>,
     /// The last 200 body of each path and its ETag. GitHub doesn't count a 304
@@ -88,6 +105,15 @@ pub(crate) struct GitHubClient {
 
 impl GitHubClient {
     pub(crate) fn new() -> Self {
+        let find = |login| match login {
+            Login::Own => find_token(),
+            Login::Wsl => wsl_gh_token(),
+        };
+        Self::with(API, Box::new(find))
+    }
+
+    /// A client for the API at `api`, with tokens from `find`.
+    pub(crate) fn with(api: &str, find: FindToken) -> Self {
         // ring rather than aws-lc-rs because it cross-compiles to
         // x86_64-pc-windows-gnu with just mingw gcc. rustls deprecated it for
         // lacking post-quantum key exchange, which doesn't matter for polling
@@ -107,7 +133,10 @@ impl GitHubClient {
             .into();
         Self {
             agent,
+            api: api.to_owned(),
+            find,
             token: None,
+            login: Login::Own,
             token_checked: None,
             backoff_until: None,
             etags: HashMap::new(),
@@ -122,15 +151,36 @@ impl GitHubClient {
     /// Switches to WSL's `gh` token when it differs from the current one, for
     /// calls the current token isn't allowed to make. Windows only.
     pub(crate) fn use_wsl_token(&mut self) -> bool {
-        match wsl_gh_token() {
+        match (self.find)(Login::Wsl) {
             Some(t) if self.token.as_deref() != Some(t.as_str()) => {
-                self.token = Some(t);
-                self.token_checked = Some(Instant::now());
-                self.etags.clear();
+                self.set_token(Some(t), Login::Wsl);
                 true
             }
             _ => false,
         }
+    }
+
+    /// Forgets the token, to start again from this system's login: it may have
+    /// been given the access it lacked.
+    pub(crate) fn forget_token(&mut self) {
+        self.token_checked = None;
+    }
+
+    /// Looks the current login's token up again, in case it was replaced; keeps
+    /// the one there is if that finds nothing.
+    pub(crate) fn renew_token(&mut self) {
+        if let Some(t) = (self.find)(self.login) {
+            self.set_token(Some(t), self.login);
+        }
+    }
+
+    fn set_token(&mut self, token: Option<String>, login: Login) {
+        if self.token != token {
+            self.etags.clear();
+        }
+        self.token = token;
+        self.login = login;
+        self.token_checked = Some(Instant::now());
     }
 
     /// Finds the open pull request in `repo` whose head is `head_owner:branch`.
@@ -212,8 +262,8 @@ impl GitHubClient {
             Some(at) => self.token.is_none() && at.elapsed() >= TOKEN_RETRY,
         };
         if stale {
-            self.token = find_token();
-            self.token_checked = Some(Instant::now());
+            let found = (self.find)(Login::Own);
+            self.set_token(found, Login::Own);
         }
         self.token.as_deref()
     }
@@ -228,7 +278,7 @@ impl GitHubClient {
         let Some(token) = self.token().map(str::to_owned) else { return Err(ApiError::Unauthorized) };
         let mut response = self
             .agent
-            .post(format!("{API}{path}"))
+            .post(format!("{}{path}", self.api))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("Authorization", format!("Bearer {token}"))
@@ -255,7 +305,7 @@ impl GitHubClient {
         let token = self.token().map(str::to_owned);
         let mut request = self
             .agent
-            .get(format!("{API}{path}"))
+            .get(format!("{}{path}", self.api))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(token) = &token {

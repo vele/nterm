@@ -78,7 +78,10 @@ so you can search back through days of output.
   tab is closed; `runner_minutes = false` under `[panels]` stops that), kept across
   restarts. Click a host to list its idle and offline runners, a runner to open its
   settings page. Listing runners needs the `admin:org` scope; on Windows, if the Windows
-  `gh` login lacks it, nterm uses WSL's `gh` login instead. The **a32**
+  `gh` login lacks it, nterm uses WSL's `gh` login instead. If neither can, the tab says which
+  `gh` command fixes that, and finds out by itself within five minutes once you've run it
+  (or click to refresh). When GitHub can't be reached, the last list stays, with the error
+  below it. The **a32**
   tab lists your agent-32 instances with CPU,
   memory and the Claude/Codex agents running on each, buttons to start, stop, restart or
   wake them, and Shell / Chat to open `a32 shell` / `a32 chat` in a tab (the key comes

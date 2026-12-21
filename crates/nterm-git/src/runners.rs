@@ -11,7 +11,7 @@
 //! counts half. The day's totals are saved to a file so a restart keeps them.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,9 @@ const ACTIVE_EVERY: Duration = Duration::from_secs(30);
 const BACKGROUND_EVERY: Duration = Duration::from_secs(60);
 /// How often to list the token's organizations again.
 const ORGS_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How often to look for a login that works, by itself, after GitHub refused the
+/// one there is. A click on refresh looks right away.
+const LOGIN_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A gap between samples longer than this (asleep, offline) isn't counted.
 const MAX_GAP: Duration = Duration::from_secs(5 * 60);
 
@@ -82,7 +85,9 @@ pub struct Snapshot {
     pub orgs: Vec<String>,
     /// Organizations whose runners the token can't see (needs org admin).
     pub no_access: Vec<String>,
+    /// What went wrong last time; `hosts` are then the last ones known.
     pub error: Option<String>,
+    /// When everything was last read without trouble.
     pub checked: Option<SystemTime>,
     /// Busy time is counted from here (today's first sample).
     pub counting_since: Option<SystemTime>,
@@ -102,18 +107,31 @@ struct State {
     snap: Snapshot,
 }
 
+/// Why to poll now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wake {
+    /// The panel opened, or a setting changed.
+    Changed,
+    /// Someone clicked refresh: check the login and the organizations again too.
+    Clicked,
+}
+
 pub struct RunnersWatcher {
     state: Arc<Mutex<State>>,
-    tx: Sender<()>,
+    tx: Sender<Wake>,
 }
 
 impl RunnersWatcher {
     /// `save` keeps the day's busy time across restarts; `today` says what day it is.
     pub fn new(save: Option<PathBuf>, today: Today, on_update: impl Fn() + Send + 'static) -> Self {
+        Self::start(Poller::new(GitHubClient::new(), save, today), on_update)
+    }
+
+    fn start(poller: Poller, on_update: impl Fn() + Send + 'static) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         let (tx, rx) = channel();
         let shared = state.clone();
-        std::thread::Builder::new().name("github-runners".into()).spawn(move || poll(&shared, &rx, save, today, on_update)).ok();
+        std::thread::Builder::new().name("github-runners".into()).spawn(move || poll(&shared, &rx, poller, on_update)).ok();
         Self { state, tx }
     }
 
@@ -123,7 +141,7 @@ impl RunnersWatcher {
         if s.active != active {
             s.active = active;
             if active {
-                let _ = self.tx.send(());
+                let _ = self.tx.send(Wake::Changed);
             }
         }
     }
@@ -133,12 +151,12 @@ impl RunnersWatcher {
         let Ok(mut s) = self.state.lock() else { return };
         if s.background != on {
             s.background = on;
-            let _ = self.tx.send(());
+            let _ = self.tx.send(Wake::Changed);
         }
     }
 
     pub fn refresh(&self) {
-        let _ = self.tx.send(());
+        let _ = self.tx.send(Wake::Clicked);
     }
 
     pub fn get(&self) -> Snapshot {
@@ -196,30 +214,15 @@ fn recent(series: &HashMap<String, BTreeMap<u64, u16>>, host: &str, now: SystemT
     (0..SERIES_SLOTS as u64).rev().map(|back| slots.and_then(|s| s.get(&slot.saturating_sub(back)).copied())).collect()
 }
 
-fn poll(state: &Mutex<State>, rx: &Receiver<()>, save: Option<PathBuf>, today: Today, notify: impl Fn()) {
-    let mut client = GitHubClient::new();
-    let (mut day, _) = today();
-    let mut saved = save.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Saved>(&b).ok()).unwrap_or_default();
-    if saved.day != day {
-        // Yesterday's busy time starts over; the sparklines carry on.
-        saved = Saved { day: day.clone(), series: std::mem::take(&mut saved.series), ..Saved::default() };
-    }
-    let mut orgs: Vec<String> = Vec::new();
-    let mut no_access: Vec<String> = Vec::new();
-    // Organizations without runners, skipped until the organizations are listed again.
-    let mut empty: Vec<String> = Vec::new();
-    let mut orgs_at: Option<Instant> = None;
-    // The last sample: when, and which runners ("org/name") were busy.
-    let mut last: Option<(SystemTime, HashMap<String, bool>)> = None;
-    let mut busy_since: HashMap<String, Option<SystemTime>> = HashMap::new();
-    // Whether WSL's GitHub login was tried after this one was refused everywhere.
-    let mut tried_wsl = false;
+fn poll(state: &Mutex<State>, rx: &Receiver<Wake>, mut poller: Poller, notify: impl Fn()) {
     let mut wait = Duration::ZERO;
     loop {
-        match rx.recv_timeout(wait) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+        let mut clicked = match rx.recv_timeout(wait) {
+            Ok(wake) => wake == Wake::Clicked,
+            Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => return,
-        }
+        };
+        clicked |= rx.try_iter().any(|wake| wake == Wake::Clicked);
         let (active, background) = match state.lock() {
             Ok(s) => (s.active, s.background),
             Err(_) => return,
@@ -229,123 +232,279 @@ fn poll(state: &Mutex<State>, rx: &Receiver<()>, save: Option<PathBuf>, today: T
             continue;
         }
         wait = if active { ACTIVE_EVERY } else { BACKGROUND_EVERY };
-        if !client.has_token() {
-            set(state, &notify, |s| s.snap.error = Some("Set GITHUB_TOKEN or run `gh auth login` to see your runners".into()));
-            continue;
-        }
         set(state, &notify, |s| s.snap.loading = true);
+        let snap = poller.round(clicked, Instant::now(), SystemTime::now());
+        set(state, &notify, |s| s.snap = snap);
+    }
+}
 
-        if orgs_at.is_none_or(|at| at.elapsed() >= ORGS_EVERY) {
-            match client.get::<Vec<Org>>("/user/orgs?per_page=100") {
+/// How asking GitHub went.
+#[derive(Default)]
+struct Asked {
+    error: Option<String>,
+    /// GitHub no longer takes the token (401).
+    rejected: bool,
+    /// The organizations whose runners were listed.
+    answered: Vec<String>,
+    /// GitHub said something, if only no.
+    reached: bool,
+}
+
+/// What the watcher's thread knows, from one poll to the next.
+struct Poller {
+    client: GitHubClient,
+    save: Option<PathBuf>,
+    today: Today,
+    saved: Saved,
+    orgs: Vec<String>,
+    orgs_at: Option<Instant>,
+    no_access: Vec<String>,
+    /// Organizations without runners, skipped until the organizations are listed again.
+    empty: Vec<String>,
+    /// Each organization's runners when they were last listed. A failed call leaves
+    /// them, so the panel doesn't go empty over one timeout.
+    lists: HashMap<String, Vec<Runner>>,
+    /// Each organization's last sample: when, and which runners ("org/name") were busy.
+    last: HashMap<String, (SystemTime, HashMap<String, bool>)>,
+    busy_since: HashMap<String, Option<SystemTime>>,
+    /// When it last looked for a login that works.
+    login_at: Option<Instant>,
+    checked: Option<SystemTime>,
+}
+
+impl Poller {
+    fn new(client: GitHubClient, save: Option<PathBuf>, today: Today) -> Self {
+        let saved = save.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Saved>(&b).ok()).unwrap_or_default();
+        Self {
+            client,
+            save,
+            today,
+            saved,
+            orgs: Vec::new(),
+            orgs_at: None,
+            no_access: Vec::new(),
+            empty: Vec::new(),
+            lists: HashMap::new(),
+            last: HashMap::new(),
+            busy_since: HashMap::new(),
+            login_at: None,
+            checked: None,
+        }
+    }
+
+    /// Refused by every organization: the token most likely lacks the admin:org scope.
+    fn all_denied(&self) -> bool {
+        !self.orgs.is_empty() && self.orgs.iter().all(|o| self.no_access.contains(o))
+    }
+
+    /// Ask every organization again, also those that said no or had no runners.
+    fn start_over(&mut self) {
+        self.no_access.clear();
+        self.empty.clear();
+        self.orgs_at = None;
+    }
+
+    /// Ask GitHub once, and say what to show. `now` and `at` are the same moment.
+    fn round(&mut self, clicked: bool, now: Instant, at: SystemTime) -> Snapshot {
+        let asked = self.ask(clicked, now);
+        self.count(&asked.answered, at);
+        if asked.error.is_none() && asked.reached {
+            self.checked = Some(at);
+        }
+        let error = if self.all_denied() {
+            Some("Your GitHub login can't list runners. Run `gh auth refresh -h github.com -s admin:org`".into())
+        } else {
+            asked.error
+        };
+        self.snapshot(error, at)
+    }
+
+    /// List the runners, looking for another login if this one is refused: the token
+    /// may have been replaced since, and on Windows, WSL's gh login may have the access
+    /// this one lacks.
+    fn ask(&mut self, clicked: bool, now: Instant) -> Asked {
+        let look = clicked || self.login_at.is_none_or(|t| now.saturating_duration_since(t) >= LOGIN_EVERY);
+        if look && self.all_denied() {
+            self.login_at = Some(now);
+            self.client.forget_token();
+            self.start_over();
+        } else if clicked {
+            self.client.renew_token();
+            self.start_over();
+        }
+        if !self.client.has_token() {
+            return Asked { error: Some("Set GITHUB_TOKEN or run `gh auth login` to see your runners".into()), ..Asked::default() };
+        }
+        let mut asked = self.list(now);
+        if !look {
+            return asked;
+        }
+        if asked.rejected {
+            // The client looks its token up again after a 401.
+            self.login_at = Some(now);
+            self.start_over();
+            asked = self.list(now);
+        }
+        if self.all_denied() {
+            self.login_at = Some(now);
+            if self.client.use_wsl_token() {
+                log::info!("runners: the GitHub token was refused by every organization; trying WSL's gh login");
+                self.start_over();
+                asked = self.list(now);
+            }
+        }
+        if asked.error.is_some() && !asked.rejected {
+            // Never got an answer: look again as soon as GitHub gives one.
+            self.login_at = None;
+        }
+        asked
+    }
+
+    /// One call for each organization that may have runners to show.
+    fn list(&mut self, now: Instant) -> Asked {
+        let mut asked = Asked::default();
+        if self.orgs_at.is_none_or(|t| now.saturating_duration_since(t) >= ORGS_EVERY) {
+            match self.client.get::<Vec<Org>>("/user/orgs?per_page=100") {
                 Ok(list) => {
-                    orgs = list.into_iter().map(|o| o.login).collect();
-                    no_access.clear();
-                    empty.clear();
-                    orgs_at = Some(Instant::now());
+                    self.start_over();
+                    self.orgs = list.into_iter().map(|o| o.login).collect();
+                    self.orgs_at = Some(now);
+                    self.lists.retain(|org, _| self.orgs.contains(org));
+                    asked.reached = true;
                 }
-                Err(e) if orgs.is_empty() => {
-                    set(state, &notify, |s| {
-                        s.snap.error = Some(e.to_string());
-                        s.snap.loading = false;
-                    });
-                    continue;
+                Err(e) if self.orgs.is_empty() || e == ApiError::Unauthorized => {
+                    return Asked { error: Some(e.to_string()), rejected: e == ApiError::Unauthorized, ..asked };
                 }
                 Err(_) => {}
             }
         }
-
-        let now = SystemTime::now();
-        let mut runners = Vec::new();
-        let mut error = None;
-        let visible: Vec<String> = orgs.iter().filter(|o| !no_access.contains(o) && !empty.contains(o)).cloned().collect();
-        let mut denied = 0;
-        for org in &visible {
-            match org_runners(&mut client, org) {
-                Ok(rs) if rs.is_empty() => empty.push(org.clone()),
-                Ok(rs) => runners.extend(rs),
-                Err(ApiError::Forbidden(_) | ApiError::NotFound { .. }) => {
-                    no_access.push(org.clone());
-                    denied += 1;
+        let visible: Vec<String> = self.orgs.iter().filter(|o| !self.no_access.contains(o) && !self.empty.contains(o)).cloned().collect();
+        for org in visible {
+            match org_runners(&mut self.client, &org) {
+                Ok(rs) => {
+                    asked.reached = true;
+                    if rs.is_empty() {
+                        self.empty.push(org.clone());
+                    }
+                    self.lists.insert(org.clone(), rs);
+                    asked.answered.push(org);
                 }
-                Err(e) => error = Some(e.to_string()),
+                Err(ApiError::Forbidden(_) | ApiError::NotFound { .. }) => {
+                    asked.reached = true;
+                    self.lists.remove(&org);
+                    self.no_access.push(org);
+                }
+                Err(e) => {
+                    asked.error = Some(e.to_string());
+                    if e == ApiError::Unauthorized {
+                        asked.rejected = true;
+                        break;
+                    }
+                }
             }
         }
-        // Refused by every organization: the token most likely lacks the
-        // admin:org scope. On Windows, WSL's gh login may have it.
-        let all_denied = denied > 0 && denied == visible.len() && runners.is_empty();
-        if all_denied && !tried_wsl {
-            tried_wsl = true;
-            if client.use_wsl_token() {
-                log::info!("runners: the GitHub token was refused by every organization; trying WSL's gh login");
-                no_access.clear();
-                empty.clear();
-                orgs_at = None;
-                wait = Duration::ZERO;
-                continue;
-            }
-        }
-        if all_denied && error.is_none() {
-            error = Some("Your GitHub login can't list runners. Run `gh auth refresh -h github.com -s admin:org`".into());
-        }
+        asked
+    }
 
-        // A new day starts the count again.
-        let (d, _) = today();
-        if d != day {
-            day = d;
-            saved = Saved { day: day.clone(), series: std::mem::take(&mut saved.series), ..Saved::default() };
-            last = None;
+    /// Count busy time from the samples of the organizations that `answered`. The
+    /// others' last lists are old: they show, but say nothing about now.
+    fn count(&mut self, answered: &[String], at: SystemTime) {
+        let mut sampled = Vec::new();
+        for org in answered {
+            let Some(runners) = self.lists.get(org) else { continue };
+            let busy_now: HashMap<String, bool> = runners.iter().map(|r| (key(r), r.busy)).collect();
+            account(&mut self.saved.busy, &mut self.busy_since, self.last.get(org), &busy_now, at);
+            self.last.insert(org.clone(), (at, busy_now));
+            sampled.extend(runners.iter().cloned());
         }
-        if saved.since == 0 {
-            saved.since = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        // A new day starts the count again; the sparklines carry on.
+        let (day, _) = (self.today)();
+        if self.saved.day != day {
+            self.saved = Saved { day, series: std::mem::take(&mut self.saved.series), ..Saved::default() };
         }
-        let busy_now: HashMap<String, bool> = runners.iter().map(|r| (key(r), r.busy)).collect();
-        account(&mut saved.busy, &mut busy_since, last.as_ref(), &busy_now, now);
-        if !runners.is_empty() || error.is_none() {
-            last = Some((now, busy_now));
+        if answered.is_empty() {
+            return;
         }
-        if !runners.is_empty() {
-            record(&mut saved.series, &runners, now);
+        if self.saved.since == 0 {
+            self.saved.since = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         }
-        if let Some(path) = &save
-            && let Ok(json) = serde_json::to_vec(&saved)
+        if !sampled.is_empty() {
+            record(&mut self.saved.series, &sampled, at);
+        }
+        if let Some(path) = &self.save
+            && let Err(e) = write_whole(path, &self.saved)
         {
-            let _ = std::fs::write(path, json);
+            log::warn!("could not save {}: {e}", path.display());
         }
-        for r in &mut runners {
-            let k = key(r);
-            r.busy_since = busy_since.get(&k).copied().flatten();
-            r.busy_today = Duration::from_secs_f64(saved.busy.get(&k).copied().unwrap_or(0.0));
+    }
+
+    fn snapshot(&self, error: Option<String>, at: SystemTime) -> Snapshot {
+        let mut runners = Vec::new();
+        for org in self.orgs.iter().filter_map(|o| self.lists.get(o)) {
+            for r in org {
+                let k = key(r);
+                // Too long ago to say it has been busy all along.
+                let fresh = self.last.get(&r.org).is_some_and(|(t, _)| !too_long(*t, at));
+                runners.push(Runner {
+                    busy_since: self.busy_since.get(&k).copied().flatten().filter(|_| fresh),
+                    busy_today: Duration::from_secs_f64(self.saved.busy.get(&k).copied().unwrap_or(0.0)),
+                    ..r.clone()
+                });
+            }
         }
         let mut hosts = group(runners);
         for h in &mut hosts {
-            h.series = recent(&saved.series, &h.name, now);
+            h.series = recent(&self.saved.series, &h.name, at);
         }
-        let series = recent(&saved.series, ALL_HOSTS, now);
-        let since = UNIX_EPOCH + Duration::from_secs(saved.since);
-        let (orgs_seen, denied) = (orgs.iter().filter(|o| !no_access.contains(o)).cloned().collect(), no_access.clone());
-        set(state, &notify, |s| {
-            s.snap = Snapshot { hosts, orgs: orgs_seen, no_access: denied, error, checked: Some(now), counting_since: Some(since), loading: false, series };
-        });
+        Snapshot {
+            hosts,
+            orgs: self.orgs.iter().filter(|o| !self.no_access.contains(o)).cloned().collect(),
+            no_access: self.no_access.clone(),
+            error,
+            checked: self.checked,
+            counting_since: (self.saved.since > 0).then(|| UNIX_EPOCH + Duration::from_secs(self.saved.since)),
+            loading: false,
+            series: recent(&self.saved.series, ALL_HOSTS, at),
+        }
     }
 }
 
+/// Write then rename, so a crash mid-write, or another nterm reading the file just
+/// then, never finds half of it (which would start the day's count again).
+fn write_whole(path: &Path, saved: &Saved) -> std::io::Result<()> {
+    let json = serde_json::to_vec(saved)?;
+    // Every window writes this file, so each needs a name of its own to write to.
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Whether nterm wasn't watching between these samples (asleep, offline).
+fn too_long(before: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(before).unwrap_or_default() > MAX_GAP
+}
+
 /// Add the time since the last sample to each runner's busy total (all of it if
-/// busy at both samples, half if at one), and note when runners went busy.
+/// busy at both samples, half if at one), and note when runners went busy. After a
+/// gap of more than [`MAX_GAP`] it's as if they were seen for the first time.
 fn account(total: &mut HashMap<String, f64>, busy_since: &mut HashMap<String, Option<SystemTime>>, last: Option<&(SystemTime, HashMap<String, bool>)>, busy_now: &HashMap<String, bool>, now: SystemTime) {
+    let last = last.filter(|(at, _)| !too_long(*at, now));
     if let Some((at, before)) = last {
         let gap = now.duration_since(*at).unwrap_or_default();
-        if gap <= MAX_GAP {
-            for (k, busy) in busy_now {
-                let share = match (before.get(k).copied().unwrap_or(false), *busy) {
-                    (true, true) => 1.0,
-                    (true, false) | (false, true) => 0.5,
-                    (false, false) => 0.0,
-                };
-                if share > 0.0 {
-                    *total.entry(k.clone()).or_default() += gap.as_secs_f64() * share;
-                }
+        for (k, busy) in busy_now {
+            let share = match (before.get(k).copied().unwrap_or(false), *busy) {
+                (true, true) => 1.0,
+                (true, false) | (false, true) => 0.5,
+                (false, false) => 0.0,
+            };
+            if share > 0.0 {
+                *total.entry(k.clone()).or_default() += gap.as_secs_f64() * share;
             }
         }
+    } else {
+        // Whatever was running then may have finished, and something else started.
+        busy_since.retain(|k, _| !busy_now.contains_key(k));
     }
     for (k, busy) in busy_now {
         match (last.and_then(|(_, b)| b.get(k).copied()), *busy) {
@@ -463,6 +622,7 @@ struct Label {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::github::Login;
 
     #[test]
     fn hosts_from_runner_names() {
@@ -542,6 +702,264 @@ mod tests {
         // Files from before the sparklines still load.
         let old: Saved = serde_json::from_str(r#"{"day":"2026-12-15","since":1797346996,"busy":{}}"#).unwrap();
         assert!(old.series.is_empty());
+    }
+
+    #[test]
+    fn a_sleep_does_not_invent_a_busy_time() {
+        let t = |s: u64| UNIX_EPOCH + Duration::from_secs(1_800_000_000 + s);
+        let sample = |a: bool, b: bool| HashMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+        let (mut total, mut since) = (HashMap::new(), HashMap::from([("b".to_string(), Some(t(0)))]));
+        // Ten hours asleep: "a" was idle before, "b" busy. Both are busy now, since who knows when.
+        account(&mut total, &mut since, Some(&(t(0), sample(false, true))), &sample(true, true), t(36_000));
+        assert_eq!(since, HashMap::from([("a".to_string(), None), ("b".to_string(), None)]));
+        assert!(total.is_empty());
+    }
+
+    /// GitHub, as far as the poller knows: answers by path and token.
+    struct FakeGitHub {
+        url: String,
+        /// What each organization answers for each token: a status, and runners as
+        /// (name, busy). Anything not listed is refused.
+        answers: Arc<Mutex<HashMap<(&'static str, &'static str), Answer>>>,
+        calls: Arc<Mutex<usize>>,
+        /// What each `gh` login has, by [`Login`].
+        own: Arc<Mutex<&'static str>>,
+        wsl: Arc<Mutex<Option<&'static str>>>,
+    }
+
+    type Answer = (u16, Vec<(&'static str, bool)>);
+
+    impl FakeGitHub {
+        fn new() -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let fake = Self { url, answers: Arc::default(), calls: Arc::default(), own: Arc::default(), wsl: Arc::default() };
+            let (answers, calls) = (fake.answers.clone(), fake.calls.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let lines: Vec<String> = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                    let path = lines[0].split(' ').nth(1).unwrap().to_string();
+                    let token = lines.iter().find_map(|l| l.to_lowercase().strip_prefix("authorization: bearer ").map(str::to_string)).unwrap_or_default();
+                    *calls.lock().unwrap() += 1;
+                    let answers = answers.lock().unwrap();
+                    let answer = |org: &str| answers.iter().find(|((t, o), _)| *t == token && *o == org).map(|(_, a)| a.clone());
+                    let (status, body) = if path.starts_with("/user/orgs") {
+                        (answer("*").map_or(200, |a| a.0), r#"[{"login":"acme"},{"login":"beta"}]"#.to_string())
+                    } else {
+                        let (status, runners) = answer(path.split('/').nth(2).unwrap()).unwrap_or((403, Vec::new()));
+                        let runners: Vec<_> = runners.iter().map(|(name, busy)| format!(r#"{{"id":1,"name":"{name}","status":"online","busy":{busy},"labels":[]}}"#)).collect();
+                        (status, format!(r#"{{"total_count":{},"runners":[{}]}}"#, runners.len(), runners.join(",")))
+                    };
+                    let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+            fake
+        }
+
+        fn answer(&self, token: &'static str, org: &'static str, status: u16, runners: &[(&'static str, bool)]) {
+            self.answers.lock().unwrap().insert((token, org), (status, runners.to_vec()));
+        }
+
+        fn poller(&self) -> Poller {
+            let (own, wsl) = (self.own.clone(), self.wsl.clone());
+            let find = move |login| match login {
+                Login::Own => Some(own.lock().unwrap().to_string()).filter(|t| !t.is_empty()),
+                Login::Wsl => wsl.lock().unwrap().map(str::to_string),
+            };
+            Poller::new(GitHubClient::with(&self.url, Box::new(find)), None, Box::new(|| ("2026-12-21".into(), UNIX_EPOCH)))
+        }
+    }
+
+    /// A poller and a clock to poll it by.
+    struct Clock {
+        poller: Poller,
+        start: Instant,
+        secs: u64,
+    }
+
+    impl Clock {
+        fn new(fake: &FakeGitHub) -> Self {
+            Self { poller: fake.poller(), start: Instant::now(), secs: 0 }
+        }
+
+        fn at(&self) -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(1_800_000_000 + self.secs)
+        }
+
+        fn after(&mut self, secs: u64, clicked: bool) -> Snapshot {
+            self.secs += secs;
+            let now = self.start + Duration::from_secs(self.secs);
+            self.poller.round(clicked, now, self.at())
+        }
+    }
+
+    fn names(s: &Snapshot) -> Vec<&str> {
+        s.hosts.iter().flat_map(|h| &h.runners).map(|r| r.name.as_str()).collect()
+    }
+
+    const FIX: &str = "gh auth refresh -h github.com -s admin:org";
+
+    #[test]
+    fn the_way_to_fix_the_login_stays_until_it_is_fixed() {
+        let fake = FakeGitHub::new();
+        *fake.own.lock().unwrap() = "narrow";
+        fake.answer("wide", "acme", 200, &[("run1-01", true)]);
+        let mut c = Clock::new(&fake);
+        for i in 0..5 {
+            let s = c.after(30, false);
+            assert!(s.error.as_ref().is_some_and(|e| e.contains(FIX)), "poll {i}: {:?}", s.error);
+            assert_eq!(s.no_access, ["acme", "beta"]);
+        }
+        // Asked once, not every time.
+        assert_eq!(*fake.calls.lock().unwrap(), 3);
+        // Fixed: a click finds out at once.
+        *fake.own.lock().unwrap() = "wide";
+        let s = c.after(5, true);
+        assert_eq!((names(&s), &s.error, &s.no_access[..]), (vec!["run1-01"], &None, &["beta".to_string()][..]));
+    }
+
+    #[test]
+    fn a_fixed_login_is_found_without_a_click() {
+        let fake = FakeGitHub::new();
+        *fake.own.lock().unwrap() = "narrow";
+        fake.answer("wide", "acme", 200, &[("run1-01", true)]);
+        let mut c = Clock::new(&fake);
+        c.after(0, false);
+        *fake.own.lock().unwrap() = "wide";
+        assert!(names(&c.after(240, false)).is_empty(), "not more often than every five minutes");
+        assert_eq!(names(&c.after(60, false)), ["run1-01"]);
+        // A click also picks up a token that replaced one that still works.
+        *fake.own.lock().unwrap() = "wider";
+        fake.answer("wider", "beta", 200, &[("run2-01", false)]);
+        fake.answer("wider", "acme", 200, &[("run1-01", true)]);
+        assert_eq!(names(&c.after(10, false)), ["run1-01"]);
+        assert_eq!(names(&c.after(10, true)), ["run1-01", "run2-01"]);
+    }
+
+    #[test]
+    fn wsl_login_can_be_tried_again() {
+        let fake = FakeGitHub::new();
+        *fake.own.lock().unwrap() = "narrow";
+        *fake.wsl.lock().unwrap() = Some("wsl-1");
+        fake.answer("wsl-1", "acme", 200, &[("run1-01", false)]);
+        let mut c = Clock::new(&fake);
+        assert_eq!(names(&c.after(0, false)), ["run1-01"]);
+        // WSL's token is replaced: GitHub refuses the old one, and this system's login
+        // still can't list runners.
+        fake.answer("wsl-1", "acme", 401, &[]);
+        fake.answer("wsl-1", "beta", 401, &[]);
+        fake.answer("wsl-2", "acme", 200, &[("run1-01", true)]);
+        *fake.wsl.lock().unwrap() = Some("wsl-2");
+        let s = c.after(3600, false);
+        assert_eq!((names(&s), &s.error), (vec!["run1-01"], &None));
+        // WSL is down when it's needed: that's not the last word either.
+        fake.answer("wsl-2", "acme", 401, &[]);
+        *fake.wsl.lock().unwrap() = None;
+        assert!(c.after(3600, false).error.is_some_and(|e| e.contains(FIX)));
+        fake.answer("wsl-3", "acme", 200, &[("run1-01", true)]);
+        *fake.wsl.lock().unwrap() = Some("wsl-3");
+        assert_eq!(names(&c.after(300, false)), ["run1-01"]);
+    }
+
+    #[test]
+    fn a_failed_poll_keeps_the_last_list() {
+        let fake = FakeGitHub::new();
+        *fake.own.lock().unwrap() = "t";
+        fake.answer("t", "acme", 200, &[("run1-01", false)]);
+        fake.answer("t", "beta", 200, &[("run2-01", true)]);
+        let mut c = Clock::new(&fake);
+        c.after(0, false);
+        let good = c.at();
+        // One organization fails: its runners stay, and aren't counted meanwhile.
+        fake.answer("t", "beta", 502, &[]);
+        fake.answer("t", "acme", 200, &[("run1-01", true)]);
+        let s = c.after(60, false);
+        assert_eq!(names(&s), ["run1-01", "run2-01"]);
+        assert_eq!((s.error.as_deref(), s.checked), (Some("GitHub: unexpected HTTP 502"), Some(good)));
+        assert_eq!(s.hosts[1].busy_today(), Duration::ZERO);
+        // Both fail.
+        fake.answer("t", "acme", 502, &[]);
+        let s = c.after(30, false);
+        assert_eq!(names(&s).len(), 2);
+        // Back: the time since its own last sample counts, and it knows since when.
+        fake.answer("t", "beta", 200, &[("run2-01", true)]);
+        fake.answer("t", "acme", 200, &[("run1-01", true)]);
+        let s = c.after(30, false);
+        assert_eq!((s.error, s.checked), (None, Some(c.at())));
+        let r = |name: &str| s.hosts.iter().flat_map(|h| &h.runners).find(|r| r.name == name).unwrap().clone();
+        assert_eq!(r("run2-01").busy_today, Duration::from_secs(120));
+        assert_eq!(r("run1-01").busy_today, Duration::from_secs(90));
+        assert_eq!(r("run1-01").busy_since, Some(good + Duration::from_secs(30)));
+        // Overnight, a failed poll doesn't claim they were busy all along.
+        fake.answer("t", "beta", 502, &[]);
+        fake.answer("t", "acme", 502, &[]);
+        let s = c.after(36_000, false);
+        assert!(s.hosts.iter().flat_map(|h| &h.runners).all(|r| r.busy && r.busy_since.is_none()));
+    }
+
+    #[test]
+    fn midnight_starts_the_count_again_but_not_the_job() {
+        let fake = FakeGitHub::new();
+        *fake.own.lock().unwrap() = "t";
+        fake.answer("t", "acme", 200, &[("run1-01", false)]);
+        let mut c = Clock::new(&fake);
+        let day = Arc::new(Mutex::new("2026-12-21".to_string()));
+        let today = day.clone();
+        c.poller.today = Box::new(move || (today.lock().unwrap().clone(), UNIX_EPOCH));
+        c.after(0, false);
+        fake.answer("t", "acme", 200, &[("run1-01", true)]);
+        c.after(60, false);
+        let since = Some(c.at() - Duration::from_secs(30));
+        *day.lock().unwrap() = "2026-12-22".into();
+        let r = c.after(60, false).hosts[0].runners[0].clone();
+        assert_eq!((r.busy_since, r.busy_today), (since, Duration::ZERO));
+        // Asleep over the next midnight: since when isn't known.
+        *day.lock().unwrap() = "2026-12-23".into();
+        assert_eq!(c.after(36_000, false).hosts[0].runners[0].busy_since, None);
+    }
+
+    /// Clicking refresh is what checks the login again; opening the panel isn't.
+    #[test]
+    fn refresh_checks_the_login_again() {
+        let fake = FakeGitHub::new();
+        *fake.own.lock().unwrap() = "narrow";
+        fake.answer("wide", "acme", 200, &[("run1-01", true)]);
+        let (done, polled) = channel();
+        let w = RunnersWatcher::start(fake.poller(), move || {
+            let _ = done.send(());
+        });
+        let wait = |what: &dyn Fn(&Snapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !what(&w.get()) {
+                assert!(Instant::now() < deadline, "{:?}", w.get());
+                let _ = polled.recv_timeout(Duration::from_millis(100));
+            }
+        };
+        w.set_active(true);
+        wait(&|s| s.error.is_some() && !s.loading);
+        *fake.own.lock().unwrap() = "wide";
+        w.refresh();
+        wait(&|s| s.error.is_none() && !s.hosts.is_empty());
+    }
+
+    #[test]
+    fn the_saved_day_is_replaced_whole() {
+        let dir = std::env::temp_dir().join(format!("nterm-runners-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("runners-today.json");
+        let s = Saved { day: "2026-12-21".into(), since: 1, ..Saved::default() };
+        std::fs::write(&path, "x".repeat(100_000)).unwrap();
+        // Someone reading the old file still has all of it: the new one isn't written over it.
+        let mut old = std::fs::File::open(&path).unwrap();
+        write_whole(&path, &s).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut old, &mut text).unwrap();
+        assert_eq!(text.len(), 100_000);
+        assert_eq!(serde_json::from_slice::<Saved>(&std::fs::read(&path).unwrap()).unwrap(), s);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The whole watcher against the real API, two samples:
