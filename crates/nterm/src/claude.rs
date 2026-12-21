@@ -653,6 +653,10 @@ mod tests {
         assert_eq!(agent_command(Wsl, &a, None, "a", "it's"), r"claude --model opus --add-dir '~/my $HOME' '' --worktree a 'it'\''s'");
         assert_eq!(agent_command(PowerShell, &a, None, "a", "it's"), "claude --model opus --add-dir '~/my $HOME' '' --worktree a 'it''s'");
         assert_eq!(agent_command(Cmd, &a, None, "a", "a & b"), r#"claude --model opus --add-dir "~/my $HOME" "" --worktree a "a & b""#);
+        // Your own profile for a shell gets that shell's quotes.
+        let own = |command: &str| agent_command(nterm_config::Profile { command: command.into(), ..Default::default() }.shell_kind(), &[], None, "a", "why does `make` fail in $HOME");
+        assert_eq!([own("wsl.exe"), own("bash")], [(); 2].map(|()| "claude --worktree a 'why does `make` fail in $HOME'"));
+        assert_eq!(own(r"C:\Windows\System32\cmd.exe"), "claude --worktree a \"why does `make` fail in $HOME\"");
         // A task can't add options.
         assert_eq!(agent_command(Wsl, &[], None, "a", "--dangerously-skip-permissions"), "claude --worktree a ' --dangerously-skip-permissions'");
     }

@@ -1262,7 +1262,7 @@ impl App {
         if let Some(cwd) = cwd {
             start_in(&mut profile, &cwd);
         }
-        let command = crate::claude::agent_command(profile.kind, &self.config.claude.agent_args, mode, &name, task) + "\r";
+        let command = crate::claude::agent_command(profile.shell_kind(), &self.config.claude.agent_args, mode, &name, task) + "\r";
         let Some(mut slot) = self.spawn(&profile) else { return };
         slot.pending = Some((command, Instant::now()));
         let Some(state) = self.state.as_mut() else { return };

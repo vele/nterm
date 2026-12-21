@@ -422,6 +422,8 @@ pub fn shell_quote(kind: nterm_config::ProfileKind, s: &str) -> String {
     let ending = |s: &str| "\\".repeat(s.len() - s.trim_end_matches('\\').len());
     // cmd has no escape for a quote inside quotes.
     let double = |s: &str| format!("\"{}{}\"", s.replace('"', "'"), ending(s));
+    // It expands %NAME% there, too. Outside of them ^ breaks up the name.
+    let percent = |s: &str| s.split('%').map(double).collect::<Vec<_>>().join("^%");
     match kind {
         // PowerShell also ends a string at any typographic single quote. Windows
         // PowerShell passes double quotes on unescaped, which ends the argument.
@@ -429,7 +431,7 @@ pub fn shell_quote(kind: nterm_config::ProfileKind, s: &str) -> String {
             let ending = if s.contains(' ') { ending(&s) } else { String::new() };
             format!("'{}{ending}'", s.replace(['\'', '"', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'], "''"))
         }
-        Cmd => double(&s),
+        Cmd => percent(&s),
         User | Unix if cfg!(windows) => double(&s),
         Wsl | GitBash | User | Unix => format!("'{}'", s.replace('\'', "'\\''")),
     }
@@ -574,6 +576,8 @@ mod tests {
         assert_eq!(shell_quote(PowerShell, "\u{201a}a\u{201b} \"b\""), "'''a'' ''b'''");
         assert_eq!(shell_quote(PowerShell, r"C:\my dir\"), r"'C:\my dir\\'");
         assert_eq!(shell_quote(Cmd, r"C:\dir\"), r#""C:\dir\\""#);
+        assert_eq!(shell_quote(Cmd, "fix the %OS% path"), r#""fix the "^%"OS"^%" path""#);
+        assert_eq!(shell_quote(Cmd, r"C:\%OS%"), r#""C:\\"^%"OS"^%"""#);
     }
 
     #[test]

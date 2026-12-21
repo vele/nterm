@@ -332,9 +332,11 @@ agent should get, list them in the config; none are added unless you do:
 agent_args = ["--model", "opus", "--add-dir", "/home/me/notes"]
 ```
 
-Each one reaches Claude as it is written: nterm quotes it for the tab's shell, so `~` and
-`$HOME` aren't expanded. PowerShell and cmd can't pass a double quote on reliably; there it
-becomes a single one, in the task too.
+Each one reaches Claude as it is written: nterm quotes it for the tab's shell, so `~`,
+`$HOME` and `%NAME%` aren't expanded. PowerShell and cmd can't pass a double quote on
+reliably; there it becomes a single one, in the task too. For a profile of your own, nterm
+goes by its `command` (`wsl.exe`, `bash`, `pwsh`, `cmd`, ...); on Windows any other program
+gets double quotes, in which some shells do expand things.
 
 **Sessions come back.** nterm saves its tabs, splits, directories and tab names every few
 seconds and when the window closes, and reopens them next time. A pane that was running

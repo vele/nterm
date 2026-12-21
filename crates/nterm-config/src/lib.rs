@@ -45,7 +45,8 @@ pub struct Config {
 #[serde(default)]
 pub struct ClaudeConfig {
     /// Arguments added to every agent started with Ctrl+Shift+N, each as it is:
-    /// nterm quotes them, so the shell expands nothing in them.
+    /// nterm quotes them for the profile's shell (see [`Profile::shell_kind`]), so
+    /// that expands nothing in them.
     pub agent_args: Vec<String>,
 }
 
@@ -361,6 +362,26 @@ pub struct Profile {
     pub kind: ProfileKind,
 }
 
+impl Profile {
+    /// The kind of shell that reads what is typed: for the user's own profiles, whose
+    /// `kind` doesn't say, it goes by the program.
+    pub fn shell_kind(&self) -> ProfileKind {
+        if self.kind != ProfileKind::User {
+            return self.kind;
+        }
+        // Windows paths have both separators, and quotes at times.
+        let program = self.command.trim_matches('"').rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+        match program.strip_suffix(".exe").unwrap_or(&program) {
+            "wsl" | "debian" => ProfileKind::Wsl,
+            distro if distro.starts_with("ubuntu") => ProfileKind::Wsl,
+            "pwsh" | "powershell" => ProfileKind::PowerShell,
+            "cmd" => ProfileKind::Cmd,
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" => if cfg!(windows) { ProfileKind::GitBash } else { ProfileKind::Unix },
+            _ => ProfileKind::User,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProfileKind {
     #[default]
@@ -553,6 +574,22 @@ mod tests {
     fn default_config_file_parses() {
         let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn your_own_profiles_have_the_kind_of_their_program() {
+        let c: Config = toml::from_str("[[profiles]]\nname = \"Ubuntu\"\ncommand = \"wsl.exe\"\nargs = [\"-d\", \"Ubuntu\"]").unwrap();
+        assert_eq!((c.profiles[0].kind, c.profiles[0].shell_kind()), (ProfileKind::User, ProfileKind::Wsl));
+        let kind = |command: &str| Profile { command: command.into(), ..Default::default() }.shell_kind();
+        assert_eq!(kind(r"C:\Windows\System32\WSL.exe"), ProfileKind::Wsl);
+        assert_eq!(kind("ubuntu2404.exe"), ProfileKind::Wsl);
+        assert_eq!(kind(r"C:\Program Files\PowerShell\7\pwsh.exe"), ProfileKind::PowerShell);
+        assert_eq!(kind("cmd"), ProfileKind::Cmd);
+        let posix = if cfg!(windows) { ProfileKind::GitBash } else { ProfileKind::Unix };
+        assert_eq!([r"C:\Program Files\Git\bin\bash.exe", "/usr/bin/zsh"].map(kind), [posix; 2]);
+        assert_eq!(kind("ssh"), ProfileKind::User);
+        // A detected one is what it was detected as.
+        assert_eq!(Profile { command: "bash".into(), kind: ProfileKind::Wsl, ..Default::default() }.shell_kind(), ProfileKind::Wsl);
     }
 
     #[test]
