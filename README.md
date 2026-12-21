@@ -267,7 +267,10 @@ in containers, without any networking.
 
 When Claude runs in a tab:
 - The tab shows a ✳ that pulses while it works, or a yellow ● when it needs your input. A
-  question stays marked until you answer it, whatever Claude's agents do meanwhile.
+  question stays marked until you answer it, whatever Claude's agents do meanwhile, and so
+  does an agent's permission prompt after Claude's own turn has ended.
+- A message you send while Claude works belongs to the same stretch of work: the tab isn't
+  marked finished until Claude has answered that too, also when Esc cuts the first answer short.
 - A turn that ends while subagents or workflows still run isn't finished: the ✳ stands
   still and nterm says "waiting on 2 agents, 1 workflow" until Claude picks up their results.
   Shells and monitors left running are only counted ("idle · 1 shell running").

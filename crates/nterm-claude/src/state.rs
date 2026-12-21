@@ -190,11 +190,27 @@ impl WorkflowProgress {
     }
 }
 
+/// Who asks the user for something.
+#[derive(Debug, Clone, PartialEq)]
+enum Asker {
+    Main,
+    Agent(String),
+    /// Notifications don't say: the main conversation, or an agent in the
+    /// background.
+    Unknown,
+}
+
+impl Asker {
+    /// `None` is the main conversation, as in an event's `agent_id`.
+    fn new(agent: Option<&str>) -> Self {
+        agent.map_or(Self::Main, |id| Self::Agent(id.to_owned()))
+    }
+}
+
 /// Something the user is asked for: an answer, a plan's approval, a permission.
 #[derive(Debug, Clone, PartialEq)]
 struct Wait {
-    /// The subagent that asks, or `None` for the main conversation.
-    agent: Option<String>,
+    asker: Asker,
     /// The tool call it's about; a bare notification has neither.
     tool: Option<String>,
     tool_use_id: Option<String>,
@@ -203,10 +219,11 @@ struct Wait {
 }
 
 impl Wait {
-    /// A question or a plan: only its own answer ends it. (After a permission
-    /// prompt, the same conversation going on to another tool does too.)
-    fn is_question(&self) -> bool {
-        question_label(self.tool.as_deref()).is_some()
+    /// Whether the asker going on to another tool leaves this open. Only a
+    /// question does: its own answer always follows. A permission prompt or a plan
+    /// that you turned down ends without an event.
+    fn outlasts_tools(&self) -> bool {
+        self.tool.as_deref() == Some("AskUserQuestion")
     }
 }
 
@@ -302,6 +319,10 @@ pub struct ClaudeSession {
     turn_effort: Option<String>,
     /// A turn is under way.
     in_turn: bool,
+    /// You sent a message while the turn was under way, and Claude hasn't seen it
+    /// yet. No event says when it does: with the results of the running tools, or
+    /// as a turn of its own when this one ends, also when you end it.
+    queued: bool,
     /// The turn was cut short (interrupted, API error): the session is idle
     /// until the next one, whatever still runs in the background.
     halted: bool,
@@ -360,6 +381,7 @@ impl ClaudeSession {
             model_from_hook: false,
             turn_effort: None,
             in_turn: false,
+            queued: false,
             halted: false,
             gave_up: false,
             waits: Vec::new(),
@@ -420,6 +442,7 @@ impl ClaudeSession {
             (_, None) => self.apply_to_main(msg, now),
         }
 
+        self.drop_waits(|s, w| matches!(&w.asker, Asker::Agent(id) if s.agent_over(id)));
         self.prune_subagents();
         self.settle(now);
     }
@@ -483,21 +506,34 @@ impl ClaudeSession {
                 self.set_status(Status::Ended, now);
             }
             HookEvent::UserPromptSubmit { prompt } => {
-                match prompt.trim_start().strip_prefix(REPORT_TAG) {
+                let report = prompt.trim_start().strip_prefix(REPORT_TAG);
+                // Reports only come when their turn starts.
+                let queued = self.in_turn && report.is_none();
+                match report {
                     // Background work reporting back, not something you asked.
                     Some(report) => self.task_reported(report, now),
                     None => {
                         self.last_prompt = Some(one_line(prompt, PROMPT_CHARS)).filter(|p| !p.is_empty());
                         self.last_result = None;
+                        // You can't type while a dialog is open.
+                        self.drop_waits(|_, w| w.asker == Asker::Unknown);
                     }
                 }
                 self.set_error(None, None);
-                self.end_turn();
+                if queued && self.hears_interrupts() {
+                    // The tools go on.
+                    self.drop_waits(|_, w| w.asker == Asker::Main);
+                } else {
+                    self.end_turn();
+                }
                 self.resume_turn();
+                self.queued = queued;
             }
             HookEvent::PreToolUse(call) => {
                 self.resume_turn();
-                self.waits.retain(|w| w.agent.is_some() || w.is_question());
+                for over in self.drop_waits(|_, w| !matches!(w.asker, Asker::Agent(_)) && !w.outlasts_tools()) {
+                    self.running_tools.retain(|t| t.tool_use_id.is_none() || t.tool_use_id != over.tool_use_id);
+                }
                 self.pre_tool_use(call, now);
                 if question_label(Some(&call.tool_name)).is_some() {
                     self.wait_for(None, call, call.tool_use_id.clone());
@@ -511,6 +547,7 @@ impl ClaudeSession {
                 self.resume_turn();
                 self.answered(None, call);
                 self.post_tool_use(call, response.as_ref(), now);
+                self.queued &= !self.running_tools.is_empty();
             }
             HookEvent::PostToolUseFailure {
                 call,
@@ -522,6 +559,7 @@ impl ClaudeSession {
                 // An interrupted tool doesn't mean that Claude goes on.
                 if !is_interrupt {
                     self.resume_turn();
+                    self.queued &= !self.running_tools.is_empty();
                     self.set_error(error.as_deref().map(|e| one_line(e, 80)), None);
                 }
             }
@@ -530,6 +568,7 @@ impl ClaudeSession {
                 session_crons,
                 last_message,
             } => {
+                let goes_on = self.queued && self.hears_interrupts();
                 self.end_turn();
                 self.last_result = last_message.as_deref().map(|m| one_line(m, RESULT_CHARS)).filter(|m| !m.is_empty());
                 if let Some(crons) = session_crons {
@@ -540,6 +579,11 @@ impl ClaudeSession {
                     None => self.guess_background(),
                 }
                 self.finish_foreground(background_tasks.as_deref(), now);
+                if goes_on {
+                    // That was the answer to the message before.
+                    self.last_result = None;
+                    self.resume_turn();
+                }
             }
             HookEvent::StopFailure { error, details, message } => {
                 self.end_turn();
@@ -549,10 +593,16 @@ impl ClaudeSession {
                 self.finish_foreground(None, now);
             }
             HookEvent::Interrupt { .. } => {
+                let goes_on = self.queued;
                 self.end_turn();
-                self.halted = true;
-                self.interrupted = true;
+                self.waits.clear();
                 self.finish_foreground(None, now);
+                if goes_on {
+                    self.resume_turn();
+                } else {
+                    self.halted = true;
+                    self.interrupted = true;
+                }
             }
             HookEvent::PreCompact { trigger } => {
                 self.compacting = true;
@@ -567,6 +617,7 @@ impl ClaudeSession {
                 self.compacting = false;
                 if trigger.as_deref() == Some("manual") {
                     self.in_turn = false;
+                    self.queued = false;
                 }
             }
             HookEvent::PostModelSwitch { to_model, .. } => {
@@ -598,7 +649,8 @@ impl ClaudeSession {
                 } else if let Some(i) = self.agent_index(id) {
                     self.subagents[i].finish(now);
                 }
-                self.waits.retain(|w| w.agent.as_deref() != Some(id));
+                self.agent_went_on(id);
+                self.waits.retain(|w| w.asker != Asker::new(Some(id)));
                 if let Some(tasks) = background_tasks {
                     self.set_background(tasks.clone());
                 }
@@ -612,7 +664,8 @@ impl ClaudeSession {
                 let activity = describe_tool(call, self.cwd.as_deref());
                 self.agent_works(msg, id, Some(activity), now);
                 // What it asked before is settled: it wouldn't go on otherwise.
-                self.waits.retain(|w| w.agent.as_deref() != Some(id) || w.is_question());
+                self.waits.retain(|w| w.asker != Asker::new(Some(id)) || w.outlasts_tools());
+                self.agent_went_on(id);
                 if call.is_agent() {
                     self.agent_called(call, Some(id), now);
                 }
@@ -627,11 +680,13 @@ impl ClaudeSession {
             HookEvent::PostToolUse { call, response } => {
                 self.agent_works(msg, id, None, now);
                 self.answered(Some(id), call);
+                self.agent_went_on(id);
                 self.agent_call_done(call, response.as_ref(), now);
             }
             HookEvent::PostToolUseFailure { call, .. } => {
                 self.agent_works(msg, id, None, now);
                 self.answered(Some(id), call);
+                self.agent_went_on(id);
                 self.agent_call_done(call, None, now);
             }
             HookEvent::PreCompact { .. } => self.agent_works(msg, id, Some("compacting".into()), now),
@@ -641,7 +696,8 @@ impl ClaudeSession {
     }
 
     fn notification(&mut self, kind: Option<&str>, message: Option<&str>, agent: Option<&str>, now: SystemTime) {
-        let wait = |label: String| Wait { agent: agent.map(str::to_owned), tool: None, tool_use_id: None, label };
+        let asker = agent.map_or(Asker::Unknown, |id| Asker::new(Some(id)));
+        let wait = |label: String| Wait { asker: asker.clone(), tool: None, tool_use_id: None, label };
         match kind {
             // Usually the event for the prompt itself came first and says more.
             Some("permission_prompt") if self.waits.is_empty() => {
@@ -650,9 +706,14 @@ impl ClaudeSession {
             Some("elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input") => {
                 self.waits.push(wait(message.map_or_else(|| "Input needed".into(), |m| one_line(m, 60))));
             }
+            Some("elicitation_response" | "elicitation_complete") => {
+                self.waits.retain(|w| w.tool.is_some() || w.asker != asker);
+            }
             Some("idle_prompt") => {
-                // Only sent when no agent runs in the background.
+                // Only sent when no agent runs in the background. (You may have
+                // taken back the message that was queued.)
                 self.in_turn = false;
+                self.queued = false;
                 self.compacting = false;
                 self.waits.clear();
                 self.running_tools.clear();
@@ -668,7 +729,7 @@ impl ClaudeSession {
                 self.set_error(None, None);
             }
             Some("quota_auto_resume_stale") => {
-                self.waits = vec![wait("Limit reset: press Enter".into())];
+                self.waits = vec![Wait { asker: Asker::Main, ..wait("Limit reset: press Enter".into()) }];
             }
             Some("quota_auto_resume_disabled") => {
                 self.end_turn();
@@ -965,14 +1026,57 @@ impl ClaudeSession {
     }
 
     /// The turn is over, however it ended. What it left in the background is
-    /// for the caller.
+    /// for the caller, and agents there may still need the user.
     fn end_turn(&mut self) {
         self.in_turn = false;
+        self.queued = false;
         self.halted = false;
         self.interrupted = false;
         self.compacting = false;
         self.running_tools.clear();
-        self.waits.clear();
+        self.drop_waits(|s, w| match &w.asker {
+            Asker::Main => true,
+            Asker::Agent(id) => !s.knows_agent(id),
+            Asker::Unknown => !s.agents_run(),
+        });
+    }
+
+    /// Whether the hooks report interrupts. Without that a turn may have ended
+    /// unnoticed, and a message that seems to be queued starts a new one.
+    fn hears_interrupts(&self) -> bool {
+        self.hook_version >= Some(2)
+    }
+
+    /// Forgets the waits that are `over`, and returns them.
+    fn drop_waits(&mut self, over: impl Fn(&Self, &Wait) -> bool) -> Vec<Wait> {
+        let waits = std::mem::take(&mut self.waits);
+        let (over, open) = waits.into_iter().partition(|w| over(self, w));
+        self.waits = open;
+        over
+    }
+
+    fn knows_agent(&self, id: &str) -> bool {
+        self.agent_index(id).is_some() || self.workflow_agents.contains_key(id)
+    }
+
+    /// The agent `id` ran and is done.
+    fn agent_over(&self, id: &str) -> bool {
+        match self.agent_index(id) {
+            Some(i) => self.subagents[i].finished,
+            None => self.workflow_agents.get(id) == Some(&false),
+        }
+    }
+
+    fn agents_run(&self) -> bool {
+        self.running_subagents().next().is_some() || self.workflow_agents.values().any(|r| *r) || self.waiting_on() != (0, 0)
+    }
+
+    /// The agent `id` did something. Between turns only an agent can have asked,
+    /// so take what nobody is known to have asked for as settled.
+    fn agent_went_on(&mut self, id: &str) {
+        if !self.in_turn && self.knows_agent(id) {
+            self.waits.retain(|w| w.asker != Asker::Unknown);
+        }
     }
 
     fn set_error(&mut self, error: Option<String>, details: Option<String>) {
@@ -994,7 +1098,8 @@ impl ClaudeSession {
             let mut same = self.running_tools.iter().rev().filter(|t| agent.is_none() && t.name == call.tool_name);
             same.find(|t| t.description == description)?.tool_use_id.clone()
         });
-        let same_asker = |w: &Wait| w.agent.as_deref() == agent && w.tool == tool;
+        let asker = Asker::new(agent);
+        let same_asker = |w: &Wait| w.asker == asker && w.tool == tool;
         if self.waits.iter().any(|w| same_asker(w) && (id.is_none() || w.tool_use_id.is_none() || w.tool_use_id == id)) {
             return;
         }
@@ -1008,17 +1113,21 @@ impl ClaudeSession {
             }
             None => format!("Permission: {}", short_tool_name(&call.tool_name)),
         };
-        self.waits.push(Wait { agent: agent.map(str::to_owned), tool, tool_use_id: id, label });
+        self.waits.push(Wait { asker, tool, tool_use_id: id, label });
     }
 
     /// `call` finished: what it asked is answered.
     fn answered(&mut self, agent: Option<&str>, call: &ToolCall) {
+        let asker = Asker::new(agent);
         self.waits.retain(|w| {
             let settled = match (&w.tool_use_id, &call.tool_use_id) {
                 (Some(asked), Some(done)) => asked == done,
                 _ => w.tool.as_ref().is_none_or(|t| *t == call.tool_name),
             };
-            w.agent.as_deref() != agent || !settled
+            // What an unknown asker wants names no tool: any result settles it for
+            // the main conversation, see `agent_went_on` for the others.
+            let asked = w.asker == asker || (agent.is_none() && w.asker == Asker::Unknown);
+            !(asked && settled)
         });
     }
 
@@ -1229,6 +1338,9 @@ impl ClaudeSession {
             } else {
                 agent.finish(now);
             }
+        }
+        if !self.agents_run() {
+            self.waits.retain(|w| w.asker != Asker::Unknown);
         }
     }
 
@@ -1986,6 +2098,176 @@ mod tests {
         assert_eq!(s.status, Status::Working);
     }
 
+    /// As recorded with Claude Code 2.1.354: nothing comes for a plan you sent
+    /// back with a word on what to change.
+    #[test]
+    fn a_plan_sent_back_is_answered() {
+        let plan = r#""tool_name":"ExitPlanMode","tool_use_id":"p1","tool_input":{}"#;
+        let mut s = started("claude-opus-5-6");
+        ev(&mut s, 1, "PreToolUse", plan);
+        ev(&mut s, 1, "PermissionRequest", r#""tool_name":"ExitPlanMode","tool_input":{}"#);
+        ev(&mut s, 7, "Notification", r#""notification_type":"permission_prompt","message":"Claude needs your permission""#);
+        assert_eq!((s.status, s.activity().as_str()), (Status::WaitingForInput, "Plan approval"));
+        ev(&mut s, 20, "PreToolUse", READ);
+        assert_eq!((s.status, s.activity().as_str()), (Status::Working, "Read x"));
+        ev(&mut s, 21, "PostToolUse", READ);
+        assert_eq!((s.status, s.activity().as_str()), (Status::Working, "thinking"), "the plan isn't a running tool either");
+        // The next plan is a new question.
+        ev(&mut s, 30, "PreToolUse", &plan.replace("p1", "p2"));
+        assert_eq!(s.activity(), "Plan approval");
+    }
+
+    const V2: &str = r#""hook_version":2"#;
+
+    /// What you type while Claude works is queued. Recorded with Claude Code
+    /// 2.1.354: `UserPromptSubmit` comes when you send it, and nothing when Claude
+    /// gets to it.
+    #[test]
+    fn a_queued_message_goes_on_after_an_interrupt() {
+        let queue = |s: &mut ClaudeSession| ev(s, 3, "UserPromptSubmit", &format!(r#""prompt":"and that",{V2}"#));
+        // While Claude writes, or runs a tool.
+        for tool in [false, true] {
+            let mut s = started("claude-opus-5-6");
+            if tool {
+                ev(&mut s, 1, "PreToolUse", READ);
+            }
+            queue(&mut s);
+            assert_eq!(s.activity(), if tool { "Read x" } else { "thinking" }, "the tool runs on");
+            ev(&mut s, 4, "Interrupt", r#""source":"user","reason":"stop""#);
+            assert_eq!((s.status, s.activity().as_str(), s.in_turn(), s.interrupted), (Status::Working, "thinking", true, false));
+            // That was the queue.
+            ev(&mut s, 5, "Interrupt", r#""source":"user","reason":"stop""#);
+            assert_eq!((s.status, s.activity().as_str()), (Status::Idle, "interrupted"));
+        }
+
+        // Claude gets it along with the results of all the running tools.
+        let mut s = started("claude-opus-5-6");
+        ev(&mut s, 1, "PreToolUse", READ);
+        ev(&mut s, 1, "PreToolUse", &READ.replace("r1", "r2"));
+        queue(&mut s);
+        ev(&mut s, 4, "PostToolUse", READ);
+        let mut early = s.clone();
+        ev(&mut early, 5, "Interrupt", "");
+        assert_eq!(early.status, Status::Working);
+        ev(&mut s, 5, "PostToolUse", &READ.replace("r1", "r2"));
+        ev(&mut s, 6, "Interrupt", "");
+        assert_eq!((s.status, s.activity().as_str()), (Status::Idle, "interrupted"));
+
+        // A report isn't queued: its event comes when Claude gets to it.
+        let mut s = started("claude-opus-5-6");
+        ev(&mut s, 3, "UserPromptSubmit", r#""prompt":"<task-notification><task-id>w1</task-id>""#);
+        ev(&mut s, 4, "Interrupt", "");
+        assert_eq!(s.status, Status::Idle);
+    }
+
+    #[test]
+    fn a_queued_message_is_the_next_turn() {
+        let queued = |fields: &str| {
+            let mut s = started("claude-opus-5-6");
+            ev(&mut s, 3, "UserPromptSubmit", &format!(r#""prompt":"and that"{fields}"#));
+            ev(&mut s, 8, "Stop", &format!(r#""background_tasks":[],"last_assistant_message":"First."{fields}"#));
+            s
+        };
+        let mut s = queued(&format!(",{V2}"));
+        assert_eq!((s.status, s.in_turn(), s.last_result.as_deref()), (Status::Working, true, None));
+        assert_eq!(s.last_prompt.as_deref(), Some("and that"));
+        // You took it back before Claude got to it.
+        let mut back = s.clone();
+        ev(&mut back, 70, "Notification", r#""notification_type":"idle_prompt""#);
+        assert_eq!(back.status, Status::Idle);
+        ev(&mut s, 16, "Stop", r#""background_tasks":[],"last_assistant_message":"Second.""#);
+        assert_eq!((s.status, s.last_result.as_deref()), (Status::Idle, Some("Second.")));
+
+        // Hooks without Interrupt: you may have stopped the turn before.
+        assert_eq!(queued("").status, Status::Idle);
+    }
+
+    /// Recorded with Claude Code 2.1.354, but for the agent `a2`.
+    #[test]
+    fn an_agents_prompt_outlives_the_main_turn() {
+        let touch = r#""tool_name":"Bash","tool_use_id":"b1","tool_input":{"command":"touch x"}"#;
+        let asked = || {
+            let mut s = started("claude-opus-5-6");
+            agent_ev(&mut s, 1, "a1", "Explore", "SubagentStart", "");
+            agent_ev(&mut s, 1, "a1", "Explore", "PreToolUse", touch);
+            agent_ev(&mut s, 1, "a1", "Explore", "PermissionRequest", r#""tool_name":"Bash","tool_input":{"command":"touch x"}"#);
+            ev(&mut s, 4, "Stop", TASKS);
+            ev(&mut s, 6, "Notification", r#""notification_type":"permission_prompt","message":"Claude needs your permission""#);
+            assert_eq!((s.status, s.activity().as_str()), (Status::WaitingForInput, "Permission: Bash"));
+            s
+        };
+        // Another agent's report starts a turn, and that ends.
+        let mut s = asked();
+        ev(&mut s, 7, "UserPromptSubmit", r#""prompt":"<task-notification>\n<task-id>a2</task-id>""#);
+        ev(&mut s, 8, "Stop", TASKS);
+        assert_eq!(s.activity(), "Permission: Bash");
+        agent_ev(&mut s, 12, "a1", "Explore", "PostToolUse", touch);
+        assert_eq!((s.status, s.activity().as_str()), (Status::Background, "waiting on 2 agents, 1 workflow"));
+
+        // What else closes it: the agent is gone, or you stopped everything.
+        for (name, fields, then) in [
+            ("Stop", r#""background_tasks":[]"#, Status::Idle),
+            ("UserPromptSubmit", r#""prompt":"<task-notification><task-id>a1</task-id>""#, Status::Working),
+            ("Interrupt", "", Status::Idle),
+            ("SessionStart", r#""source":"resume""#, Status::Idle),
+            ("SessionEnd", "", Status::Ended),
+            ("Notification", r#""notification_type":"idle_prompt""#, Status::Idle),
+        ] {
+            let mut s = asked();
+            ev(&mut s, 20, name, fields);
+            assert_eq!((s.status, s.attention.as_deref()), (then, None), "{name}");
+        }
+        let mut s = asked();
+        agent_ev(&mut s, 20, "a1", "Explore", "SubagentStop", TASKS);
+        assert_eq!((s.status, s.activity().as_str()), (Status::Background, "waiting on 1 agent, 1 workflow"));
+    }
+
+    #[test]
+    fn a_form_is_over_when_its_agent_goes_on() {
+        let form = r#""notification_type":"elicitation_dialog","message":"form""#;
+        let mcp = r#""tool_name":"mcp__x__y","tool_use_id":"m1","tool_input":{}"#;
+        let list = r#""background_tasks":[{"id":"a1","type":"subagent"}]"#;
+        // Notifications don't say who asks.
+        let asked = |form_first: bool| {
+            let mut s = started("claude-opus-5-6");
+            agent_ev(&mut s, 1, "a1", "Explore", "PreToolUse", mcp);
+            let events = [("Stop", list), ("Notification", form)];
+            for i in if form_first { [1, 0] } else { [0, 1] } {
+                ev(&mut s, 2, events[i].0, events[i].1);
+            }
+            assert_eq!((s.status, s.activity().as_str()), (Status::WaitingForInput, "form"));
+            s
+        };
+        for form_first in [false, true] {
+            for (name, fields) in [("PostToolUse", mcp), ("PostToolUseFailure", mcp), ("PreToolUse", READ), ("SubagentStop", list)] {
+                let mut s = asked(form_first);
+                // Claude Code's internal agents say nothing about it.
+                ev(&mut s, 3, "SubagentStop", r#""agent_id":"internal""#);
+                assert_eq!(s.status, Status::WaitingForInput);
+                agent_ev(&mut s, 3, "a1", "Explore", name, fields);
+                assert_eq!(s.attention, None, "{name}");
+                assert_eq!(s.status, if name == "SubagentStop" { Status::Idle } else { Status::Background }, "{name}");
+            }
+            for kind in ["elicitation_response", "elicitation_complete"] {
+                let mut s = asked(form_first);
+                ev(&mut s, 3, "Notification", &format!(r#""notification_type":"{kind}""#));
+                assert_eq!(s.status, Status::Background, "{kind}");
+            }
+            let mut s = asked(form_first);
+            ev(&mut s, 3, "Stop", r#""background_tasks":[]"#);
+            assert_eq!(s.status, Status::Idle, "nobody is left who could ask");
+        }
+
+        // During a turn it may be the main conversation's.
+        let mut s = started("claude-opus-5-6");
+        ev(&mut s, 1, "PreToolUse", mcp);
+        ev(&mut s, 2, "Notification", form);
+        agent_ev(&mut s, 3, "a1", "Explore", "PreToolUse", READ);
+        assert_eq!(s.status, Status::WaitingForInput);
+        ev(&mut s, 4, "PostToolUse", mcp);
+        assert_eq!(s.status, Status::Working);
+    }
+
     #[test]
     fn permission_prompts_belong_to_who_asked() {
         let bash = |id: &str, cmd: &str| format!(r#""tool_name":"Bash","tool_use_id":"{id}","tool_input":{{"command":"{cmd}"}}"#);
@@ -2146,6 +2428,49 @@ mod tests {
             assert_eq!((s.status, s.running_subagents().count(), s.workflow()), (Status::Idle, 0, None));
         }
         assert!(waited > 20, "the sequences got there: {waited}");
+    }
+
+    #[test]
+    fn nothing_keeps_asking_for_ever() {
+        let plan = r#""tool_name":"ExitPlanMode","tool_use_id":"p1","tool_input":{}"#;
+        let prompt = format!(r#""prompt":"x",{V2}"#);
+        let events = [
+            ("UserPromptSubmit", prompt.as_str()),
+            ("PreToolUse", READ),
+            ("PostToolUse", READ),
+            ("PreToolUse", ASK),
+            ("PreToolUse", plan),
+            ("PermissionRequest", READ),
+            ("SubagentStart", ""),
+            ("SubagentStop", TASKS),
+            ("Stop", TASKS),
+            ("Interrupt", ""),
+            ("Notification", r#""notification_type":"elicitation_dialog""#),
+            ("Notification", r#""notification_type":"permission_prompt""#),
+        ];
+        let mut seed = 11u32;
+        let mut pick = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % n
+        };
+        let mut asked = 0;
+        for _ in 0..400 {
+            let mut s = started("claude-opus-5-6");
+            for t in 1..25 {
+                let (name, fields) = events[pick(events.len())];
+                match [None, Some(("a1", "Explore")), Some(("x1", WORKFLOW_AGENT))][pick(3)] {
+                    Some((id, kind)) if name != "Interrupt" && name != "Stop" && name != "UserPromptSubmit" => agent_ev(&mut s, t, id, kind, name, fields),
+                    _ => ev(&mut s, t, name, fields),
+                }
+            }
+            asked += usize::from(s.status == Status::WaitingForInput);
+            // Two, as a message may have been queued.
+            for t in [25, 26] {
+                ev(&mut s, t, "Stop", &format!(r#""background_tasks":[],{V2}"#));
+            }
+            assert_eq!((s.status, s.attention), (Status::Idle, None));
+        }
+        assert!(asked > 20, "the sequences got there: {asked}");
     }
 
     #[test]
@@ -2318,6 +2643,9 @@ mod tests {
         assert_eq!(s.error_text().as_deref(), Some("rate_limit: 429 Too Many Requests"));
         ev(&mut s, 2, "Notification", r#""notification_type":"quota_auto_resume_stale""#);
         assert_eq!((s.status, s.activity().as_str()), (Status::WaitingForInput, "Limit reset: press Enter"));
+        // It's the main conversation that waits, whatever agents do.
+        agent_ev(&mut s, 2, "a1", "Explore", "PreToolUse", READ);
+        assert_eq!(s.status, Status::WaitingForInput);
         ev(&mut s, 3, "Notification", r#""notification_type":"quota_auto_resume_fired""#);
         assert_eq!((s.status, s.last_error.as_deref()), (Status::Working, None));
         ev(&mut s, 4, "StopFailure", r#""error":"rate_limit","last_assistant_message":"API Error: Rate limit reached""#);

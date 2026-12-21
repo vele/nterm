@@ -461,6 +461,26 @@ mod tests {
         assert_eq!(apply(&mut s, now, &[agent, ask]), Transition::default());
     }
 
+    /// The order recorded with Claude Code 2.1.354, which says nothing when it
+    /// gets to a message you sent while it worked.
+    #[test]
+    fn a_queued_message_finishes_once() {
+        const DONE: Transition = Transition { finished: true, needs_input: false };
+        let event = |name: &str| format!(r#"{{"hook_event_name":"{name}","session_id":"a","hook_version":{HOOK_VERSION},"prompt":"go","background_tasks":[]}}"#);
+        let (prompt, stop, interrupt) = (event("UserPromptSubmit"), event("Stop"), event("Interrupt"));
+        let now = SystemTime::now();
+        let mut s = None;
+        // Sent at once with Esc.
+        assert_eq!(apply(&mut s, now, &[&prompt, &prompt, &interrupt]), Transition::default());
+        assert_eq!(mark(s.as_ref().unwrap()), Some(ClaudeMark::Working));
+        assert_eq!(apply(&mut s, now, &[&stop]), DONE);
+        // Left to wait for its turn.
+        assert_eq!(apply(&mut s, now, &[&prompt, &prompt, &stop]), Transition::default());
+        assert_eq!(mark(s.as_ref().unwrap()), Some(ClaudeMark::Working));
+        assert_eq!(apply(&mut s, now, &[&stop]), DONE);
+        assert_eq!(mark(s.as_ref().unwrap()), Some(ClaudeMark::Idle));
+    }
+
     #[test]
     fn silent_sessions_stay() {
         let start = SystemTime::now();
