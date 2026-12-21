@@ -9,6 +9,8 @@
 //! processes means asking Windows about each of several hundred, a hundred times the
 //! cost, so that happens every few seconds and when the panes change.
 
+mod process;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use process::started;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 /// How often to go through the processes.

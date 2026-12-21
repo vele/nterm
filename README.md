@@ -300,8 +300,14 @@ seconds and when the window closes, and reopens them next time. A pane that was 
 Claude Code gets `claude --resume <session>` typed into it, in the same permission mode
 (`--dangerously-skip-permissions` if it was started with it) and, when `wsl` was typed into
 a PowerShell tab, inside WSL in the project's directory. The conversation picks up where it
-was. Closing every tab starts the next launch fresh. Turn either part off with
-`restore_session = false` or `restore_claude = false` under `[window]`.
+was. A session stays saved until the resumed Claude reports in, so closing nterm again before it
+is up loses nothing; if resuming fails, nterm stops trying (at once where the shell marks its
+prompts, else after three starts). Closing every tab starts the next launch fresh. Turn
+either part off with `restore_session = false` or `restore_claude = false` under `[window]`.
+
+With several windows open, the first one is the one that's saved; when it closes, the next
+takes over. After a crash, just start nterm again: its tabs come back right away. A window
+opened for one thing, with `-p` or `-e`, is never saved and leaves the saved tabs alone.
 
 ### GitHub
 

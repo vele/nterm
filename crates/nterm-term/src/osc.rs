@@ -47,6 +47,9 @@ pub struct Signals {
     pub prompts: u64,
     /// Exit codes of finished commands, by the number of the prompt they were typed at.
     pub exits: VecDeque<(u64, i32)>,
+    /// How many commands have ended. Unlike `prompts`, a prompt that's merely drawn
+    /// again doesn't count, and unlike `exits`, a command whose shell gave no code does.
+    pub finished: u64,
 }
 
 impl Signals {
@@ -232,7 +235,10 @@ impl OscScanner {
         }
         match rest.first() {
             Some(b'A') => {
-                signals.command_started = None;
+                // Bash sends no D for a command its history leaves out (a repeat, say).
+                if signals.command_started.take().is_some() {
+                    signals.finished += 1;
+                }
                 signals.prompts += 1;
                 let n = signals.prompts;
                 out.extend_from_slice(format!("\x1b]8;id=nterm{n};{PROMPT_URI}{n}\x1b\\").as_bytes());
@@ -241,13 +247,17 @@ impl OscScanner {
             Some(b'B') => self.seen_b = true,
             Some(b'C') if signals.prompts > 0 => signals.command_started = Some(Instant::now()),
             Some(b'D') if signals.prompts > 0 => {
-                if let Some(started) = signals.command_started.take() {
+                let started = signals.command_started.take();
+                if let Some(started) = started {
                     if signals.durations.len() >= MAX_EXITS {
                         signals.durations.pop_front();
                     }
                     signals.durations.push_back((signals.prompts, started.elapsed()));
                 }
                 let code = std::str::from_utf8(&rest[1..]).ok().and_then(|r| r.trim_start_matches(';').split(';').next()?.trim().parse::<i32>().ok());
+                if started.is_some() || code.is_some() {
+                    signals.finished += 1;
+                }
                 if let Some(code) = code {
                     if signals.exits.len() >= MAX_EXITS {
                         signals.exits.pop_front();
@@ -442,6 +452,24 @@ mod tests {
         // Without C (and no Enter seen), there's no duration.
         scanner.feed(b"\x1b]133;D;1\x07\x1b]133;A\x07", &mut sig, &mut out);
         assert_eq!((sig.exit_code(2), sig.duration(2)), (Some(1), None));
+    }
+
+    #[test]
+    fn counts_commands_that_ended() {
+        let mut scanner = OscScanner::default();
+        let mut sig = Signals::default();
+        let mut feed = |bytes: &[u8]| {
+            scanner.feed(bytes, &mut sig, &mut Vec::new());
+            sig.finished
+        };
+        // The first prompt, and PowerShell drawing it again (a D with no code).
+        assert_eq!(feed(b"\x1b]133;D\x07\x1b]133;A\x07$ \x1b]133;B\x07"), 0);
+        assert_eq!(feed(b"\x1b]133;D\x07\x1b]133;A\x07$ \x1b]133;B\x07"), 0);
+        // Started and ended; ended with only a code; started and then just a prompt.
+        assert_eq!(feed(b"\x1b]133;C\x07"), 0);
+        assert_eq!(feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ "), 1);
+        assert_eq!(feed(b"\x1b]133;D;1\x07\x1b]133;A\x07$ "), 2);
+        assert_eq!(feed(b"\x1b]133;C\x07\x1b]133;A\x07$ "), 3);
     }
 
     #[test]

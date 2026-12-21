@@ -31,7 +31,7 @@ use crate::links::{FileTarget, Link};
 use crate::pace::{Cause, FrameCount, Moving, Pacer, animation_interval, background_output_shows};
 use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
-use crate::session::{SavedNode, SavedTab, Session};
+use crate::session::{MIN_SIZE, Resuming, SavedNode, SavedTab, Session, Shape};
 
 /// What to open in the first tab, from the command line.
 #[derive(Default, Debug)]
@@ -71,6 +71,11 @@ impl Launch {
             }
         }
         Ok(launch)
+    }
+
+    /// Started without saying what to open.
+    fn is_plain(&self) -> bool {
+        self.profiles.is_empty() && self.exec.is_none()
     }
 
     /// The profiles to open at startup, with `--exec` applied to the last.
@@ -133,6 +138,10 @@ struct Slot {
     claude: Option<nterm_claude::ClaudeSession>,
     /// A command to type once the shell is up (resuming Claude after a restore).
     pending: Option<(String, Instant)>,
+    /// The Claude session being resumed here after a restore, until it reports in.
+    resuming: Option<Resuming>,
+    /// The directory a restored pane started in, for shells that don't report theirs.
+    start_cwd: Option<String>,
     /// The last finished command already looked at (by prompt number), for notifications.
     seen_exit: u64,
     /// Every prompt in the scrollback for the scrollbar, and what it was computed from.
@@ -148,7 +157,57 @@ type PromptMark = (f32, Option<i32>);
 
 impl Slot {
     fn new(pane: Pane) -> Self {
-        Self { pane, exit_code: None, git_cwd: None, claude: None, pending: None, seen_exit: 0, prompt_marks: None, read_only: false }
+        Self { pane, exit_code: None, git_cwd: None, claude: None, pending: None, resuming: None, start_cwd: None, seen_exit: 0, prompt_marks: None, read_only: false }
+    }
+
+    /// Pick up a saved pane where it was: remember its directory, and queue resuming
+    /// its Claude session.
+    fn restore(&mut self, saved: &SavedNode, with_claude: bool) {
+        let SavedNode::Pane { cwd, .. } = saved else { return };
+        self.start_cwd = cwd.clone();
+        if let Some((resuming, command)) = Resuming::from_saved(saved).filter(|_| with_claude) {
+            self.pending = Some((format!("{command}\r"), Instant::now()));
+            self.resuming = Some(resuming);
+        }
+    }
+
+    /// Type the queued command once the shell is ready: it has reported its directory,
+    /// or it's had a moment to start. A shell that exited isn't going to be.
+    fn send_pending(&mut self) {
+        let (ready, finished) = {
+            let signals = self.pane.signals.lock();
+            (signals.cwd.is_some(), signals.finished)
+        };
+        if self.pending.as_ref().is_some_and(|(_, at)| !self.pane.exited && (ready || at.elapsed() > Duration::from_millis(2500)))
+            && let Some((text, _)) = self.pending.take()
+        {
+            if let Some(r) = self.resuming.as_mut() {
+                r.typed = Some((Instant::now(), finished));
+            }
+            self.pane.write(text.into_bytes());
+        }
+        // Back at the prompt without a word from Claude: resuming it failed.
+        self.resuming.take_if(|r| r.ended(finished));
+    }
+
+    /// Apply what Claude Code's hooks sent.
+    fn sync_claude(&mut self, now: SystemTime) -> crate::claude::Transition {
+        let payloads = std::mem::take(&mut self.pane.signals.lock().claude);
+        let t = crate::claude::apply_payloads(&mut self.claude, payloads, now);
+        if self.claude.as_ref().is_some_and(|c| c.session_id.is_some()) {
+            self.resuming = None;
+        }
+        crate::claude::expire(&mut self.claude, now);
+        t
+    }
+
+    /// How to bring this pane back.
+    fn saved(&self, with_claude: bool) -> SavedNode {
+        if let Some(r) = self.resuming.as_ref().filter(|_| with_claude) {
+            return r.saved(self.pane.profile.name.clone(), Instant::now());
+        }
+        let shell_cwd = self.pane.signals.lock().cwd.clone().or_else(|| self.start_cwd.clone());
+        saved_pane(&self.pane.profile, shell_cwd, self.claude.as_ref().filter(|_| with_claude))
     }
 }
 
@@ -160,7 +219,8 @@ struct Tab {
     tree: Node,
     /// Show only the focused pane, full size.
     zoomed: bool,
-    /// Output arrived while in the background.
+    /// Output arrived while in the background, or news from one of its panes while
+    /// you weren't looking at that pane.
     activity: bool,
     /// The progress its bar showed in the last frame.
     drawn_progress: Option<Progress>,
@@ -298,17 +358,16 @@ fn saved_pane(profile: &Profile, shell_cwd: Option<String>, claude: Option<&nter
     let cwd = claude.and_then(|c| c.cwd.clone()).or(shell_cwd);
     let distro = claude.and_then(|c| c.wsl_distro.clone()).filter(|_| profile.kind != ProfileKind::Wsl);
     let mode = claude.and_then(|c| if c.skip_permissions { Some("bypassPermissions".into()) } else { c.permission_mode.clone() });
-    SavedNode::Pane { profile: profile.name.clone(), cwd, claude: claude.and_then(|c| c.session_id.clone()), distro, mode }
+    SavedNode::Pane { profile: profile.name.clone(), cwd, claude: claude.and_then(|c| c.session_id.clone()), distro, mode, tries: 0 }
 }
 
 fn saved_node(tab: &Tab, node: &Node, with_claude: bool) -> SavedNode {
     match node {
         Node::Leaf(id) => {
             let Some(slot) = tab.index_of(*id).map(|i| &tab.slots[i]) else {
-                return SavedNode::Pane { profile: tab.pane().profile.name.clone(), cwd: None, claude: None, distro: None, mode: None };
+                return SavedNode::Pane { profile: tab.pane().profile.name.clone(), cwd: None, claude: None, distro: None, mode: None, tries: 0 };
             };
-            let shell_cwd = slot.pane.signals.lock().cwd.clone();
-            saved_pane(&slot.pane.profile, shell_cwd, slot.claude.as_ref().filter(|_| with_claude))
+            slot.saved(with_claude)
         }
         Node::Split { dir, ratio, a, b } => SavedNode::Split {
             dir: (*dir).into(),
@@ -499,12 +558,11 @@ pub struct App {
     unfurl: nterm_git::Unfurler,
     next_pane: PaneId,
     start: Instant,
-    /// This window saves the session (no other nterm window was already doing it).
-    owns_session: bool,
     /// Seconds since the session was last saved.
     session_tick: u32,
-    /// The window's size when last not maximized, to restore it unmaximized.
-    normal_size: Option<(f64, f64)>,
+    /// The window's size when last not maximized, to restore it unmaximized, and
+    /// whether it's maximized.
+    shape: Shape,
     /// The global hotkey currently registered.
     hotkey: String,
     /// Claude plan usage, polled in the background.
@@ -533,6 +591,7 @@ impl App {
             log::error!("config error, using defaults: {e:#}");
             Config::default()
         });
+        let shape = Shape { width: config.window.width as f64, height: config.window.height as f64, maximized: false };
         let profiles = config.all_profiles();
         let days = config.history.days;
         std::thread::spawn(move || nterm_term::history::prune(days));
@@ -609,9 +668,8 @@ impl App {
             unfurl,
             next_pane: 1,
             start: Instant::now(),
-            owns_session: false,
             session_tick: 0,
-            normal_size: None,
+            shape,
             hotkey: String::new(),
             usage,
             hooks_updated: Default::default(),
@@ -682,7 +740,7 @@ impl App {
         }
         if state.tabs.is_empty() {
             // Everything was closed on purpose: next time starts fresh.
-            if self.owns_session {
+            if self.saves_session() && crate::session::may_save() {
                 crate::session::clear();
             }
             event_loop.exit();
@@ -827,19 +885,24 @@ impl App {
     /// The window as it is now, for the next start.
     fn snapshot(&mut self, running: bool) -> Option<Session> {
         let state = self.state.as_ref()?;
-        let maximized = state.window.is_maximized();
-        if !maximized && state.window.fullscreen().is_none() {
-            let size = state.window.inner_size().to_logical::<f64>(state.window.scale_factor());
-            self.normal_size = Some((size.width, size.height));
-        }
-        let (width, height) = self.normal_size.unwrap_or((self.config.window.width as f64, self.config.window.height as f64));
+        let window = &state.window;
+        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+        self.shape = self.shape.remember(window.is_minimized() == Some(true), window.is_maximized(), window.fullscreen().is_some(), (size.width, size.height));
+        let Shape { width, height, maximized } = self.shape;
         let with_claude = self.config.window.restore_claude;
         let tabs = state.tabs.iter().map(|tab| tab.saved(with_claude)).collect();
-        Some(Session { running, active: state.active, maximized, width, height, tabs })
+        Some(Session { running, owner: Some(crate::session::Owner::me()), active: state.active, maximized, width, height, tabs })
+    }
+
+    /// Whether this window's tabs are worth coming back to: not when it was started
+    /// for one thing (`-p`, `-e`), which mustn't replace the tabs saved before it.
+    fn saves_session(&self) -> bool {
+        self.config.window.restore_session && self.launch.is_plain()
     }
 
     fn save_session(&mut self, running: bool) {
-        if !self.owns_session || !self.config.window.restore_session {
+        // Another window may have the file, and may have closed since the last look.
+        if !self.saves_session() || !crate::session::may_save() {
             return;
         }
         if let Some(session) = self.snapshot(running) {
@@ -936,7 +999,7 @@ impl App {
     /// Start the panes of a saved split tree; slots come out in left-to-right order.
     fn restore_node(&mut self, node: &SavedNode, slots: &mut Vec<Slot>) -> Option<Node> {
         match node {
-            SavedNode::Pane { profile, cwd, claude, distro, mode } => {
+            SavedNode::Pane { profile, cwd, distro, .. } => {
                 let fallback = self.config.default_profile_index(&self.profiles);
                 let i = restore_profile(&self.profiles, profile, cwd.as_deref(), distro.as_deref(), fallback, self.wsl_profile_index());
                 let mut profile = self.profiles.get(i)?.clone();
@@ -944,9 +1007,7 @@ impl App {
                     start_in(&mut profile, cwd);
                 }
                 let mut slot = self.spawn(&profile)?;
-                if let Some(cmd) = claude.as_deref().filter(|_| self.config.window.restore_claude).and_then(|id| crate::session::resume_command(id, mode.as_deref())) {
-                    slot.pending = Some((format!("{cmd}\r"), Instant::now()));
-                }
+                slot.restore(node, self.config.window.restore_claude);
                 let id = slot.pane.id;
                 slots.push(slot);
                 Some(Node::Leaf(id))
@@ -962,16 +1023,10 @@ impl App {
         }
     }
 
-    /// Type queued commands once their shell is ready: it has reported its directory,
-    /// or it's had a moment to start.
+    /// Type queued commands in the panes whose shell is ready.
     fn send_pending(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
-        for slot in state.tabs.iter_mut().flat_map(|t| t.slots.iter_mut()) {
-            let ready = slot.pending.as_ref().is_some_and(|(_, at)| slot.pane.signals.lock().cwd.is_some() || at.elapsed() > Duration::from_millis(2500));
-            if ready && let Some((text, _)) = slot.pending.take() {
-                slot.pane.write(text.into_bytes());
-            }
-        }
+        state.tabs.iter_mut().flat_map(|t| t.slots.iter_mut()).for_each(Slot::send_pending);
     }
 
     /// A new tab with the active pane's shell, in the same directory.
@@ -3998,9 +4053,7 @@ impl App {
             let focus = tab.focus;
             let title = tab.title().to_string();
             for (si, slot) in tab.slots.iter_mut().enumerate() {
-                let payloads = std::mem::take(&mut slot.pane.signals.lock().claude);
-                let t = crate::claude::apply_payloads(&mut slot.claude, payloads, now);
-                crate::claude::expire(&mut slot.claude, now);
+                let t = slot.sync_claude(now);
                 let watching = state.focused && i == state.active && si == focus;
                 if (t.finished || t.needs_input) && !watching {
                     if i != state.active {
@@ -4686,17 +4739,15 @@ impl ApplicationHandler<UserEvent> for App {
         if self.state.is_some() {
             return;
         }
-        let wants = self.config.window.restore_session;
-        self.owns_session = wants && !crate::session::owned_elsewhere();
-        let fresh_launch = self.launch.profiles.is_empty() && self.launch.exec.is_none();
-        let restore = if self.owns_session && fresh_launch { crate::session::load() } else { None };
-        let size = restore.as_ref().map_or((self.config.window.width as f64, self.config.window.height as f64), |s| (s.width, s.height));
-        self.normal_size = Some(size);
+        let restore = if self.saves_session() { crate::session::load() } else { None };
+        if let Some(session) = &restore {
+            self.shape = session.shape((self.shape.width, self.shape.height));
+        }
         let attrs = Window::default_attributes()
             .with_title("nterm")
-            .with_inner_size(LogicalSize::new(size.0, size.1))
-            .with_maximized(restore.as_ref().is_some_and(|s| s.maximized))
-            .with_min_inner_size(LogicalSize::new(420, 240))
+            .with_inner_size(LogicalSize::new(self.shape.width, self.shape.height))
+            .with_maximized(self.shape.maximized)
+            .with_min_inner_size(LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1))
             // nterm draws its own title bar: tabs and window controls live in it.
             .with_decorations(false)
             .with_window_icon(load_icon(include_bytes!("../../../assets/icon/nterm-64.png")));
@@ -5013,5 +5064,82 @@ mod tests {
     fn shortens_wsl_home() {
         assert_eq!(shorten_path("/home/someone/src/app"), "~/src/app");
         assert_eq!(shorten_path("/etc"), "/etc");
+    }
+
+    #[test]
+    fn started_for_one_thing() {
+        let plain = |args: &[&str]| Launch::from_args(args.iter().map(|a| a.to_string())).unwrap().is_plain();
+        assert!(plain(&[]));
+        assert!(!plain(&["-p", "Ubuntu"]));
+        assert!(!plain(&["-e", "htop"]));
+    }
+
+    /// A pane restored from `saved`, running a shell that prints `script`.
+    #[cfg(unix)]
+    fn restored(saved: &SavedNode, script: &str) -> Slot {
+        let profile = Profile { name: "sh".into(), command: "/bin/sh".into(), args: vec!["-c".into(), format!("{script}; exec cat")], ..Default::default() };
+        let size = GridSize { cols: 80, lines: 10, cell_width: 8, cell_height: 16 };
+        let mut slot = Slot::new(Pane::spawn(1, &profile, size, 100, false, Arc::new(|_, _| {})).unwrap());
+        slot.restore(saved, true);
+        slot
+    }
+
+    #[cfg(unix)]
+    fn wait_for(slot: &Slot, what: impl Fn(&nterm_term::Signals) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !what(&slot.pane.signals.lock()) {
+            assert!(Instant::now() < deadline, "the shell never got there");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn payload(json: &str) -> String {
+        nterm_claude::protocol::encode_payload(json.as_bytes())
+    }
+
+    #[cfg(unix)]
+    fn saved_claude() -> SavedNode {
+        SavedNode::Pane { profile: "sh".into(), cwd: Some("/src/api".into()), claude: Some("abc-1".into()), distro: Some("Debian".into()), mode: Some("plan".into()), tries: 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_session_is_saved_until_claude_reports_in() {
+        let mut slot = restored(&saved_claude(), "printf '\\033]133;A\\007$ \\033]7;file://h/home/me\\007'");
+        // Before its command is typed, and after, wherever the shell started.
+        assert_eq!(slot.saved(true), saved_claude());
+        wait_for(&slot, |s| s.cwd.is_some());
+        slot.send_pending();
+        assert!(slot.pending.is_none());
+        slot.send_pending();
+        assert_eq!(slot.saved(true), saved_claude());
+        // Claude starts, under a new id: that one is saved from here on.
+        let hook = payload(r#"{"hook_event_name":"SessionStart","session_id":"new-2","cwd":"/src/web"}"#);
+        slot.pane.signals.lock().claude.push(hook);
+        slot.sync_claude(SystemTime::now());
+        let SavedNode::Pane { claude, cwd, .. } = slot.saved(true) else { unreachable!() };
+        assert_eq!((claude.as_deref(), cwd.as_deref()), (Some("new-2"), Some("/src/web")));
+        // It ended: nothing to resume.
+        let hook = payload(r#"{"hook_event_name":"SessionEnd","session_id":"new-2"}"#);
+        slot.pane.signals.lock().claude.push(hook);
+        slot.sync_claude(SystemTime::now());
+        assert!(matches!(slot.saved(true), SavedNode::Pane { claude: None, .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resume_that_failed_is_not_saved_again() {
+        // `read` takes the resume command; then the shell says it failed.
+        let mut slot = restored(&saved_claude(), "printf '\\033]133;A\\007$ '; read x; printf '\\033]133;C\\007\\033]133;D;1\\007\\033]133;A\\007$ '");
+        slot.pending.as_mut().unwrap().1 -= Duration::from_secs(3);
+        // Typed before the slow shell shows its first prompt, which isn't a failure.
+        slot.send_pending();
+        assert!(slot.pending.is_none());
+        assert_eq!(slot.saved(true), saved_claude());
+        wait_for(&slot, |s| s.prompts == 2);
+        slot.send_pending();
+        // The shell never said where it is, so it stays where it was restored.
+        assert_eq!(slot.saved(true), SavedNode::Pane { profile: "sh".into(), cwd: Some("/src/api".into()), claude: None, distro: None, mode: None, tries: 0 });
     }
 }
