@@ -72,6 +72,15 @@ pub struct Layout {
     pub lines: usize,
 }
 
+/// The side panel's header.
+struct SideHead {
+    /// Each tab, with its label as far as there's room for it.
+    tabs: Vec<(Rect, String)>,
+    /// Between a tab's edge and its label.
+    pad: f32,
+    close: Rect,
+}
+
 pub struct TitleBarRects {
     pub logo: Rect,
     pub tabs: Vec<Rect>,
@@ -134,6 +143,36 @@ impl Layout {
         shown.iter().rev().map(|&i| &status.right[i]).collect()
     }
 
+    /// The side panel's close button, and the tabs in the room before it. Where that is
+    /// short, the gaps between them go first, then half of their padding, and then the
+    /// longest labels lose their ends, but not the active tab's.
+    fn side_head(&self, view: &SidePanelView) -> SideHead {
+        let (r, cw) = (self.side, self.cell_w);
+        let pad = (14.0 * self.scale).round();
+        let h = (self.cell_h * 2.2).round();
+        let close = Rect { x: r.x + r.w - pad - h, y: r.y, w: h, h };
+        let mut x = r.x + pad;
+        let room = close.x - x;
+        let mut sizes: Vec<usize> = view.tabs.iter().map(|t| cells(t)).collect();
+        let width = |sizes: &[usize], pad: f32, gap: f32| sizes.iter().map(|n| (*n as f32 + 2.0 * pad) * cw + gap).sum::<f32>() - gap;
+        let gap = (4.0 * self.scale).round();
+        let spacing = [(1.0, gap), (1.0, 0.0), (0.5, 0.0)];
+        let (tab_pad, gap) = spacing.into_iter().find(|&(pad, gap)| width(&sizes, pad, gap) <= room).unwrap_or(spacing[2]);
+        while width(&sizes, tab_pad, gap) > room {
+            // A letter and the ellipsis say little enough.
+            let longest = (0..sizes.len()).filter(|&i| i != view.active && sizes[i] > 2).max_by_key(|&i| sizes[i]);
+            let Some(i) = longest else { break };
+            sizes[i] -= 1;
+        }
+        let tabs = view.tabs.iter().zip(sizes).map(|(label, n)| {
+            let w = (n as f32 + 2.0 * tab_pad) * cw;
+            let tab = Rect { x: x.min(close.x), y: r.y, w: w.min(close.x - x).max(0.0), h };
+            x += w + gap;
+            (tab, shorten(label, n).into_owned())
+        });
+        SideHead { tabs: tabs.collect(), pad: tab_pad * cw, close }
+    }
+
     /// The side panel's rows, laid out top to bottom (after `view.scroll` rows), and
     /// what a click on each part does. Shared by painting and hit-testing.
     pub fn side_panel_items(&self, view: &SidePanelView) -> Vec<(Rect, SideHit)> {
@@ -143,16 +182,11 @@ impl Layout {
         let ch = self.cell_h;
         let cw = self.cell_w;
         let mut out = Vec::new();
-        // Header: the tabs and a close button.
-        let head_h = (ch * 2.2).round();
-        let mut x = r.x + pad;
-        for (i, t) in view.tabs.iter().enumerate() {
-            let w = (t.chars().count() as f32 + 2.0) * cw;
-            out.push((Rect { x, y: r.y, w, h: head_h }, SideHit::Tab(i)));
-            x += w + (4.0 * s).round();
-        }
-        out.push((Rect { x: r.x + r.w - pad - head_h, y: r.y, w: head_h, h: head_h }, SideHit::Close));
-        let mut y = r.y + head_h + (6.0 * s).round();
+        // Header: the tabs and a close button, which nothing may cover.
+        let head = self.side_head(view);
+        out.push((head.close, SideHit::Close));
+        out.extend(head.tabs.iter().enumerate().map(|(i, (tab, _))| (*tab, SideHit::Tab(i))));
+        let mut y = r.y + head.close.h + (6.0 * s).round();
         let bottom = r.y + r.h - (6.0 * s).round();
         let inner = r.w - 2.0 * pad;
         for (i, item) in view.items.iter().enumerate().skip(view.scroll) {
@@ -1897,15 +1931,15 @@ fn paint_side_panel(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palet
     rect(&mut layers.chrome_bg, r, bg);
     // A 1px rule against the terminal.
     rect(&mut layers.chrome_bg, Rect { x: r.x, y: r.y, w: s.round().max(1.0), h: r.h }, mix(bg, fg, 0.14));
+    let head = layout.side_head(view);
     for (rr, hit) in layout.side_panel_items(view) {
         let hovered = view.hover == Some(hit);
         match hit {
             SideHit::Tab(i) => {
                 let active = i == view.active;
-                let label = &view.tabs[i];
-                text(&mut layers.chrome_fg, cache, rr.x + cw, text_y(rr, ch), label, if active { fg } else if hovered { mix(bg, fg, 0.75) } else { muted }, active, rr.w);
+                text(&mut layers.chrome_fg, cache, rr.x + head.pad, text_y(rr, ch), &head.tabs[i].1, if active { fg } else if hovered { mix(bg, fg, 0.75) } else { muted }, active, rr.w - head.pad);
                 if active {
-                    rect(&mut layers.chrome_fg, Rect { x: rr.x + cw, y: rr.y + rr.h - (2.0 * s).round(), w: rr.w - 2.0 * cw, h: (2.0 * s).round() }, palette.accent);
+                    rect(&mut layers.chrome_fg, Rect { x: rr.x + head.pad, y: rr.y + rr.h - (2.0 * s).round(), w: (rr.w - 2.0 * head.pad).max(0.0), h: (2.0 * s).round() }, palette.accent);
                 }
             }
             SideHit::Close => {
@@ -2122,6 +2156,39 @@ mod chrome_tests {
         // Kept to half the window: 480 - 2 * 21 is 39.8 cells.
         assert_eq!(layout(960.0, 1.5, 11.0, 52).side_cols(), 39);
         assert_eq!(layout(960.0, 1.5, 11.0, 0).side_cols(), 0);
+    }
+
+    #[test]
+    fn side_panel_tabs_leave_the_close_button_free() {
+        let labels = ["Agents", "Git", "CI", "Runners", "a32", "Vault"].map(String::from);
+        for scale in [1.0, 1.25, 1.5] {
+            for cols in 30..=60 {
+                for active in 0..labels.len() {
+                    let at = format!("{cols} columns at {scale}, tab {active}");
+                    let l = layout(2560.0, scale, (7.0 * scale).round(), cols);
+                    let view = SidePanelView { tabs: labels.to_vec(), active, ..Default::default() };
+                    let items = l.side_panel_items(&view);
+                    let close = items[0].0;
+                    assert_eq!(items[0].1, SideHit::Close, "{at}: it goes first");
+                    for (i, (tab, hit)) in items[1..].iter().enumerate() {
+                        assert_eq!(*hit, SideHit::Tab(i));
+                        assert!(tab.w >= 3.0 * l.cell_w && tab.x + tab.w <= close.x, "{at}: {i} at {tab:?}, {close:?}");
+                        assert!(i == 0 || tab.x >= items[i].0.x + items[i].0.w, "{at}: {i} covers the one before");
+                    }
+                    let head = l.side_head(&view);
+                    assert_eq!(head.tabs[active].1, labels[active], "{at}");
+                    assert!(cols < 52 || head.tabs.iter().zip(&labels).all(|((_, shown), label)| shown == label), "{at}");
+                }
+            }
+        }
+        // The smallest window: what doesn't fit is cut off.
+        let view = SidePanelView { tabs: labels.to_vec(), active: 5, ..Default::default() };
+        let head = layout(420.0, 1.0, 9.0, 52).side_head(&view);
+        assert!(head.tabs.iter().all(|(tab, _)| tab.w >= 0.0 && tab.x + tab.w <= head.close.x));
+        // With all the room there is they stand apart, as drawn.
+        let l = layout(2560.0, 1.0, 7.0, 60);
+        let tabs = l.side_head(&view).tabs;
+        assert_eq!((tabs[0].0.w, tabs[1].0.x - tabs[0].0.x), (8.0 * 7.0, 8.0 * 7.0 + 4.0));
     }
 
     #[test]
