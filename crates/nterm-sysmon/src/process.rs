@@ -45,7 +45,8 @@ mod tests {
     #[test]
     fn private_memory_is_our_own() {
         let before = private_memory().unwrap();
-        let block = vec![1u8; 200 << 20];
+        // An optimized build would leave out a block that nobody looks at.
+        let block = std::hint::black_box(vec![1u8; 200 << 20]);
         let with = private_memory().unwrap();
         // Other tests of this process come and go meanwhile, but not with this much.
         assert!((150 << 20..300 << 20).contains(&(with - before)), "{before}, then {with}");
