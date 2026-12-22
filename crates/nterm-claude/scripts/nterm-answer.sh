@@ -91,7 +91,9 @@ out=$(printf '%s' "$input" | jq -c --argjson a "$answer" --arg sum "$sum" '
 		| select(type == "array" and length > 0 and (length == 1 or $one.multiSelect == true)
 			and all(.[]; type == "number" and . == floor and . >= 0 and . < ($one.options | length))
 			and length == (unique | length))
-		| {key: $one.question, value: (unique | map($one.options[.].label) | join(", "))}]
+		# Of several, Claude Code quotes those that would read as more than one.
+		| {key: $one.question, value: (unique | map($one.options[.].label
+			| if $one.multiSelect == true and test("[,\"]") then tojson else . end) | join(", "))}]
 	| select(length == ($q | length))
 	| {hookSpecificOutput: {hookEventName: "PermissionRequest",
 		decision: {behavior: "allow", updatedInput: ($input + {answers: from_entries})}}}') || exit 0

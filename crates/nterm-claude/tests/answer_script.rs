@@ -142,6 +142,27 @@ fn an_answer_goes_to_claude_in_its_own_words() {
     assert!(hooks.files().is_empty());
 }
 
+/// As the keyboard answers in Claude Code 2.1.354.
+#[test]
+fn a_label_never_reads_as_several() {
+    let Some(hooks) = Hooks::new() else { return };
+    let stores = json!(["Postgres", "Redis", "Postgres, Redis", "the \"new\" one", "back\\slash"]);
+    let labels: Vec<&str> = stores.as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    let question = |multi: bool| json!({ "question": format!("Several: {multi}?"), "header": "Stores", "multiSelect": multi, "options": options(&labels) });
+    let input = request(json!([question(true), question(false)]));
+    for (several, one, expected) in [
+        (vec![0, 1], 0, ("Postgres, Redis", "Postgres")),
+        (vec![2], 2, ("\"Postgres, Redis\"", "Postgres, Redis")),
+        (vec![4, 3, 1], 3, (r#"Redis, "the \"new\" one", back\slash"#, "the \"new\" one")),
+    ] {
+        let (child, ask) = hooks.waiting(&input);
+        ask.send(&[several, vec![one]]).unwrap();
+        let out: Value = serde_json::from_str(&done(child)).unwrap();
+        let answers = &out["hookSpecificOutput"]["decision"]["updatedInput"]["answers"];
+        assert_eq!(*answers, json!({ "Several: true?": expected.0, "Several: false?": expected.1 }));
+    }
+}
+
 #[test]
 fn a_doubtful_answer_is_none() {
     if Hooks::new().is_none() {
