@@ -2198,6 +2198,19 @@ mod tests {
         assert_eq!((s.status, s.open_question()), (Status::WaitingForInput, None));
     }
 
+    /// As recorded with Claude Code 2.1.354, where a draft stays in the prompt below a
+    /// question.
+    #[test]
+    fn a_question_stays_when_you_send_a_draft() {
+        let mut s = started("claude-opus-5-6");
+        ev(&mut s, 1, "PreToolUse", &format!("{ASK},{V2}"));
+        let open = s.open_question();
+        ev(&mut s, 3, "UserPromptSubmit", &format!(r#""prompt":"my note",{V2}"#));
+        assert_eq!((s.status, s.questions.len(), s.open_question()), (Status::WaitingForInput, 1, open));
+        ev(&mut s, 9, "PostToolUse", &format!("{ASK},{V2}"));
+        assert_eq!((s.status, s.open_question()), (Status::Working, None));
+    }
+
     #[test]
     fn what_else_closes_a_question() {
         for (name, fields, then) in [
