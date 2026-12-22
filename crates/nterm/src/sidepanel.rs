@@ -306,7 +306,7 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[Hoo
             c.line(2, vec![s("▸ ", CLAUDE_COLOR), s(t.description.clone(), fg), s(format!(" · {}", since(now, t.started_at)), muted)], None);
         }
         if let Some(w) = x.workflow() {
-            c.line(2, vec![s("◯ ", CLAUDE_COLOR), s(w.label(), fg)], None);
+            c.line(2, vec![s("○ ", CLAUDE_COLOR), s(w.label(), fg)], None);
         }
         // Agents, running first, like Claude Code's own list.
         let subs = agent_tree(&x.subagents);
@@ -322,7 +322,7 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[Hoo
             } else {
                 let other = x.agent_difference(a).map(|d| format!(" · {d}")).unwrap_or_default();
                 let desc = if desc.is_empty() { desc } else { format!("  {desc}") };
-                c.line(indent, vec![s("◯ ", CLAUDE_COLOR), b(format!("{kind}{bg}"), fg), s(other, muted), s(desc, fg), s(format!(" · {}", since(now, a.started_at)), muted)], None);
+                c.line(indent, vec![s("○ ", CLAUDE_COLOR), b(format!("{kind}{bg}"), fg), s(other, muted), s(desc, fg), s(format!(" · {}", since(now, a.started_at)), muted)], None);
                 if let Some(act) = &a.activity {
                     c.line(indent + 2, vec![s(format!("└ {act}"), muted)], None);
                 }
@@ -1439,9 +1439,9 @@ mod tests {
         let has = |line: &str| assert!(text.iter().any(|t| t.starts_with(line)), "{line:?} in {text:#?}");
         has("  waiting on 1 agent, 1 workflow · ");
         has("  Opus 5.6 · medium · fast · up ");
-        has("  ◯ workflow docs-check: 1 running");
-        has("  ◯ Plan · ");
-        has("    ◯ Explore · Haiku 5.5 · low  Look closer · ");
+        has("  ○ workflow docs-check: 1 running");
+        has("  ○ Plan · ");
+        has("    ○ Explore · Haiku 5.5 · low  Look closer · ");
         has("      └ Read b.rs");
         assert!(!text.iter().any(|t| t.contains("out of date") || t.contains("cold")));
 

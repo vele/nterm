@@ -17,6 +17,8 @@ use nterm_render::{PaneView,
 };
 use nterm_term::Progress;
 
+use crate::sidepanel::Tab as SideTab;
+
 const W: u32 = 1440;
 const H: u32 = 900;
 const SCALE: f32 = 1.25;
@@ -472,7 +474,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     };
     let content = crate::sidepanel::agents(&p, &usage, &rows, &[], 52, now);
     let pane = PaneView { term, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() };
-    let side = |items, active| nterm_render::SidePanelView { tabs: crate::sidepanel::Tab::labels(), active, items, ..Default::default() };
+    let side = |items, tab: SideTab| nterm_render::SidePanelView { tabs: SideTab::labels(), active: tab.index(), items, ..Default::default() };
     let agent_tabs = [("~/src/nterm", ClaudeMark::Working), ("~/src/api", ClaudeMark::NeedsInput), ("follow-the-system-dark-mode", ClaudeMark::Done), ("~/src/nterm", ClaudeMark::Idle), ("~/src/docs", ClaudeMark::Background)]
         .map(|(title, mark)| TabView { title, claude: Some(mark), dot: rgb(WSL), progress: None, exited: false, activity: false, color: None })
         .into();
@@ -492,7 +494,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         search: None,
         agents: None,
         theme_builder: None,
-        side_panel: Some(side(content.items, 0)),
+        side_panel: Some(side(content.items, SideTab::Agents)),
         tooltip: None,
         context_menu: None,
         maximized: false,
@@ -506,7 +508,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     let usage = crate::usage::Usage { error: Some("Claude login expired".into()), seen_at: Some(ago(95)), ..usage };
     let rows = vec![row(1, "~/src/docs", &c, repo("docs", "main", None))];
     let outdated = [crate::claude::HookPlace::Local, crate::claude::HookPlace::Wsl("Ubuntu".into())];
-    ui.side_panel = Some(side(crate::sidepanel::agents(&p, &usage, &rows, &outdated, 52, now).items, 0));
+    ui.side_panel = Some(side(crate::sidepanel::agents(&p, &usage, &rows, &outdated, 52, now).items, SideTab::Agents));
     save(dir, "sidepanel-outdated.png", &r.render_to_rgba(&ui)?)?;
 
     ui.tabs.truncate(1);
@@ -533,7 +535,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         stashes: 1,
     });
     let content = crate::sidepanel::git(&p, &crate::sidepanel::GitInfo { status: None, snap: Some(&snap), ready: true, marked: true, loading: false, dir: Some("/home/you/src/nterm"), pinned: false, repos: &[] });
-    ui.side_panel = Some(nterm_render::SidePanelView { hover: Some(nterm_render::SideHit::Button(4, 1)), ..side(content.items, 1) });
+    ui.side_panel = Some(nterm_render::SidePanelView { hover: Some(nterm_render::SideHit::Button(4, 1)), ..side(content.items, SideTab::Git) });
     save(dir, "gitpanel.png", &r.render_to_rgba(&ui)?)?;
 
     use nterm_git::actions::{Deployment, Job, RepoActions, Run, RunState};
@@ -600,7 +602,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         github_error: None,
     };
     let content = crate::sidepanel::ci(&p, &actions, Some(&here), now);
-    ui.side_panel = Some(side(content.items, 2));
+    ui.side_panel = Some(side(content.items, SideTab::Ci));
     save(dir, "cipanel.png", &r.render_to_rgba(&ui)?)?;
 
     use nterm_git::runners::{Host, Runner, Snapshot as RunnerSnap};
@@ -654,7 +656,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         series: wave(9.0, 0.4),
     };
     let content = crate::sidepanel::runners(&p, &runners, &["run1".to_string()].into(), now);
-    ui.side_panel = Some(side(content.items, 3));
+    ui.side_panel = Some(side(content.items, SideTab::Runners));
     save(dir, "runnerspanel.png", &r.render_to_rgba(&ui)?)?;
 
     use crate::a32::{Fleet, Instance, Job as A32Job};
@@ -694,7 +696,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         ..Fleet::default()
     };
     let content = crate::sidepanel::a32(&p, &fleet, now);
-    ui.side_panel = Some(side(content.items, 5));
+    ui.side_panel = Some(side(content.items, SideTab::A32));
     save(dir, "a32panel.png", &r.render_to_rgba(&ui)?)?;
 
     let secrets = crate::vault::Secrets {
@@ -729,7 +731,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     );
     let masked = crate::app::mask_view(&shown, l.lines, &["s3cr3t-pa55-xyz".to_string()]);
     ui.panes = vec![PaneView { term: &shown, grid: l.grid, lines: l.lines, focused: true, marks: Vec::new(), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked }];
-    ui.side_panel = Some(side(content.items, 4));
+    ui.side_panel = Some(side(content.items, SideTab::Vault));
     save(dir, "vaultpanel.png", &r.render_to_rgba(&ui)?)?;
 
     drop(ui);
