@@ -2327,6 +2327,16 @@ impl App {
         Some((content, view))
     }
 
+    /// Whether a palette, list or menu is open over the window.
+    fn popup(state: &WindowState) -> bool {
+        state.commands.is_some() || state.menu.is_some() || state.agents.is_some() || state.context.is_some()
+    }
+
+    /// What is drawn over the side panel at this point.
+    fn over_side(state: &WindowState, layout: &Layout, x: f32, y: f32) -> Over {
+        over_side(Self::popup(state), state.search.as_ref().map(|s| s.history_mode), layout, x, y)
+    }
+
     /// A click in the side panel; true if it was in the panel.
     fn side_click(&mut self, event_loop: &ActiveEventLoop) -> bool {
         let Some(state) = self.state.as_ref() else { return false };
@@ -2343,6 +2353,11 @@ impl App {
             Some(nterm_render::SideHit::Close) => self.toggle_side(tab),
             Some(h) => {
                 if let Some(action) = content.action(h) {
+                    let steady = state.side.as_ref().is_some_and(|s| s.shown.is_steady(x, y, &action, Instant::now()));
+                    if action.answers() && !steady {
+                        self.toast("The panel has just moved: click again");
+                        return true;
+                    }
                     self.side_do(event_loop, action);
                 }
             }
@@ -3697,8 +3712,13 @@ impl App {
             self.context_menu_click(event_loop, pressed);
             return;
         }
-        if pressed && button == MouseButton::Left && state.side.is_some() && state.commands.is_none() && self.side_click(event_loop) {
-            return;
+        if pressed && button == MouseButton::Left && state.side.is_some() {
+            match Self::over_side(state, &layout, x, y) {
+                Over::Nothing if self.side_click(event_loop) => return,
+                // The search doesn't take clicks, and what it hides mustn't either.
+                Over::Search if layout.side.contains(x, y) => return,
+                _ => {}
+            }
         }
         let Some(state) = self.state.as_mut() else { return };
         // Outside the theme builder's panel, the terminal works as usual.
@@ -3981,7 +4001,8 @@ impl App {
         // Hovering the side panel highlights what a click would do.
         let layout_now = state.renderer.layout();
         if state.side.is_some() && layout_now.side.contains(x, y) {
-            let hover = self.side_view().and_then(|(_, view)| layout_now.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h));
+            let open = Self::over_side(state, &layout_now, x, y) == Over::Nothing;
+            let hover = self.side_view().filter(|_| open).and_then(|(_, view)| layout_now.side_panel_items(&view).into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h));
             let Some(state) = self.state.as_mut() else { return };
             let Some(side) = state.side.as_mut() else { return };
             if hover != side.hover {
@@ -4542,7 +4563,7 @@ impl App {
         self.a32.set_active(side_tab == Some(SideTab::A32));
         self.secrets.set_active(side_tab == Some(SideTab::Vault));
         self.take_secrets();
-        let side_view = self.side_view().map(|(_, v)| v);
+        let (side_content, side_view) = self.side_view().unzip();
         let time = self.start.elapsed().as_secs_f32();
         let commands_list = if self.state.as_ref().is_some_and(|s| s.commands.is_some()) { self.command_list() } else { Vec::new() };
         let Some(state) = self.state.as_mut() else { return };
@@ -4680,10 +4701,11 @@ impl App {
             };
             CommandsView { query, placeholder, items, selected }
         });
+        let popup = Self::popup(state);
         let search = state.search.as_mut().map(|s| s.view(focused_term));
         // Where the hovered link goes, once the mouse has rested on it a moment.
         const TIP_DELAY: Duration = Duration::from_millis(450);
-        let overlay = state.commands.is_some() || state.menu.is_some() || state.agents.is_some() || state.context.is_some() || search.is_some();
+        let overlay = popup || search.is_some();
         let tip_wait = state.link.as_ref().filter(|_| self.config.links.preview && !overlay && !state.selecting).map(|_| TIP_DELAY.saturating_sub(state.link_since.elapsed()));
         // Start fetching a GitHub link's preview as soon as it's hovered.
         let preview = state.link.as_ref().filter(|l| l.file.is_none() && tip_wait.is_some()).and_then(|l| self.unfurl.get(&l.url));
@@ -4703,6 +4725,12 @@ impl App {
             };
             Some(TooltipView { anchor, title: preview.as_ref().map(|i| i.title.clone()), text, hint })
         });
+        // What answers a question, unless something hides it.
+        let hidden = popup || search.as_ref().is_some_and(|s| s.history_mode);
+        let controls = match (&side_content, &side_view) {
+            (Some(content), Some(view)) if !hidden => content.controls(layout.side_panel_items(view)),
+            _ => Vec::new(),
+        };
         let ui = Ui {
             tabs,
             active: state.active,
@@ -4778,6 +4806,9 @@ impl App {
         // off to once a second while Windows keeps refusing (e.g. a locked screen).
         if presented {
             state.skipped_frames = 0;
+            if let Some(side) = state.side.as_mut() {
+                side.shown.note(controls, now);
+            }
         } else {
             let retry = Duration::from_millis(100 << state.skipped_frames.min(3)).min(Duration::from_secs(1));
             state.skipped_frames = state.skipped_frames.saturating_add(1);
@@ -4788,6 +4819,25 @@ impl App {
             state.pace.schedule(now + wait + Duration::from_millis(5), Cause::Input);
         }
         state.frames.add(cause, now - started);
+    }
+}
+
+/// What a click on the side panel would hit first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+    Nothing,
+    /// The search bar, or the history's results.
+    Search,
+    /// A palette, list or menu: any click is for that.
+    Popup,
+}
+
+/// See [`App::over_side`]. `search`: whether the open search is in the history.
+fn over_side(popup: bool, search: Option<bool>, layout: &Layout, x: f32, y: f32) -> Over {
+    match search {
+        _ if popup => Over::Popup,
+        Some(history) if layout.search_covers(history, x, y) => Over::Search,
+        _ => Over::Nothing,
     }
 }
 
@@ -5441,6 +5491,21 @@ mod tests {
         let p = l.resolve(&Config::default(), &profiles).remove(0);
         assert_eq!(p.command, "wsl.exe");
         assert_eq!(p.args, ["-d", "Ubuntu", "--", "htop"]);
+    }
+
+    #[test]
+    fn a_click_reaches_the_side_panel_only_where_it_shows() {
+        let r = |x: f32, y: f32, w: f32, h: f32| Rect { x, y, w, h };
+        let layout = Layout {
+            width: 1280.0, height: 800.0, scale: 1.0, cell_w: 7.0, cell_h: 14.0, tab_bar: r(0.0, 0.0, 1280.0, 40.0), status: r(0.0, 776.0, 1280.0, 24.0),
+            grid: r(0.0, 40.0, 880.0, 736.0), content: r(0.0, 40.0, 880.0, 736.0), side: r(880.0, 40.0, 400.0, 736.0), cols: 125, lines: 52,
+        };
+        let over = |popup, search, y| over_side(popup, search, &layout, 1000.0, y);
+        assert_eq!((over(false, None, 60.0), over(false, None, 400.0)), (Over::Nothing, Over::Nothing));
+        // The bar hides the top, the history's results nearly everything.
+        assert_eq!((over(false, Some(false), 60.0), over(false, Some(false), 400.0)), (Over::Search, Over::Nothing));
+        assert_eq!((over(false, Some(true), 60.0), over(false, Some(true), 400.0)), (Over::Search, Over::Search));
+        assert_eq!((over(true, None, 400.0), over(true, Some(true), 400.0)), (Over::Popup, Over::Popup));
     }
 
     #[test]

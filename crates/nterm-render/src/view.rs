@@ -179,6 +179,32 @@ impl Layout {
         SideHead { tabs: tabs.collect(), pad: tab_pad * cw, close }
     }
 
+    /// The search bar, floating top-right, and below it the history's results.
+    fn search_rects(&self) -> (Rect, Rect) {
+        let s = self.scale;
+        let bar_h = (36.0 * s).max(self.cell_h * 1.7).round();
+        let bar_w = (self.cell_w * 56.0).min(self.width - 32.0 * s).round();
+        let bar = Rect {
+            x: (self.width - bar_w - 16.0 * s).round(),
+            y: (self.tab_bar.h + 10.0 * s).round(),
+            w: bar_w,
+            h: bar_h,
+        };
+        let results = Rect {
+            x: (16.0 * s).round(),
+            y: bar.y + bar.h + (10.0 * s).round(),
+            w: self.width - (32.0 * s).round(),
+            h: (self.status.y - bar.y - bar.h - 22.0 * s).max(self.cell_h * 6.0),
+        };
+        (bar, results)
+    }
+
+    /// Whether the open search is drawn over this point.
+    pub fn search_covers(&self, history_mode: bool, x: f32, y: f32) -> bool {
+        let (bar, results) = self.search_rects();
+        bar.contains(x, y) || (history_mode && results.contains(x, y))
+    }
+
     /// The side panel's rows, laid out top to bottom (after `view.scroll` rows), and
     /// what a click on each part does. Shared by painting and hit-testing.
     pub fn side_panel_items(&self, view: &SidePanelView) -> Vec<(Rect, SideHit)> {
@@ -1434,15 +1460,7 @@ fn paint_search(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, 
     let cw = layout.cell_w;
     let ch = layout.cell_h;
 
-    // Floating search bar, top-right of the terminal area.
-    let bar_h = (36.0 * s).max(ch * 1.7).round();
-    let bar_w = (cw * 56.0).min(layout.width - 32.0 * s).round();
-    let bar = Rect {
-        x: (layout.width - bar_w - 16.0 * s).round(),
-        y: (layout.tab_bar.h + 10.0 * s).round(),
-        w: bar_w,
-        h: bar_h,
-    };
+    let (bar, frame) = layout.search_rects();
     for i in 1..=3 {
         let g = i as f32 * 3.0 * s;
         rrect(&mut layers.overlay_bg, bar.inset(-g, -g), [0.0, 0.0, 0.0, 0.12], 10.0 * s + g);
@@ -1490,12 +1508,6 @@ fn paint_search(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, 
     }
 
     // History results panel below the bar.
-    let frame = Rect {
-        x: (16.0 * s).round(),
-        y: bar.y + bar.h + (10.0 * s).round(),
-        w: layout.width - (32.0 * s).round(),
-        h: (layout.status.y - bar.y - bar.h - 22.0 * s).max(ch * 6.0),
-    };
     rrect(&mut layers.overlay_bg, frame.inset(-1.0, -1.0), border, 12.0 * s + 1.0);
     rrect(&mut layers.overlay_bg, frame, mix(palette.chrome, palette.background, 0.5), 12.0 * s);
 
@@ -2200,6 +2212,15 @@ mod chrome_tests {
         let l = layout(2560.0, 1.0, 7.0, 60);
         let tabs = l.side_head(&view).tabs;
         assert_eq!((tabs[0].0.w, tabs[1].0.x - tabs[0].0.x), (8.0 * 7.0, 8.0 * 7.0 + 4.0));
+    }
+
+    #[test]
+    fn the_search_lies_over_the_side_panel() {
+        let l = layout(1280.0, 1.0, 7.0, 52);
+        let x = l.side.x + l.side.w / 2.0;
+        let covered = |history, y: f32| l.search_covers(history, x, l.side.y + y);
+        assert!(covered(false, 20.0) && !covered(false, 300.0) && !l.search_covers(false, 100.0, l.side.y + 20.0));
+        assert!(covered(true, 20.0) && covered(true, 300.0) && !covered(true, -20.0));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use nterm_git::GitHubRepo;
 use nterm_git::actions::{RunState, Snapshot as Actions};
 use nterm_git::cli::{Change, Snapshot};
 use nterm_render::palette::{Palette, mix};
-use nterm_render::{CLAUDE_COLOR, Rgba, SideHit, SideItem, cells, fit_cells, shorten};
+use nterm_render::{CLAUDE_COLOR, Rect, Rgba, SideHit, SideItem, cells, fit_cells, shorten};
 
 use crate::answering::{Answering, Progress};
 use crate::claude::{HookPlace, ago};
@@ -101,11 +101,50 @@ pub enum Do {
     Answer { pane: nterm_term::PaneId, ask: PathBuf },
 }
 
+impl Do {
+    /// Whether it's part of answering a question.
+    pub fn answers(&self) -> bool {
+        matches!(self, Do::Choose { .. } | Do::Answer { .. })
+    }
+}
+
 #[derive(Default)]
 pub struct SidePanel {
     pub tab: Tab,
     pub scroll: usize,
     pub hover: Option<SideHit>,
+    pub shown: Shown,
+}
+
+/// How long an answer control must have been in its place before a click counts.
+const STEADY: Duration = Duration::from_millis(400);
+
+/// Where the controls that answer a question were lately, each time from when. What
+/// other sessions do moves them, so one can slip under a click that was meant for
+/// another, and an answer can't be taken back.
+#[derive(Default)]
+pub struct Shown(Vec<(Instant, Vec<(Rect, Do)>)>);
+
+impl Shown {
+    /// These have just been drawn (see [`Content::controls`]).
+    pub fn note(&mut self, controls: Vec<(Rect, Do)>, now: Instant) {
+        if self.0.last().is_none_or(|(_, last)| *last != controls) {
+            self.0.push((now, controls));
+        }
+        let from = self.steady_from(now).unwrap_or(0);
+        self.0.drain(..from);
+    }
+
+    /// Whether `control` has been at this point long enough to be what a click means.
+    pub fn is_steady(&self, x: f32, y: f32, control: &Do, now: Instant) -> bool {
+        let at = |shown: &[(Rect, Do)]| shown.iter().find(|(r, _)| r.contains(x, y)).is_some_and(|(_, c)| c == control);
+        self.steady_from(now).is_some_and(|from| self.0[from..].iter().all(|(_, shown)| at(shown)))
+    }
+
+    /// What was on screen when that time began.
+    fn steady_from(&self, now: Instant) -> Option<usize> {
+        self.0.iter().rposition(|(at, _)| now.duration_since(*at) >= STEADY)
+    }
 }
 
 /// Rows plus what each row and button does.
@@ -114,6 +153,8 @@ pub struct Content {
     pub items: Vec<SideItem>,
     pub rows: Vec<Option<Do>>,
     pub buttons: Vec<Vec<Option<Do>>>,
+    /// The Send buttons, also those with nothing to send yet.
+    sends: Vec<(SideHit, Do)>,
 }
 
 impl Content {
@@ -141,6 +182,12 @@ impl Content {
             SideHit::Button(i, j) => self.buttons.get(i).and_then(|b| b.get(j)).cloned().flatten(),
             _ => None,
         }
+    }
+
+    /// The controls that answer a question, where they are laid out.
+    pub fn controls(&self, hits: Vec<(Rect, SideHit)>) -> Vec<(Rect, Do)> {
+        let send = |hit| self.sends.iter().find(|(h, _)| *h == hit).map(|(_, send)| send.clone());
+        hits.into_iter().filter_map(|(r, hit)| Some((r, send(hit).or_else(|| self.action(hit).filter(Do::answers))?))).collect()
     }
 }
 
@@ -470,8 +517,12 @@ fn answer_rows(c: &mut Content, p: &Palette, a: &Answering, ask: &Ask, pane: nte
     if a.progress() != Progress::NotTaken {
         c.push(SideItem::Gap, None);
     }
+    let answer = Do::Answer { pane, ask: ask.id().into() };
+    if choosing {
+        c.sends.push((SideHit::Button(c.items.len(), 0), answer.clone()));
+    }
     let send = match a.progress() {
-        Progress::Choosing => ("Send", a.ready().then(|| Do::Answer { pane, ask: ask.id().into() })),
+        Progress::Choosing => ("Send", a.ready().then_some(answer)),
         Progress::Sent => ("Sent", None),
         Progress::NotTaken => {
             c.line(2, vec![s("Claude didn't take that: answer it in the pane", p.colors[3])], go.clone());
@@ -1730,6 +1781,58 @@ mod tests {
         assert_eq!((click("  Claude didn't take that: answer it in the pane", &over), button(&over, 0)), (pane.clone(), pane));
         // Without its file it's as before.
         assert!(!show(&[row(&x)], NOW).0.iter().any(|t| t.starts_with('[') || t.contains('○')));
+    }
+
+    #[test]
+    fn a_click_counts_for_what_was_there_when_you_aimed() {
+        use nterm_render::{Layout, SidePanelView};
+        let (x, mut a, ask) = two_questions();
+        // Above it a session whose agent runs a tool, or is between two.
+        let other = |busy: bool| {
+            let agent = |name: &str| format!(r#"{{"hook_event_name":"{name}","agent_id":"a1","agent_type":"Explore","tool_name":"Read","tool_use_id":"r","tool_input":{{"file_path":"/a/b"}}}}"#);
+            let events = [r#"{"hook_event_name":"UserPromptSubmit","prompt":"go"}"#.to_string(), agent("SubagentStart"), agent("PreToolUse"), agent("PostToolUse")];
+            session(&events[..if busy { 3 } else { 4 }].iter().map(String::as_str).collect::<Vec<_>>(), NOW)
+        };
+        let r = Rect { x: 0.0, y: 0.0, w: 400.0, h: 1000.0 };
+        let layout = Layout { width: 400.0, height: 1000.0, scale: 1.0, cell_w: 7.0, cell_h: 16.0, tab_bar: r, status: r, grid: r, content: r, side: r, cols: 1, lines: 1 };
+        let drawn = |a: &Option<Answering>, busy: bool| {
+            let c = show(&[row(&other(busy)), AgentRow { answering: a.as_ref(), ..row(&x) }], NOW).1;
+            let hits = layout.side_panel_items(&SidePanelView { items: c.items.clone(), ..Default::default() });
+            c.controls(hits)
+        };
+        let at = |shown: &[(Rect, Do)], y: f32| shown.iter().find(|(r, _)| r.contains(40.0, y)).map(|(_, c)| c.clone());
+        let last = Do::Choose { pane: 1, ask: ask.id().into(), question: 1, option: 1 };
+        let send = Do::Answer { pane: 1, ask: ask.id().into() };
+        let start = Instant::now();
+        let ms = |ms| start + Duration::from_millis(ms);
+
+        let mut shown = Shown::default();
+        let before = drawn(&a, true);
+        shown.note(before.clone(), ms(0));
+        let middle = |c: &Do, shown: &[(Rect, Do)]| shown.iter().find(|(_, d)| d == c).map(|(r, _)| r.y + r.h / 2.0).unwrap();
+        assert!(!shown.is_steady(40.0, middle(&last, &before), &last, ms(100)), "it has only just come up");
+        // Picking moves nothing, so Send can follow at once.
+        for (q, o) in [(0, 0), (1, 0)] {
+            a.as_mut().unwrap().choose(ask.id(), q, o);
+        }
+        shown.note(drawn(&a, true), ms(1000));
+        assert!(shown.is_steady(40.0, middle(&send, &before), &send, ms(1050)));
+
+        // The other session's agent is done with its tool: all goes up by a line, and
+        // Send is where the last option was.
+        let after = drawn(&a, false);
+        let y = (0..1000).map(|y| y as f32 + 0.5).find(|y| at(&before, *y) == Some(last.clone()) && at(&after, *y) == Some(send.clone())).unwrap();
+        assert!(shown.is_steady(40.0, y, &last, ms(2000)) && !shown.is_steady(40.0, y, &send, ms(2000)), "nor before that is drawn");
+        shown.note(after.clone(), ms(2000));
+        assert!(!shown.is_steady(40.0, y, &send, ms(2100)));
+        // What stayed under the pointer still counts.
+        let same = (0..1000).map(|y| y as f32 + 0.5).find(|y| at(&before, *y) == Some(send.clone()) && at(&after, *y) == Some(send.clone())).unwrap();
+        assert!(shown.is_steady(40.0, same, &send, ms(2100)));
+        // Drawn again and again, it's steady from when it came there.
+        shown.note(after.clone(), ms(2300));
+        assert!(!shown.is_steady(40.0, y, &send, ms(2399)) && shown.is_steady(40.0, y, &send, ms(2400)));
+        shown.note(after, ms(2500));
+        assert_eq!(shown.0.len(), 1, "older ones are forgotten");
     }
 
     #[test]

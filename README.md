@@ -330,7 +330,8 @@ options and what each one means. Click an option to pick it, or several where Cl
 several, then click **Send**: nothing is picked for you, and nothing goes out before that.
 Anywhere else in the question a click goes to the pane, and so does "Other", for an answer in
 your own words. The dialog stays usable in the pane the whole time, and whichever answer comes
-first counts. If Claude hasn't taken yours after three seconds, nterm withdraws it and says to
+first counts. If other sessions' news moved the panel just before a click, nterm asks you to
+click again. If Claude hasn't taken yours after three seconds, nterm withdraws it and says to
 answer in the pane.
 
 nterm never types into Claude for this. A second hook, for that dialog alone, waits next to it
