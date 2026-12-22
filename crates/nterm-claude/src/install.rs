@@ -838,6 +838,19 @@ mod tests {
 }
 "#;
 
+    /// Windows builds install these in WSL, where sh takes a CR as part of the
+    /// line. A checkout without .gitattributes can add them.
+    #[test]
+    fn scripts_have_no_carriage_returns() {
+        for (name, script) in [
+            ("nterm-hook.sh", HOOK_SCRIPT),
+            ("nterm-answer.sh", ANSWER_SCRIPT),
+            ("nterm-statusline.sh", STATUSLINE_SCRIPT),
+        ] {
+            assert!(!script.contains('\r'), "{name} has CRLF line endings");
+        }
+    }
+
     #[test]
     fn install_preserves_and_is_idempotent() {
         let tmp = TempDir::new();

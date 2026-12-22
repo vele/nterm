@@ -47,7 +47,7 @@ jobs:
 
       - name: Test
         if: matrix.name != 'Linux'
-        run: cargo test -p nterm -p nterm-render -p nterm-config -p nterm-term
+        run: cargo test -p nterm -p nterm-render -p nterm-config -p nterm-term -p nterm-claude
 
       - name: Package (Windows)
         if: matrix.name == 'Windows'
