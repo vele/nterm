@@ -67,8 +67,13 @@ so you can search back through days of output.
   Ctrl+Shift+G switches it to git: branch, ahead/behind, the pull request and its checks,
   changed files (click one for its diff), branches (click to switch), recent commits, and
   buttons for fetch, pull, push, diff, log, commit, stash. Commands run at the pane's
-  prompt, so you see them. While Claude (or anything else) runs in the pane, a changed file
-  opens its diff in a split instead, where any key closes it once git is done.
+  prompt, so you see them; for a repository picked in a folder of several they name it
+  (`git -C <folder> ...`), and the shell stays where it is. While Claude (or anything else)
+  runs in the pane, a changed file
+  opens its diff in a split instead, where any key closes it once git is done. Without
+  [shell integration](#shell-integration) nterm can't be sure that there's a prompt, so it
+  types nothing: status, diff, log and commits open in such a split, and the buttons that
+  change something are off.
   The **CI** tab leads with the focused split: its repo, branch, PR, checks and the runs
   on that branch. Below it is GitHub Actions for the repositories open in panes, any in
   `[panels] ci_repos`, and every repository your token sees that was pushed to in the last

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nterm_claude::{ClaudeSession, Status, Subagent};
 use nterm_claude::protocol::Question;
+use nterm_config::ProfileKind;
 use nterm_git::GitHubRepo;
 use nterm_git::actions::{RunState, Snapshot as Actions};
 use nterm_git::cli::{Change, Snapshot};
@@ -59,8 +60,8 @@ pub enum Do {
     Run(String),
     /// Show what git says with these arguments in this directory, in a split of its own.
     View { dir: String, args: Vec<String> },
-    /// Ask for a commit message, then commit.
-    Commit,
+    /// Ask for a commit message, then commit with this (`git`, or [`git_in`] a folder).
+    Commit(String),
     OpenUrl(String),
     Refresh,
     /// Show this repository (a folder inside the pane's directory) instead.
@@ -540,6 +541,10 @@ pub struct GitInfo<'a> {
     pub ready: bool,
     /// Its shell says so itself (shell integration): without that it's a guess.
     pub marked: bool,
+    /// It's a split that only shows git's output.
+    pub viewer: bool,
+    /// The shell that reads what is typed there.
+    pub shell: ProfileKind,
     pub loading: bool,
     /// The directory shown, and whether it was picked rather than the pane's own.
     pub dir: Option<&'a str>,
@@ -552,7 +557,15 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
     let fg = p.foreground;
     let muted = mix(p.chrome, fg, 0.5);
     let mut c = Content::default();
-    let run = |cmd: &str| g.ready.then(|| Do::Run(cmd.to_string()));
+    // Only where a prompt is sure to be: Claude Code may run in the pane, or an editor.
+    let types = g.ready && g.marked;
+    let git = g.dir.filter(|_| g.pinned).map_or("git".to_string(), |dir| git_in(g.shell, dir));
+    let run = |args: &str| types.then(|| Do::Run(format!("{git} {args}")));
+    // What changes nothing can also run in a split of its own.
+    let look = |args: &str| match g.dir {
+        Some(dir) if !g.marked => Some(Do::View { dir: dir.into(), args: args.split(' ').map(str::to_string).collect() }),
+        _ => run(args),
+    };
 
     if g.pinned {
         c.line(0, vec![s("↩ back to the pane's folder", p.accent)], Some(Do::Unpin));
@@ -612,22 +625,22 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
         });
         c.line(0, vec![s(format!("#{} ", pr.number), p.colors[2]), s(pr.title.clone(), fg), s(checks, muted)], Some(Do::OpenUrl(pr.url.clone())));
     }
-    if !g.ready {
-        c.line(0, vec![s("Pane busy: buttons are off, files open in a split.", p.colors[3])], None);
+    if let Some(why) = buttons_off(g) {
+        c.line(0, vec![s(why, p.colors[3])], None);
     }
     let dirty = !snap.changes.is_empty();
     let repo_url = g.status.and_then(|r| r.remote.as_ref()).map(|r| format!("https://github.com/{}/{}", r.owner, r.repo));
     c.push(SideItem::Gap, None);
     c.buttons(vec![
-        ("Fetch", run("git fetch --prune")),
-        ("Pull", run("git pull --ff-only")),
-        ("Push", run("git push")),
-        ("Status", run("git status")),
-        ("Diff", run("git diff")),
-        ("Log", run("git log --oneline --graph --decorate -n 30")),
-        ("Commit…", (g.ready && dirty).then_some(Do::Commit)),
-        ("Stash", (g.ready && dirty).then(|| Do::Run("git stash push -u".into()))),
-        ("Pop", (g.ready && snap.stashes > 0).then(|| Do::Run("git stash pop".into()))),
+        ("Fetch", run("fetch --prune")),
+        ("Pull", run("pull --ff-only")),
+        ("Push", run("push")),
+        ("Status", look("status")),
+        ("Diff", look("diff")),
+        ("Log", look("log --oneline --graph --decorate -n 30")),
+        ("Commit…", (types && dirty).then(|| Do::Commit(git.clone()))),
+        ("Stash", run("stash push -u").filter(|_| dirty)),
+        ("Pop", run("stash pop").filter(|_| snap.stashes > 0)),
         ("GitHub", repo_url.map(Do::OpenUrl)),
         ("↻", Some(Do::Refresh)),
     ]);
@@ -655,18 +668,62 @@ pub fn git(p: &Palette, g: &GitInfo) -> Content {
     for br in &snap.branches {
         let current = *br == snap.branch;
         let spans = if current { vec![s("● ", p.accent), b(br.clone(), fg)] } else { vec![s("  ", muted), s(br.clone(), fg)] };
-        c.line(0, spans, (!current).then(|| run(&format!("git switch {}", quote(br)))).flatten());
+        c.line(0, spans, (!current).then(|| run(&format!("switch {}", quote(br)))).flatten());
     }
 
     c.push(SideItem::Gap, None);
     c.push(SideItem::Section("RECENT COMMITS".into()), None);
     for (sha, subject, when) in &snap.commits {
-        c.line(0, vec![s(format!("{sha} "), p.colors[3]), s(subject.clone(), fg), s(format!(" · {when}"), muted)], run(&format!("git show --stat {sha}")));
+        c.line(0, vec![s(format!("{sha} "), p.colors[3]), s(subject.clone(), fg), s(format!(" · {when}"), muted)], look(&format!("show --stat {sha}")));
     }
     if snap.stashes > 0 {
         c.line(0, vec![s(format!("{} stash entr{}", snap.stashes, if snap.stashes == 1 { "y" } else { "ies" }), muted)], None);
     }
     c
+}
+
+/// Why buttons are off, if they are.
+fn buttons_off(g: &GitInfo) -> Option<&'static str> {
+    if g.viewer {
+        Some("This split only shows git: use the shell's pane.")
+    } else if !g.marked {
+        Some("No shell integration here: you can only look.")
+    } else if !g.ready {
+        Some("Pane busy: buttons are off, files open in a split.")
+    } else {
+        None
+    }
+}
+
+/// `git` for a repository that the shell isn't in, to type there. The shell itself stays
+/// where it is.
+fn git_in(shell: ProfileKind, dir: &str) -> String {
+    // In WSL or a remote shell started from PowerShell, say.
+    let shell = if dir.starts_with('/') { ProfileKind::Wsl } else { shell };
+    let backslash = matches!(shell, ProfileKind::PowerShell | ProfileKind::Cmd);
+    let plain = dir.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:".contains(c) || (backslash && c == '\\'));
+    let dir = if plain { dir.to_string() } else { crate::input::shell_quote(shell, dir) };
+    format!("git -C {dir}")
+}
+
+/// The ways to commit with `git` (see [`Do::Commit`]): what each does, and its command.
+pub fn commits(git: &str, message: &str) -> [(String, String); 3] {
+    let m = quote(message);
+    let m = if m.starts_with('"') { m } else { format!("\"{m}\"") };
+    [
+        (format!("Commit all changes: \u{201c}{message}\u{201d}"), format!("{git} commit -am {m}")),
+        ("Commit staged changes only".into(), format!("{git} commit -m {m}")),
+        ("Stage everything (new files too) and commit".into(), format!("{git} add -A && {git} commit -m {m}")),
+    ]
+}
+
+/// What a split that shows `git <args>` is called: the file, or the command.
+pub fn view_title(args: &[String]) -> String {
+    match args {
+        [.., path] if args.iter().any(|a| a == "--") => path.clone(),
+        [command, ..] => format!("git {command}"),
+        [] => "git".into(),
+    }
 }
 
 /// What a click on a changed file does: its diff, typed at the prompt if there surely
@@ -1737,7 +1794,7 @@ mod tests {
         let p = Palette::from_theme(&nterm_config::Theme::default());
         let snap: Result<Snapshot, String> = Err("fatal: not a git repository".into());
         let repos = vec!["go-order".to_string(), "go-risk".to_string()];
-        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, marked: true, loading: false, dir: Some("/home/me/src/org"), pinned: false, repos: &repos });
+        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, marked: true, viewer: false, shell: ProfileKind::Unix, loading: false, dir: Some("/home/me/src/org"), pinned: false, repos: &repos });
         let picks: Vec<Do> = c.rows.iter().flatten().cloned().collect();
         assert_eq!(picks, [Do::PickRepo("/home/me/src/org/go-order".into()), Do::PickRepo("/home/me/src/org/go-risk".into())]);
         assert_eq!(short("/home/me/src/org"), "~/src/org");
@@ -1746,7 +1803,7 @@ mod tests {
     #[test]
     fn changed_files_open_beside_a_busy_pane() {
         let snap = Snapshot { root: Some("/src/a".into()), ..Default::default() };
-        let at = |ready, marked, dir| GitInfo { status: None, snap: None, ready, marked, loading: false, dir: Some(dir), pinned: false, repos: &[] };
+        let at = |ready, marked, dir| GitInfo { status: None, snap: None, ready, marked, viewer: false, shell: ProfileKind::Unix, loading: false, dir: Some(dir), pinned: false, repos: &[] };
         let file = |code: &str, path: &str| Change { code: code.into(), path: path.into() };
         let typed = |cmd: &str| Some(Do::Run(cmd.into()));
         let view = |args: &str| Some(Do::View { dir: "/src/a".into(), args: args.split('|').map(str::to_string).collect() });
@@ -1778,6 +1835,95 @@ mod tests {
         assert_eq!(quote("my file.txt"), "\"my file.txt\"");
     }
 
+    /// What the git panel shows for a repository with something to do for every button,
+    /// and what its buttons do.
+    fn git_buttons(g: GitInfo) -> (Content, Vec<(String, Option<Do>)>) {
+        let snap: Result<Snapshot, String> = Ok(Snapshot {
+            branch: "main".into(),
+            changes: vec![Change { code: " M".into(), path: "a.rs".into() }],
+            branches: vec!["main".into(), "dev".into()],
+            commits: vec![("abc123".into(), "Fix it".into(), "1 hour ago".into())],
+            stashes: 1,
+            ..Default::default()
+        });
+        let c = git(&Palette::from_theme(&nterm_config::Theme::default()), &GitInfo { snap: Some(&snap), ..g });
+        let labels = c.items.iter().filter_map(|i| if let SideItem::Buttons(b) = i { Some(b) } else { None }).flatten().map(|b| b.0.clone());
+        let buttons = labels.zip(c.buttons.iter().flatten().cloned()).collect();
+        (c, buttons)
+    }
+
+    fn line_text(item: &SideItem) -> String {
+        if let SideItem::Line { spans, .. } = item { spans.iter().map(|s| s.0.as_str()).collect() } else { String::new() }
+    }
+
+    #[test]
+    fn git_commands_run_in_the_picked_repository() {
+        let at = |pinned| GitInfo { status: None, snap: None, ready: true, marked: true, viewer: false, shell: ProfileKind::Wsl, loading: false, dir: Some("/src/my org/api"), pinned, repos: &[] };
+        for (pinned, git) in [(false, "git"), (true, "git -C '/src/my org/api'")] {
+            let (c, buttons) = git_buttons(at(pinned));
+            let run = |args: &str| Some(Do::Run(format!("{git} {args}")));
+            for (label, does) in [
+                ("Fetch", run("fetch --prune")),
+                ("Pull", run("pull --ff-only")),
+                ("Push", run("push")),
+                ("Status", run("status")),
+                ("Diff", run("diff")),
+                ("Log", run("log --oneline --graph --decorate -n 30")),
+                ("Commit…", Some(Do::Commit(git.into()))),
+                ("Stash", run("stash push -u")),
+                ("Pop", run("stash pop")),
+            ] {
+                assert_eq!(buttons.iter().find(|b| b.0 == label).unwrap().1, does, "{label}");
+            }
+            assert!(c.rows.contains(&run("switch dev")) && c.rows.contains(&run("show --stat abc123")));
+        }
+        assert_eq!(commits("git -C /src/api", "Fix it")[2].1, r#"git -C /src/api add -A && git -C /src/api commit -m "Fix it""#);
+        assert_eq!(commits("git -C /src/api", "Fix")[0].1, r#"git -C /src/api commit -am "Fix""#);
+        assert_eq!(commits("git", "Fix")[1].1, r#"git commit -m "Fix""#);
+    }
+
+    #[test]
+    fn a_folder_is_quoted_for_its_shell() {
+        use ProfileKind::*;
+        for (shell, dir, typed) in [
+            (Wsl, "/src/api", "/src/api"),
+            (Unix, "/src/it's $HOME", r"'/src/it'\''s $HOME'"),
+            (PowerShell, r"C:\src\api", r"C:\src\api"),
+            (PowerShell, r"C:\my src\it's", r"'C:\my src\it''s'"),
+            (Cmd, r"C:\my src\a&b", r#""C:\my src\a&b""#),
+            (GitBash, r"C:\src\api", r"'C:\src\api'"),
+            // `wsl` was typed there.
+            (PowerShell, "/src/it's", r"'/src/it'\''s'"),
+            (Wsl, "/src/a\n\u{3}b", "'/src/a  b'"),
+            (Cmd, "/my src", "'/my src'"),
+        ] {
+            assert_eq!(git_in(shell, dir), format!("git -C {typed}"), "{shell:?}");
+        }
+    }
+
+    #[test]
+    fn without_marked_prompts_git_only_shows() {
+        let at = |ready, marked, viewer, pinned| GitInfo { status: None, snap: None, ready, marked, viewer, shell: ProfileKind::Wsl, loading: false, dir: Some("/src/api"), pinned, repos: &[] };
+        let says = |c: &Content, text: &str| c.items.iter().any(|i| line_text(i).contains(text));
+        // A shell that may be running Claude for all nterm knows, and git's own split.
+        for (g, why) in [(at(true, false, false, false), "No shell integration"), (at(false, false, false, true), "No shell integration"), (at(false, false, true, false), "only shows git")] {
+            let (c, buttons) = git_buttons(g);
+            let actions: Vec<Do> = c.rows.iter().flatten().cloned().chain(buttons.iter().filter_map(|b| b.1.clone())).collect();
+            assert!(!actions.iter().any(|a| matches!(a, Do::Run(_) | Do::Commit(_))), "{actions:?}");
+            // Nothing that changes something runs in the split either.
+            let mut shown: Vec<String> = actions.iter().filter_map(|a| if let Do::View { dir, args } = a { Some(format!("{dir} {}", args.join(" "))) } else { None }).collect();
+            shown.sort();
+            assert_eq!(shown, ["/src/api --literal-pathspecs diff HEAD -- a.rs", "/src/api diff", "/src/api log --oneline --graph --decorate -n 30", "/src/api show --stat abc123", "/src/api status"]);
+            assert!(says(&c, why), "{why}");
+        }
+        // A busy pane whose shell does mark them keeps its buttons off.
+        let (c, buttons) = git_buttons(at(false, true, false, true));
+        assert!(buttons.iter().all(|b| matches!(b.1, None | Some(Do::Refresh))));
+        assert!(says(&c, "Pane busy"));
+        let title = |args: &str| view_title(&args.split(' ').map(str::to_string).collect::<Vec<_>>());
+        assert_eq!((title("diff HEAD -- b/c.rs"), title("log -n 30")), ("b/c.rs".into(), "git log".into()));
+    }
+
     #[test]
     fn git_content_has_actions() {
         let p = Palette::from_theme(&nterm_config::Theme::default());
@@ -1787,12 +1933,12 @@ mod tests {
             branches: vec!["main".into(), "dev".into()],
             ..Default::default()
         });
-        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, marked: true, loading: false, dir: None, pinned: false, repos: &[] });
+        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: true, marked: true, viewer: false, shell: ProfileKind::Unix, loading: false, dir: None, pinned: false, repos: &[] });
         let actions: Vec<Do> = c.rows.iter().flatten().cloned().collect();
         assert!(actions.contains(&Do::Run("git diff HEAD -- a.rs".into())));
         assert!(actions.contains(&Do::Run("git switch dev".into())));
         // Busy pane: nothing runs.
-        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: false, marked: true, loading: false, dir: None, pinned: false, repos: &[] });
+        let c = git(&p, &GitInfo { status: None, snap: Some(&snap), ready: false, marked: true, viewer: false, shell: ProfileKind::Unix, loading: false, dir: None, pinned: false, repos: &[] });
         assert!(!c.rows.iter().flatten().any(|a| matches!(a, Do::Run(_))));
         assert_eq!(c.items.len(), c.rows.len());
         assert_eq!(c.items.len(), c.buttons.len());

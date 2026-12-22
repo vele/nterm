@@ -692,6 +692,8 @@ struct PaletteState {
     paste: Option<String>,
     /// Commands typed earlier (for Recent commands): command, where.
     recent: Vec<(String, String)>,
+    /// What to commit with: `git`, or `git -C <folder>` for a picked repository.
+    git: String,
 }
 
 impl PaletteState {
@@ -1048,7 +1050,7 @@ impl App {
         let target = self.git_target();
         let distro = self.git_panel.lock().ok().and_then(|g| g.target.as_ref()?.1.clone());
         let Some(tab) = self.state.as_ref().and_then(|s| s.tabs.get(s.active)) else { return };
-        let path = args.last().cloned().unwrap_or_default();
+        let title = crate::sidepanel::view_title(args);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let (command, args) = nterm_git::cli::command(dir, distro.as_deref(), &args);
         let shell = &tab.pane().profile;
@@ -1056,7 +1058,7 @@ impl App {
         let profile = Profile { command, args, cwd: None, kind, ..shell.clone() };
         let Some(mut slot) = self.spawn(&profile) else { return self.toast("Couldn't start git") };
         slot.viewer = true;
-        slot.pane.title = Some(path);
+        slot.pane.title = Some(title);
         // It's about the same place, so the git panel goes on showing that.
         slot.pane.signals.lock().cwd = target.map(|(cwd, _)| cwd);
         let Some(state) = self.state.as_mut() else { return };
@@ -1354,7 +1356,7 @@ impl App {
     fn start_rename(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
         let query = state.tabs.get(state.active).and_then(|t| t.name.clone()).unwrap_or_default();
-        state.commands = Some(PaletteState { query, selected: 0, prompt: Some(Prompt::Rename), paste: None, recent: Vec::new() });
+        state.commands = Some(PaletteState { query, selected: 0, prompt: Some(Prompt::Rename), ..Default::default() });
         state.window.request_redraw();
     }
 
@@ -1366,7 +1368,7 @@ impl App {
             return;
         }
         let Some(state) = self.state.as_mut() else { return };
-        state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Agent), paste: None, recent: Vec::new() });
+        state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Agent), ..Default::default() });
         state.window.request_redraw();
     }
 
@@ -1738,7 +1740,7 @@ impl App {
         // Without bracketed paste the shell runs every line as it arrives: ask first.
         let bracketed = state.tabs.get(state.active).is_some_and(|t| t.pane().term.lock().mode().contains(TermMode::BRACKETED_PASTE));
         if self.config.clipboard.warn_multiline && !bracketed && text.trim_end().contains('\n') {
-            state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Paste), paste: Some(text), recent: Vec::new() });
+            state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Paste), paste: Some(text), ..Default::default() });
             state.window.request_redraw();
             return true;
         }
@@ -1926,11 +1928,10 @@ impl App {
                 if msg.is_empty() {
                     return out;
                 }
-                let m = crate::sidepanel::quote(msg);
-                let m = if m.starts_with('"') { m } else { format!("\"{m}\"") };
-                out.push(Command::new(format!("Commit all changes: \u{201c}{msg}\u{201d}"), "Enter", Action::RunCommand(format!("git commit -am {m}"))));
-                out.push(Command::new("Commit staged changes only", "", Action::RunCommand(format!("git commit -m {m}"))));
-                out.push(Command::new("Stage everything (new files too) and commit", "", Action::RunCommand(format!("git add -A && git commit -m {m}"))));
+                let git = state.commands.as_ref().map_or("git", |p| &p.git);
+                for (i, (label, command)) in crate::sidepanel::commits(git, msg).into_iter().enumerate() {
+                    out.push(Command::new(label, if i == 0 { "Enter" } else { "" }, Action::RunCommand(command)));
+                }
                 return out;
             }
             Some((Prompt::VaultToken, token)) => {
@@ -2281,13 +2282,16 @@ impl App {
                 let g = self.git_panel.lock().ok()?;
                 // The pane's repo status (PR, checks) only describes the pane's own folder.
                 let status = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id)).filter(|_| !g.is_pinned());
+                let slot = state.tabs.get(state.active).map(Tab::slot);
                 crate::sidepanel::git(
                     palette,
                     &crate::sidepanel::GitInfo {
                         status: status.as_ref(),
                         snap: g.snap.as_ref(),
                         ready: Self::pane_ready(state),
-                        marked: state.tabs.get(state.active).is_some_and(|t| t.pane().signals.lock().prompts > 0),
+                        marked: slot.is_some_and(|s| s.pane.signals.lock().prompts > 0),
+                        viewer: slot.is_some_and(|s| s.viewer),
+                        shell: slot.map_or_else(Default::default, |s| s.pane.profile.shell_kind()),
                         loading: g.busy,
                         dir: g.target.as_ref().map(|(d, _)| d.as_str()),
                         pinned: g.is_pinned(),
@@ -2464,9 +2468,9 @@ impl App {
                 }
                 self.refresh_git_panel(true);
             }
-            SideDo::Commit => {
+            SideDo::Commit(git) => {
                 let Some(state) = self.state.as_mut() else { return };
-                state.commands = Some(PaletteState { prompt: Some(Prompt::Commit), ..PaletteState::default() });
+                state.commands = Some(PaletteState { prompt: Some(Prompt::Commit), git, ..PaletteState::default() });
                 state.window.request_redraw();
             }
         }
@@ -2907,7 +2911,7 @@ impl App {
             self.toast(if any_marks { "No commands yet" } else { "Recent commands need shell integration: see \"shell integration\" in the palette" });
             return;
         }
-        state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Recent), paste: None, recent });
+        state.commands = Some(PaletteState { query: String::new(), selected: 0, prompt: Some(Prompt::Recent), recent, ..Default::default() });
         state.window.request_redraw();
     }
 
