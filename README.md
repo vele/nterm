@@ -278,8 +278,9 @@ in containers, without any networking.
 
 When Claude runs in a tab:
 - The tab shows a ✳ that pulses while it works, or a yellow ● when it needs your input. A
-  question stays marked until you answer it, whatever Claude's agents do meanwhile, and so
-  does an agent's permission prompt after Claude's own turn has ended.
+  question stays marked until you answer it, whatever Claude's agents do meanwhile and also
+  when you send a message you had begun before it, and so does an agent's permission prompt
+  after Claude's own turn has ended.
 - A session that finishes while you aren't looking at its pane gets a green ✓ (a red ✕ if an
   error ended its turn) on its tab and in the Agents tab, until you go there or a new prompt
   starts. Ctrl+Shift+J, or a click on the count in the status bar, goes to the next session:

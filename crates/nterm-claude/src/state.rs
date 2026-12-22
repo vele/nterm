@@ -526,6 +526,10 @@ impl ClaudeSession {
                 let report = prompt.trim_start().strip_prefix(REPORT_TAG);
                 // Reports only come when their turn starts.
                 let queued = self.in_turn && report.is_none();
+                // The turn goes on, and so do its tools and what it asks: a message begun
+                // before a dialog opened is sent with the dialog still open. An answer, the
+                // next tool or the end of the turn closes that.
+                let goes_on = queued && self.hears_interrupts();
                 match report {
                     // Background work reporting back, not something you asked.
                     Some(report) => self.task_reported(report, now),
@@ -533,15 +537,13 @@ impl ClaudeSession {
                         self.last_prompt = Some(one_line(prompt, PROMPT_CHARS)).filter(|p| !p.is_empty());
                         self.last_result = None;
                         self.cost_at_prompt = self.total_cost_usd.or(self.cost_at_prompt);
-                        // You can't type while a dialog is open.
-                        self.drop_waits(|_, w| w.asker == Asker::Unknown);
+                        if !goes_on {
+                            self.drop_waits(|_, w| w.asker == Asker::Unknown);
+                        }
                     }
                 }
                 self.set_error(None, None);
-                if queued && self.hears_interrupts() {
-                    // The tools go on.
-                    self.drop_waits(|_, w| w.asker == Asker::Main);
-                } else {
+                if !goes_on {
                     self.end_turn();
                 }
                 self.resume_turn();
@@ -2166,6 +2168,43 @@ mod tests {
         assert_eq!(s.activity(), "Plan approval");
         ev(&mut s, 5, "PostToolUse", r#""tool_name":"ExitPlanMode","tool_use_id":"p1""#);
         assert_eq!(s.status, Status::Working);
+    }
+
+    /// As recorded with Claude Code 2.1.354: a message you began before Claude asked
+    /// is sent with Enter while the dialog stays open, which only then takes keys.
+    #[test]
+    fn a_message_sent_under_a_dialog_leaves_it_open() {
+        let bash = r#""tool_name":"Bash","tool_use_id":"b1","tool_input":{"command":"touch x"}"#;
+        let plan = r#""tool_name":"ExitPlanMode","tool_use_id":"p1","tool_input":{}"#;
+        for (call, label, questions) in [(ASK, "Question", 1), (bash, "Permission: Bash", 0), (plan, "Plan approval", 0)] {
+            let asked = || {
+                let mut s = started("claude-opus-5-6");
+                ev(&mut s, 1, "PreToolUse", &format!("{call},{V2}"));
+                let without_id = call.split(',').filter(|f| !f.contains("tool_use_id")).collect::<Vec<_>>().join(",");
+                ev(&mut s, 1, "PermissionRequest", &format!("{without_id},{V2}"));
+                ev(&mut s, 4, "UserPromptSubmit", &format!(r#""prompt":"my note",{V2}"#));
+                assert_eq!((s.status, s.attention.as_deref(), s.questions.len()), (Status::WaitingForInput, Some(label), questions));
+                assert_eq!((s.last_prompt.as_deref(), s.status_since), (Some("my note"), at(1)), "it has waited all along");
+                s
+            };
+            let open = |s: &ClaudeSession| s.attention.is_some() || !s.questions.is_empty();
+            // You answer, and Claude gets the message along with that.
+            let mut s = asked();
+            ev(&mut s, 6, "PostToolUse", call);
+            assert_eq!((s.status, open(&s)), (Status::Working, false));
+            ev(&mut s, 7, "Stop", r#""background_tasks":[]"#);
+            assert_eq!(s.status, Status::Idle);
+            // You turn it down with Esc, and Claude goes on with the message.
+            let mut s = asked();
+            ev(&mut s, 6, "Interrupt", r#""source":"user""#);
+            assert_eq!((s.status, open(&s)), (Status::Working, false));
+            ev(&mut s, 7, "Stop", r#""background_tasks":[]"#);
+            assert_eq!(s.status, Status::Idle);
+            // Should its end go unheard, that of the turn is the latest.
+            let mut s = asked();
+            ev(&mut s, 7, "Stop", r#""background_tasks":[]"#);
+            assert!(!open(&s));
+        }
     }
 
     /// As recorded with Claude Code 2.1.354: nothing comes for a plan you sent
