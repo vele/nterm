@@ -480,7 +480,7 @@ impl Config {
 const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live.
 # Every setting is optional; delete a line to get the default back.
 
-# scrollback = 10000
+# scrollback = 10000              # lines per pane; 10000 lines of 200 columns take 48 MB
 # default_profile = "Ubuntu"      # a profile name; see the profile menu (Ctrl+Shift+P)
 # detect_profiles = true          # PowerShell, cmd, Git Bash and every WSL distro
 

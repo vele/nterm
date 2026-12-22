@@ -399,6 +399,22 @@ nterm draws when something changes: output arriving in pieces shares a frame (up
 at 10, and minimized it draws nothing. Once an hour it logs how many frames it drew, what
 for, and how long drawing took, to its log (below).
 
+### Memory use
+
+Most of what nterm holds is scrollback. A pane keeps the last `scrollback` lines (10,000
+unless you change it), and each takes the pane's full width, however short its text: lines ×
+columns × 24 bytes. So a full pane of 214 columns is about 50 MB, 107 columns half that, and
+`scrollback = 100000` ten times as much; links and underline colors come on top. A pane fills
+up as it prints and then stays at that. Changing its width can double it for a moment; a
+second after the last change nterm starts to give that back, pane by pane over the next
+seconds, or once the full-screen program in the pane ends. (On Linux the C library may keep
+it for nterm's next use rather than return it to the system.)
+
+The hourly line in the log says where memory goes: nterm's private bytes, the lines of history
+and columns of each pane (`10000x214`; `?` while a full-screen program hides the history), and
+how many of GitHub's answers it keeps to ask again for free. Those are forgotten after two
+hours without use.
+
 Each run writes a log next to `config.toml`, `nterm-<date>-<time>-<process id>.log`. The last
 five are kept, so after a crash the log that says why is still there.
 
