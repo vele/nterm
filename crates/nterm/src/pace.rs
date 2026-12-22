@@ -109,11 +109,13 @@ pub struct Pacer {
     used: Option<Instant>,
     /// The window is being moved or resized: see [`Pacer::timer_stops`].
     no_timer: bool,
+    /// The tick has passed since the last turn at [`Pacer::chores`].
+    ticked: bool,
 }
 
 impl Pacer {
     pub fn new(now: Instant) -> Self {
-        Self { last_frame: now, due: None, asked: None, input: false, used: None, no_timer: false }
+        Self { last_frame: now, due: None, asked: None, input: false, used: None, no_timer: false, ticked: false }
     }
 
     /// Note why a frame is being asked for.
@@ -140,6 +142,19 @@ impl Pacer {
     /// Our event loop is running, and the timer with it.
     pub fn timer_runs(&mut self) {
         self.no_timer = false;
+    }
+
+    /// The tick each second, which comes even while the window is dragged.
+    pub fn tick(&mut self) {
+        self.ticked = true;
+    }
+
+    /// Our event loop has done all there was to do. True once after each tick: time for a
+    /// few milliseconds of work that nobody waits for. While the window is dragged the
+    /// loop stands still, so that never happens in the middle of it; nor does it need a
+    /// timer of its own.
+    pub fn chores(&mut self) -> bool {
+        std::mem::take(&mut self.ticked)
     }
 
     /// Output arrived. True: draw it now; otherwise its frame is on the timer.
@@ -394,6 +409,21 @@ mod tests {
         assert!(sim.pace.fire(sim.now));
         sim.draw();
         assert_eq!(sim.frames, [(1000, Cause::Output, 3)]);
+    }
+
+    #[test]
+    fn chores_get_one_turn_a_tick_and_none_while_the_window_is_dragged() {
+        let mut pace = Pacer::new(Instant::now());
+        assert!(!pace.chores());
+        pace.tick();
+        assert!(pace.chores());
+        assert!(!pace.chores(), "whatever else wakes the loop until the next tick");
+        // Five seconds of dragging: ticks, but no turn of the loop. Then one, not five.
+        (0..5).for_each(|_| pace.tick());
+        assert!(pace.chores());
+        assert!(!pace.chores());
+        // It doesn't set the timer.
+        assert_eq!(pace.deadline(), None);
     }
 
     #[test]

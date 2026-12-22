@@ -5212,8 +5212,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::ConfigTick => {
-                if let Some(line) = self.state.as_mut().and_then(|s| s.frames.report(Instant::now())) {
-                    log::info!("{line}");
+                if let Some(state) = self.state.as_mut() {
+                    state.pace.tick();
+                    if let Some(line) = state.frames.report(Instant::now()) {
+                        log::info!("{line}");
+                    }
                 }
                 self.reload_config();
                 self.send_pending();
@@ -5334,6 +5337,14 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Panes that changed their width give back the memory that cost, in every tab and
+        // minimized too. Not while a divider is dragged; nothing of it shows.
+        if let Some(state) = self.state.as_mut()
+            && state.pace.chores()
+            && state.drag.is_none() {
+                let panes = state.tabs.iter_mut().flat_map(|t| &mut t.slots).map(|s| &mut s.pane);
+                nterm_term::rows::copy_rows(panes, Instant::now());
+            }
         match self.state.as_ref().and_then(|s| s.pace.deadline()) {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),

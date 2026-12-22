@@ -2,16 +2,18 @@
 
 pub mod history;
 pub mod osc;
+pub mod rows;
 mod tee;
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener, Notify, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{self, Term};
+use alacritty_terminal::term::{self, Term, TermMode};
 use alacritty_terminal::tty;
 use anyhow::{Context, Result};
 use nterm_config::Profile;
@@ -19,6 +21,7 @@ use parking_lot::Mutex;
 
 pub use alacritty_terminal;
 pub use osc::{PROMPT_URI, Progress, Signals};
+use rows::{RowCopier, SETTLED, SLICE, Slice};
 
 pub type PaneId = u64;
 
@@ -81,6 +84,8 @@ pub struct Pane {
     pub exited: bool,
     notifier: Notifier,
     size: GridSize,
+    /// The last change of width, until the rows were copied after it (see [`rows`]).
+    widened: Option<(Instant, RowCopier)>,
 }
 
 impl Pane {
@@ -151,6 +156,7 @@ impl Pane {
             exited: false,
             notifier,
             size,
+            widened: None,
         })
     }
 
@@ -166,9 +172,35 @@ impl Pane {
         if size == self.size || size.cols == 0 || size.lines == 0 {
             return;
         }
+        if size.cols != self.size.cols {
+            self.widened = Some((Instant::now(), RowCopier::default()));
+        }
         self.size = size;
         self.term.lock().resize(size);
         self.notifier.on_resize(size.window_size());
+    }
+
+    /// Copy a slice of the rows after a change of width, once it has settled. False if
+    /// there was nothing to copy, or not yet.
+    fn copy_rows(&mut self, now: Instant) -> bool {
+        let Some((changed, copier)) = self.widened.as_mut() else { return false };
+        if now.saturating_duration_since(*changed) < SETTLED {
+            return false;
+        }
+        match copier.slice(&mut self.term.lock(), SLICE) {
+            Slice::Waiting => return false,
+            Slice::More => {}
+            Slice::Done => self.widened = None,
+        }
+        true
+    }
+
+    /// Lines of history and columns, for the log. No lines while a full-screen program
+    /// runs, as the history is out of reach then.
+    pub fn history_size(&self) -> (Option<usize>, usize) {
+        let term = self.term.lock();
+        let full_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        ((!full_screen).then(|| term.history_size()), self.size.cols)
     }
 
     pub fn scroll(&self, scroll: Scroll) {
@@ -249,5 +281,89 @@ mod tests {
         assert_eq!(uri(1, 0).as_deref(), Some("nterm:prompt/2"));
         let signals = pane.signals.lock();
         assert_eq!((signals.prompts, signals.exit_code(1)), (2, Some(3)));
+    }
+
+    /// A pane whose shell ran `script` and is still there.
+    #[cfg(unix)]
+    fn pane(script: &str, until: impl Fn(&super::Pane) -> bool) -> super::Pane {
+        use super::*;
+        use std::time::Duration;
+        let profile = Profile { name: "sh".into(), command: "/bin/sh".into(), args: vec!["-c".into(), format!("{script}; exec cat")], ..Default::default() };
+        let pane = Pane::spawn(1, &profile, size(100), 10_000, false, Arc::new(|_, _| {})).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !until(&pane) {
+            assert!(Instant::now() < deadline, "the output never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pane
+    }
+
+    #[cfg(unix)]
+    fn size(cols: usize) -> super::GridSize {
+        super::GridSize { cols, lines: 20, cell_width: 8, cell_height: 16 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rows_are_copied_once_the_width_has_settled_one_pane_at_a_time() {
+        use super::rows::copy_rows;
+        use std::time::{Duration, Instant};
+
+        let full = || pane("seq 1 9000", |p| p.history_size().0 >= Some(8981));
+        let mut panes = [full(), full()];
+        let now = || Instant::now() + Duration::from_millis(1001);
+        assert!(!copy_rows(&mut panes, now()), "nothing changed");
+        // Another height leaves the rows as they are.
+        for p in &mut panes {
+            p.resize(super::GridSize { lines: 30, ..size(100) });
+        }
+        assert!(!copy_rows(&mut panes, now()));
+
+        panes.iter_mut().for_each(|p| p.resize(size(101)));
+        assert!(!copy_rows(&mut panes, Instant::now()), "the width may still change");
+        assert!(copy_rows(&mut panes, now()));
+        // 9,000 lines are two slices; the second pane waits for the first.
+        assert!(panes.iter().all(|p| p.widened.is_some()));
+        assert!(copy_rows(&mut panes, now()));
+        assert_eq!(panes.each_ref().map(|p| p.widened.is_some()), [false, true]);
+        // Another change meanwhile: wait again, and start over.
+        assert!(copy_rows(&mut panes, now()));
+        panes[1].resize(size(102));
+        assert!(!copy_rows(&mut panes, Instant::now()));
+        assert!(copy_rows(&mut panes, now()));
+        assert!(panes[1].widened.is_some());
+        assert!(copy_rows(&mut panes, now()));
+        // All done: no more work, ever.
+        assert!(panes.iter().all(|p| p.widened.is_none()));
+        assert!(!copy_rows(&mut panes, now()));
+        assert_eq!(panes[1].history_size(), (Some(8981), 102));
+    }
+
+    /// The history of a pane that runs a full-screen program is out of reach, and other
+    /// panes don't wait for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_screen_program_holds_up_only_its_own_pane() {
+        use super::rows::copy_rows;
+        use std::time::{Duration, Instant};
+
+        let vim = pane(r"seq 1 100; printf '\033[?1049h'; read x; printf '\033[?1049l'", |p| p.history_size().0.is_none());
+        let shell = pane("seq 1 100", |p| p.history_size().0 >= Some(81));
+        let mut panes = [vim, shell];
+        panes.iter_mut().for_each(|p| p.resize(size(120)));
+        let now = || Instant::now() + Duration::from_secs(2);
+        assert_eq!(panes[0].history_size(), (None, 120));
+        assert!(copy_rows(&mut panes, now()), "the shell's");
+        assert_eq!(panes.each_ref().map(|p| p.widened.is_some()), [true, false]);
+        assert!(!copy_rows(&mut panes, now()));
+        // It ends.
+        panes[0].write(&b"\n"[..]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while panes[0].history_size().0.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(copy_rows(&mut panes, now()));
+        assert!(panes[0].widened.is_none());
     }
 }
