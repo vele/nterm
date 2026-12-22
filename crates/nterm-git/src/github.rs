@@ -1,6 +1,5 @@
 //! Minimal blocking client for the GitHub REST API endpoints nterm needs.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -12,6 +11,7 @@ use ureq::Agent;
 use ureq::http::HeaderMap;
 use ureq::tls::{TlsConfig, TlsProvider};
 
+use crate::answers::Answers;
 use crate::{Checks, GitHubRepo, PullRequest};
 
 const API: &str = "https://api.github.com";
@@ -98,9 +98,8 @@ pub(crate) struct GitHubClient {
     login: Login,
     token_checked: Option<Instant>,
     backoff_until: Option<Instant>,
-    /// The last 200 body of each path and its ETag. GitHub doesn't count a 304
-    /// against the rate limit, so re-polling an unchanged list is free.
-    etags: HashMap<String, (String, String)>,
+    /// What GitHub answered before, to ask again for free.
+    answers: Answers,
 }
 
 impl GitHubClient {
@@ -139,7 +138,7 @@ impl GitHubClient {
             login: Login::Own,
             token_checked: None,
             backoff_until: None,
-            etags: HashMap::new(),
+            answers: Answers::default(),
         }
     }
 
@@ -176,7 +175,7 @@ impl GitHubClient {
 
     fn set_token(&mut self, token: Option<String>, login: Login) {
         if self.token != token {
-            self.etags.clear();
+            self.answers.clear();
         }
         self.token = token;
         self.login = login;
@@ -273,6 +272,10 @@ impl GitHubClient {
         self.get_json(path)
     }
 
+    fn get_json<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, ApiError> {
+        self.get_json_at(path, Instant::now())
+    }
+
     /// POST to an API path with an empty body, e.g. to re-run or cancel a workflow run.
     pub(crate) fn post(&mut self, path: &str) -> Result<(), ApiError> {
         let Some(token) = self.token().map(str::to_owned) else { return Err(ApiError::Unauthorized) };
@@ -295,9 +298,9 @@ impl GitHubClient {
         }
     }
 
-    fn get_json<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, ApiError> {
+    fn get_json_at<T: DeserializeOwned>(&mut self, path: &str, now: Instant) -> Result<T, ApiError> {
         if let Some(until) = self.backoff_until {
-            if Instant::now() < until {
+            if now < until {
                 return Err(ApiError::RateLimited { until });
             }
             self.backoff_until = None;
@@ -311,8 +314,8 @@ impl GitHubClient {
         if let Some(token) = &token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
-        if let Some((etag, _)) = self.etags.get(path) {
-            request = request.header("If-None-Match", etag.as_str());
+        if let Some(etag) = self.answers.ask(path, now) {
+            request = request.header("If-None-Match", etag);
         }
         let mut response = request
             .call()
@@ -324,18 +327,18 @@ impl GitHubClient {
             .map_err(|e| ApiError::Network(e.to_string()))?;
 
         match status {
-            304 => match self.etags.get(path) {
-                Some((_, cached)) => serde_json::from_str(cached).map_err(|e| ApiError::Parse(e.to_string())),
+            304 => match self.answers.body(path) {
+                Some(cached) => serde_json::from_str(cached).map_err(|e| ApiError::Parse(e.to_string())),
                 None => Err(ApiError::Status(304)),
             },
             200..=299 => {
                 let parsed = serde_json::from_str(&body).map_err(|e| ApiError::Parse(e.to_string()));
                 match header(response.headers(), "etag") {
                     Some(etag) if parsed.is_ok() => {
-                        self.etags.insert(path.to_owned(), (etag.to_owned(), body));
+                        self.answers.keep(path, etag, body, now);
                     }
                     _ => {
-                        self.etags.remove(path);
+                        self.answers.remove(path);
                     }
                 }
                 parsed
@@ -516,6 +519,47 @@ fn run_for_token(mut command: Command) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// One list is polled while each new commit is asked for once: the list stays free,
+    /// also after a pause, and the commits' answers don't pile up.
+    #[test]
+    fn polled_paths_stay_free_and_the_others_are_forgotten() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Each request's path, and whether a 304 was enough.
+        let requests: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let lines: Vec<String> = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let path = lines[0].split(' ').nth(1).unwrap().to_string();
+                let free = lines.iter().any(|l| l.to_lowercase() == format!("if-none-match: \"{path}\""));
+                let body = if free { String::new() } else { format!("\"{path}\"") };
+                let _ = write!(stream, "HTTP/1.1 {} X\r\nETag: \"{path}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", if free { 304 } else { 200 }, body.len());
+                seen.lock().unwrap().push((path, free));
+            }
+        });
+
+        let mut client = GitHubClient::with(&url, Box::new(|_| None));
+        let start = Instant::now();
+        let mut get = |path: &str, min: u64| {
+            assert_eq!(client.get_json_at::<String>(path, start + Duration::from_secs(min * 60)).unwrap(), path);
+            requests.lock().unwrap().pop().unwrap()
+        };
+        for min in (0..300).step_by(10) {
+            assert_eq!(get("/list", min), ("/list".into(), min > 0));
+            assert!(!get(&format!("/commit/{min}"), min).1);
+        }
+        // The latest commits are still there, the first ones aren't.
+        assert!(get("/commit/290", 300).1);
+        assert!(!get("/commit/100", 300).1);
+        // Nothing for three hours.
+        assert!(get("/list", 480).1);
+        assert!(!get("/commit/290", 480).1);
+    }
 
     #[test]
     fn encodes_query_values() {

@@ -12,6 +12,7 @@
 //! cheap, non-blocking methods on it.
 
 pub mod actions;
+mod answers;
 pub mod cli;
 mod config;
 mod github;
@@ -26,6 +27,7 @@ mod wsl;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+pub use answers::cached_answers;
 pub use remote::parse_github_url;
 pub use repo::{LocalRepo, read_local};
 pub use unfurl::{GitHubLink, LinkInfo, Unfurler, parse_link};
