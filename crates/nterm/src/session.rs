@@ -33,6 +33,12 @@ const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
 /// once, and to far fewer at this distance (one in four at worst, when measured). Less did
 /// no better, so one that reports in sooner doesn't bring the next one forward.
 pub const RESUME_EVERY: Duration = Duration::from_secs(1);
+/// How long a shell that doesn't report its directory gets before anything is typed.
+const SHELL_SETTLES: Duration = Duration::from_millis(2500);
+/// How long it gets to show a prompt: WSL may have to boot first. What's typed into shells
+/// that take longer waits there, and all of it runs when they're up, however far apart it
+/// was typed.
+pub const SHELL_TAKES: Duration = Duration::from_secs(15);
 /// The smallest the window gets, in logical pixels.
 pub const MIN_SIZE: (f64, f64) = (420.0, 240.0);
 
@@ -292,6 +298,13 @@ impl Resuming {
     }
 }
 
+/// Whether a shell started `ago` reads what's typed: it `reported` its directory, or it
+/// seems to be `at_prompt`, with the cursor after some text. (Messages that come before the
+/// prompt end their lines.) One that never looks like it is believed after a while.
+pub fn shell_is_up(reported: bool, at_prompt: bool, ago: Duration) -> bool {
+    reported || ago >= if at_prompt { SHELL_SETTLES } else { SHELL_TAKES }
+}
+
 /// A pane whose resume command still has to be typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Waiting {
@@ -308,8 +321,7 @@ pub fn next_resume(waiting: &[Waiting], last: Option<Instant>, now: Instant) -> 
     if last.is_some_and(|at| now.saturating_duration_since(at) < RESUME_EVERY) {
         return None;
     }
-    // The others also wait for the active tab's shell to come up. It gets a few
-    // seconds for that at most (see `Slot::shell_is_up`).
+    // The others also wait for the active tab's shell to come up, for SHELL_TAKES at most.
     let active = waiting.iter().any(|w| w.active);
     waiting.iter().find(|w| w.active == active && w.ready).map(|w| w.pane)
 }
@@ -909,6 +921,15 @@ mod tests {
             }
             assert!(Resuming::from_saved(&node).is_none());
         }
+    }
+
+    #[test]
+    fn a_shell_is_up_once_it_shows_a_prompt() {
+        let up = |reported, at_prompt, ms| shell_is_up(reported, at_prompt, Duration::from_millis(ms));
+        assert!(up(true, false, 0), "it said where it is");
+        assert_eq!([0, 2499, 2500].map(|ms| up(false, true, ms)), [false, false, true]);
+        // Nothing on the screen, or only messages: WSL boots, say. It isn't waited for forever.
+        assert_eq!([2500, 14_999, 15_000].map(|ms| up(false, false, ms)), [false, false, true]);
     }
 
     #[test]

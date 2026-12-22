@@ -31,7 +31,7 @@ use crate::links::{FileTarget, Link};
 use crate::pace::{Cause, FrameCount, Moving, Pacer, animation_interval, background_output_shows};
 use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
-use crate::session::{MIN_SIZE, RESUME_EVERY, Resuming, SavedNode, SavedTab, Screen, Session, Shape, Typed, Waiting, next_resume};
+use crate::session::{MIN_SIZE, RESUME_EVERY, Resuming, SavedNode, SavedTab, Screen, Session, Shape, Typed, Waiting, next_resume, shell_is_up};
 
 /// What to open in the first tab, from the command line.
 #[derive(Default, Debug)]
@@ -192,11 +192,11 @@ impl Slot {
         self.pending.is_some() && self.resuming.is_some() && !self.pane.exited
     }
 
-    /// Whether the queued command can be typed: the shell has reported its directory, or
-    /// it's had a moment to start. A shell that exited isn't going to be.
+    /// Whether the queued command can be typed. A shell that exited isn't going to be up.
     fn shell_is_up(&self) -> bool {
-        let up = |at: &Instant| self.pane.signals.lock().cwd.is_some() || at.elapsed() > Duration::from_millis(2500);
-        !self.pane.exited && self.pending.as_ref().is_some_and(|(_, at)| up(at))
+        let Some((_, queued)) = self.pending.as_ref().filter(|_| !self.pane.exited) else { return false };
+        let reported = self.pane.signals.lock().cwd.is_some();
+        shell_is_up(reported, self.pane.term.lock().grid().cursor.point.column.0 > 0, queued.elapsed())
     }
 
     fn on_alt_screen(&self) -> bool {
@@ -5659,7 +5659,7 @@ mod tests {
     fn a_resume_that_failed_is_not_saved_again() {
         // `read` takes the resume command; then the shell says it failed.
         let mut slot = restored(&saved_claude(), "printf '\\033]133;A\\007$ '; read x; printf '\\033]133;C\\007\\033]133;D;1\\007\\033]133;A\\007$ '");
-        slot.pending.as_mut().unwrap().1 -= Duration::from_secs(3);
+        slot.pending.as_mut().unwrap().1 -= crate::session::SHELL_TAKES;
         // Typed before the slow shell shows its first prompt, which isn't a failure.
         slot.send_pending();
         assert!(slot.pending.is_none());
@@ -5715,6 +5715,32 @@ mod tests {
         assert_eq!(left, [vec![0, 1, 3], vec![0, 1, 3], vec![1, 3], vec![1, 3], vec![3], vec![], vec![]]);
         for tab in &tabs {
             wait_until(|| screen(&tab.slots[0]).contains("claude --resume abc-1"));
+        }
+    }
+
+    /// WSL that still has to boot: commands typed before the shells read would all wait in
+    /// them, and run at once.
+    #[cfg(unix)]
+    #[test]
+    fn shells_that_boot_slowly_are_resumed_one_by_one_too() {
+        let script = "echo booting; read booted; printf '$ '; read x; echo started";
+        let mut tabs: Vec<Tab> = (0..3).map(|_| Tab::new(restored(&saved_claude(), script))).collect();
+        for (i, tab) in tabs.iter_mut().enumerate() {
+            tab.slots[0].pane.id = i as PaneId;
+            tab.tree = Node::Leaf(i as PaneId);
+            tab.slots[0].pending.as_mut().unwrap().1 -= Duration::from_secs(5);
+            wait_until(|| screen(&tab.slots[0]).contains("booting"));
+        }
+        let (t0, mut last) = (Instant::now(), None);
+        assert!(!send_queued(&mut tabs, 0, &mut last, t0), "none of them reads yet");
+        for tab in &tabs {
+            tab.slots[0].pane.write(&b"\r"[..]);
+            wait_until(|| tab.slots[0].shell_is_up());
+        }
+        for i in 0..3 {
+            assert!(send_queued(&mut tabs, 0, &mut last, t0 + i as u32 * RESUME_EVERY));
+            wait_until(|| screen(&tabs[i].slots[0]).contains("started"));
+            assert!(tabs[i + 1..].iter().all(|t| !screen(&t.slots[0]).contains("claude")));
         }
     }
 
