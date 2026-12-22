@@ -3,7 +3,8 @@
 //! PowerShell). nterm copies itself to `.claude/nterm/nterm-hook.exe`, and that
 //! copy runs this instead of opening a window. It produces the same messages
 //! and snapshots as `scripts/nterm-hook.sh` and `scripts/nterm-statusline.sh`:
-//! change them together (tests/hook_script.rs compares the two).
+//! change them together (tests/hook_script.rs compares the two). It doesn't wait for
+//! answers from nterm as `scripts/nterm-answer.sh` does.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;

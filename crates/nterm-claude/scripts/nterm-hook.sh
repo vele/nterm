@@ -26,8 +26,15 @@
 # src/hook.rs is the same hook for Claude Code on Windows. Change both together,
 # and raise hook_version here and HOOK_VERSION in src/install.rs when what they
 # send changes, so nterm can offer to update hooks that are already installed.
+#
+# With --answer it's another hook, in a file of its own: it waits for the answer
+# that you pick in nterm. (nterm up to 0.19 removes it with this one, by its name.)
 
 exec 2>/dev/null
+if [ "${1:-}" = --answer ]; then
+	[ -f "${0%/*}/nterm-answer.sh" ] && exec sh "${0%/*}/nterm-answer.sh"
+	exit 0
+fi
 
 case "${NTERM_CLAUDE:-}" in
 0 | off | false | no) exit 0 ;;
@@ -43,7 +50,7 @@ case "${NTERM_CLAUDE:-}" in
 	;;
 esac
 
-hook_version=2
+hook_version=3
 input=$(cat) || exit 0
 [ -n "$input" ] || exit 0
 
@@ -120,6 +127,31 @@ esac
 if is_event SessionStart && [ -d "$here/status" ]; then
 	# Snapshots of sessions nobody has touched for two days.
 	find "$here/status" -name '*.json' -mtime +2 -exec rm -f {} + 2>/dev/null
+fi
+
+# A question that is over: its nterm-answer.sh leaves when the file is gone. It
+# isn't over with UserPromptSubmit, which also comes with the dialog still open.
+if [ -n "$status_file" ] && [ -d "$here/ask" ]; then
+	set -- "$here/ask/$sid".*
+	if [ ! -e "$1" ]; then
+		:
+	elif is_event Stop || is_event StopFailure || is_event Interrupt || is_event SessionEnd || is_event SessionStart; then
+		rm -f "$@"
+	elif is_event PostToolUse || is_event PostToolUseFailure; then
+		case "$input" in
+		*'"tool_name":"AskUserQuestion"'* | *'"tool_name": "AskUserQuestion"'*)
+			# Another one of the same message may still be open.
+			for f in "$here/ask/$sid".*.ask; do
+				printf '%s' "$input" | jq -e --slurpfile ask "$f" '
+					def asked: map([.question, (.options | map(.label))]);
+					(.tool_input.questions | asked) == ($ask[0].questions | asked)' >/dev/null &&
+					rm -f "${f%.ask}".*
+			done
+			;;
+		esac
+	fi
+	# Whatever a crash left behind: none waits for that long.
+	is_event SessionStart && find "$here/ask" -type f -mmin +70 -exec rm -f {} +
 fi
 
 if [ "${NTERM_CLAUDE_JQ:-1}" != 0 ] && command -v jq >/dev/null 2>&1; then

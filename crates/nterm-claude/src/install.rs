@@ -7,6 +7,9 @@
 //! nothing. The first change backs the file up to `settings.json.nterm-backup`, and
 //! each one to `settings.json.nterm-backup-last`.
 //!
+//! A second `PermissionRequest` hook, for `AskUserQuestion` alone, waits for the
+//! answer that nterm's side panel gives: see `scripts/nterm-answer.sh`.
+//!
 //! nterm also installs a status line command: it is what gives nterm the model
 //! name, cost and context use. Where the user already has one, nterm's chains
 //! to it: it saves its snapshot, then runs the user's command and prints that
@@ -51,16 +54,24 @@ pub const HOOK_EVENTS: &[&str] = &[
 /// The version of what the hooks and status line send, which goes out with every
 /// event (`hook_version`). Raise it, here and in `scripts/nterm-hook.sh`, when
 /// that or [`HOOK_EVENTS`] changes: nterm offers to update older hooks.
-pub const HOOK_VERSION: u32 = 2;
+pub const HOOK_VERSION: u32 = 3;
 
 /// The hook script (POSIX sh).
 pub const HOOK_SCRIPT: &str = include_str!("../scripts/nterm-hook.sh");
+
+/// The script that waits for an answer from nterm (POSIX sh).
+pub const ANSWER_SCRIPT: &str = include_str!("../scripts/nterm-answer.sh");
 
 /// The status line script (POSIX sh).
 pub const STATUSLINE_SCRIPT: &str = include_str!("../scripts/nterm-statusline.sh");
 
 /// The command each hook runs.
 pub const HOOK_COMMAND: &str = r#"sh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/nterm/nterm-hook.sh""#;
+
+/// The command of the hook that waits for an answer. `exec` makes Claude Code its
+/// parent, so that it notices when that is gone. Naming the same script as
+/// [`HOOK_COMMAND`] lets an older nterm find it, and remove it.
+pub const ANSWER_COMMAND: &str = r#"exec sh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/nterm/nterm-hook.sh" --answer"#;
 
 /// The status line command nterm installs when none is set.
 pub const STATUSLINE_COMMAND: &str =
@@ -73,6 +84,15 @@ pub const STATUSLINE_CHAIN_COMMAND: &str =
 /// Seconds Claude Code waits for the hook (it normally takes ~15 ms).
 pub const HOOK_TIMEOUT_SECS: u64 = 5;
 
+/// The same for the hook that waits for an answer: longer than it ever does.
+pub const ANSWER_TIMEOUT_SECS: u64 = 3600;
+
+/// The event and tool whose dialog can be answered from nterm.
+const ANSWER_EVENT: &str = "PermissionRequest";
+const ANSWER_MATCHER: &str = "AskUserQuestion";
+/// The argument that tells its command from the hook that listens.
+const ANSWER_ARG: &str = "--answer";
+
 const HOOK_MARKER: &str = "nterm/nterm-hook.sh";
 
 /// Whether a status line command is one of nterm's.
@@ -82,6 +102,7 @@ fn is_our_statusline(command: &str) -> bool {
 const STATUSLINE_MARKER: &str = "nterm/nterm-statusline.sh";
 const SCRIPT_DIR: &str = "nterm";
 const HOOK_FILE: &str = "nterm-hook.sh";
+const ANSWER_FILE: &str = "nterm-answer.sh";
 const STATUSLINE_FILE: &str = "nterm-statusline.sh";
 /// The user's status line command, run by the script in chain mode.
 const CHAIN_CMD_FILE: &str = "statusline-chain.cmd";
@@ -209,7 +230,13 @@ pub fn install_hooks_with(claude_dir: &Path, options: &InstallOptions) -> Result
                 Some(path) => native_handler(event, path),
                 None => hook_handler(event),
             };
-            let list = match merge_hook(groups, &handler) {
+            let mut merged = merge_hook(groups, &handler);
+            // Claude Code on Windows itself: not until that has been tested there.
+            let wanted = (event == ANSWER_EVENT && native_path.is_none()).then(answer_handler);
+            if merge_answer(groups, wanted) && matches!(merged, Merge::Unchanged) {
+                merged = Merge::Updated;
+            }
+            let list = match merged {
                 Merge::Added => &mut added,
                 Merge::Updated => &mut updated,
                 Merge::Unchanged => &mut unchanged,
@@ -276,13 +303,14 @@ pub fn install_hooks_with(claude_dir: &Path, options: &InstallOptions) -> Result
     let hook_script = match &native {
         Some((_, dest)) => {
             // Scripts from an earlier sh-based install aren't used any more.
-            for file in [HOOK_FILE, STATUSLINE_FILE] {
+            for file in [HOOK_FILE, ANSWER_FILE, STATUSLINE_FILE] {
                 let _ = fs::remove_file(script_dir.join(file));
             }
             dest.clone()
         }
         None => {
             let path = script_dir.join(HOOK_FILE);
+            write_script(&script_dir.join(ANSWER_FILE), ANSWER_SCRIPT)?;
             write_script(&path, HOOK_SCRIPT)?;
             path
         }
@@ -378,7 +406,7 @@ pub fn uninstall_hooks(claude_dir: &Path) -> Result<UninstallReport> {
 
     let script_dir = claude_dir.join(SCRIPT_DIR);
     let mut scripts_removed = Vec::new();
-    for file in [HOOK_FILE, STATUSLINE_FILE, CHAIN_CMD_FILE, CHAIN_JSON_FILE, NATIVE_HOOK_FILE, OLD_NATIVE_HOOK_FILE] {
+    for file in [HOOK_FILE, ANSWER_FILE, STATUSLINE_FILE, CHAIN_CMD_FILE, CHAIN_JSON_FILE, NATIVE_HOOK_FILE, OLD_NATIVE_HOOK_FILE] {
         let path = script_dir.join(file);
         match fs::remove_file(&path) {
             Ok(()) => scripts_removed.push(path),
@@ -389,6 +417,7 @@ pub fn uninstall_hooks(claude_dir: &Path) -> Result<UninstallReport> {
         }
     }
     let _ = fs::remove_dir_all(script_dir.join("status"));
+    let _ = fs::remove_dir_all(script_dir.join(crate::answer::FOLDER));
     let _ = fs::remove_dir(&script_dir); // only if empty
 
     Ok(UninstallReport {
@@ -422,6 +451,11 @@ fn hook_handler(event: &str) -> Value {
     handler
 }
 
+/// The handler that waits for an answer from nterm.
+fn answer_handler() -> Value {
+    json!({ "type": "command", "command": ANSWER_COMMAND, "timeout": ANSWER_TIMEOUT_SECS })
+}
+
 fn statusline_setting() -> Value {
     json!({ "type": "command", "command": STATUSLINE_COMMAND })
 }
@@ -431,6 +465,13 @@ fn is_ours(handler: &Value) -> bool {
         .get("command")
         .and_then(Value::as_str)
         .is_some_and(|c| c.contains(HOOK_MARKER) || c.contains(NATIVE_MARKER))
+}
+
+/// Whether one of [`is_ours`] is the one that waits for an answer.
+fn is_answer(handler: &Value) -> bool {
+    let arg = |a: &Value| a.as_str() == Some(ANSWER_ARG);
+    handler.get("command").and_then(Value::as_str).is_some_and(|c| c.split_whitespace().any(|w| w == ANSWER_ARG))
+        || handler.get("args").and_then(Value::as_array).is_some_and(|a| a.iter().any(arg))
 }
 
 /// `path` with forward slashes, which both Git Bash and PowerShell accept.
@@ -481,7 +522,8 @@ enum Merge {
 }
 
 /// Puts `wanted` into an event's matcher groups: replaces the first nterm
-/// handler found, drops any further copies, or adds a new group.
+/// handler found, drops any further copies, or adds a new group. The one that
+/// waits for an answer isn't touched: that's for [`merge_answer`].
 fn merge_hook(groups: &mut Vec<Value>, wanted: &Value) -> Merge {
     let mut result = None;
     for group in groups.iter_mut() {
@@ -490,7 +532,7 @@ fn merge_hook(groups: &mut Vec<Value>, wanted: &Value) -> Merge {
         };
         let mut i = 0;
         while i < handlers.len() {
-            if !is_ours(&handlers[i]) {
+            if !is_ours(&handlers[i]) || is_answer(&handlers[i]) {
                 i += 1;
             } else if result.is_some() {
                 handlers.remove(i);
@@ -518,15 +560,45 @@ fn merge_hook(groups: &mut Vec<Value>, wanted: &Value) -> Merge {
     })
 }
 
+/// Leaves exactly `wanted` of the handlers that wait for an answer, in a group for
+/// its tool alone, or none. It comes after the one that listens: an older nterm keeps
+/// the first of its handlers that it finds, and removes the others. Returns whether
+/// anything changed.
+fn merge_answer(groups: &mut Vec<Value>, wanted: Option<Value>) -> bool {
+    let ours = |h: &Value| is_ours(h) && is_answer(h);
+    let listens = |g: &Value| g.get("hooks").and_then(Value::as_array).is_some_and(|h| h.iter().any(|h| is_ours(h) && !is_answer(h)));
+    let after = groups.iter().position(listens);
+    let mut found = Vec::new();
+    for (i, group) in groups.iter().enumerate() {
+        for h in group.get("hooks").and_then(Value::as_array).into_iter().flatten().filter(|h| ours(h)) {
+            found.push((Some(i) > after && group["matcher"] == ANSWER_MATCHER).then_some(h));
+        }
+    }
+    let current = match &wanted {
+        Some(w) => found == [Some(w)],
+        None => found.is_empty(),
+    };
+    if current {
+        return false;
+    }
+    remove_handlers(groups, ours);
+    groups.extend(wanted.map(|w| json!({ "matcher": ANSWER_MATCHER, "hooks": [w] })));
+    true
+}
+
 /// Removes nterm's handlers from an event's groups; true if any were found.
 fn remove_ours(groups: &mut Vec<Value>) -> bool {
+    remove_handlers(groups, is_ours)
+}
+
+fn remove_handlers(groups: &mut Vec<Value>, which: impl Fn(&Value) -> bool) -> bool {
     let mut found = false;
     groups.retain_mut(|group| {
         let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
             return true;
         };
         let before = handlers.len();
-        handlers.retain(|h| !is_ours(h));
+        handlers.retain(|h| !which(h));
         if handlers.len() == before {
             return true;
         }
@@ -847,6 +919,77 @@ mod tests {
         assert!(backup.exists());
     }
 
+    /// Every handler of nterm's for permission requests: its matcher and command.
+    fn permission_hooks(settings: &Value) -> Vec<(Option<&str>, &str)> {
+        let groups = settings["hooks"][ANSWER_EVENT].as_array().unwrap();
+        let handlers = |g: &'_ Value| g["hooks"].as_array().unwrap().iter().filter(|h| is_ours(h)).count();
+        groups.iter().filter(|g| handlers(g) > 0).map(|g| (g["matcher"].as_str(), g["hooks"][0]["command"].as_str().unwrap())).collect()
+    }
+
+    #[test]
+    fn the_hook_that_waits_for_an_answer_has_its_own_group() {
+        const BOTH: [(Option<&str>, &str); 2] = [(None, HOOK_COMMAND), (Some(ANSWER_MATCHER), ANSWER_COMMAND)];
+        let tmp = TempDir::new();
+        let settings_path = tmp.0.join("settings.json");
+        let own = json!({ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "my-own --answer" }] });
+        // As an nterm up to 0.19 left it, with a hook of the user's own.
+        let old = json!({ "hooks": { "PermissionRequest": [{ "hooks": [hook_handler("Stop")] }, own] } });
+        fs::write(&settings_path, old.to_string()).unwrap();
+        let report = install_hooks(&tmp.0).unwrap();
+        assert_eq!(report.updated, [ANSWER_EVENT]);
+        assert_eq!(fs::read_to_string(tmp.0.join("nterm").join(ANSWER_FILE)).unwrap(), ANSWER_SCRIPT);
+        let settings = read(&settings_path);
+        assert_eq!(permission_hooks(&settings), BOTH);
+        assert_eq!(settings["hooks"][ANSWER_EVENT][1], own);
+        assert_eq!(settings["hooks"][ANSWER_EVENT][2]["hooks"][0]["timeout"], ANSWER_TIMEOUT_SECS);
+        // No other event has it, and doing it again changes nothing.
+        assert_eq!(settings.to_string().matches("nterm-hook.sh\\\" --answer").count(), 1);
+        assert!(!install_hooks(&tmp.0).unwrap().settings_changed);
+
+        // Out of order, doubled, for every tool or with an old timeout: it's put right.
+        let ours = |matcher: Option<&str>, timeout: u64| {
+            let mut g = json!({ "hooks": [answer_handler()] });
+            g["hooks"][0]["timeout"] = json!(timeout);
+            if let Some(m) = matcher {
+                g["matcher"] = json!(m);
+            }
+            g
+        };
+        let (good, listens) = (ours(Some(ANSWER_MATCHER), ANSWER_TIMEOUT_SECS), json!({ "hooks": [hook_handler(ANSWER_EVENT)] }));
+        for groups in [
+            json!([good]),
+            json!([good, listens]),
+            json!([listens, good, good]),
+            json!([listens, ours(None, ANSWER_TIMEOUT_SECS)]),
+            json!([listens, ours(Some(ANSWER_MATCHER), 60)]),
+        ] {
+            let mut settings = settings.clone();
+            settings["hooks"][ANSWER_EVENT] = groups.clone();
+            fs::write(&settings_path, settings.to_string()).unwrap();
+            assert!(install_hooks(&tmp.0).unwrap().settings_changed, "{groups}");
+            assert_eq!(read(&settings_path)["hooks"][ANSWER_EVENT], json!([listens, good]), "{groups}");
+        }
+
+        fs::create_dir_all(tmp.0.join("nterm").join(crate::answer::FOLDER)).unwrap();
+        fs::write(&settings_path, settings.to_string()).unwrap();
+        uninstall_hooks(&tmp.0).unwrap();
+        assert_eq!(read(&settings_path)["hooks"], json!({ "PermissionRequest": [own] }));
+        assert!(!tmp.0.join("nterm").exists());
+    }
+
+    /// Not until it's tested with Claude Code on Windows itself.
+    #[test]
+    fn the_native_hook_does_not_wait_for_answers() {
+        let tmp = TempDir::new();
+        let exe = tmp.0.join("fake-nterm.exe");
+        fs::write(&exe, b"MZ fake").unwrap();
+        install_hooks(&tmp.0).unwrap();
+        install_hooks_with(&tmp.0, &InstallOptions { native_hook: Some(exe), ..Default::default() }).unwrap();
+        let settings = read(&tmp.0.join("settings.json"));
+        assert_eq!(settings["hooks"][ANSWER_EVENT].as_array().unwrap().len(), 1);
+        assert!(!settings.to_string().contains(ANSWER_ARG) && !tmp.0.join("nterm").join(ANSWER_FILE).exists());
+    }
+
     #[test]
     fn native_hook_for_windows() {
         let tmp = TempDir::new();
@@ -982,7 +1125,7 @@ mod tests {
         let un = uninstall_hooks(&tmp.0).unwrap();
         assert!(un.statusline_removed);
         assert_eq!(read(&settings_path), json!({}));
-        assert_eq!(un.scripts_removed.len(), 2);
+        assert_eq!(un.scripts_removed.len(), 3);
     }
 
     #[test]

@@ -223,9 +223,12 @@ impl Wait {
     /// question does: its own answer always follows. A permission prompt or a plan
     /// that you turned down ends without an event.
     fn outlasts_tools(&self) -> bool {
-        self.tool.as_deref() == Some("AskUserQuestion")
+        self.tool.as_deref() == Some(ASK_TOOL)
     }
 }
+
+/// The tool that asks the user something.
+const ASK_TOOL: &str = "AskUserQuestion";
 
 /// What to call a tool that is itself a question to the user.
 fn question_label(tool: Option<&str>) -> Option<&'static str> {
@@ -335,6 +338,9 @@ pub struct ClaudeSession {
     gave_up: bool,
     /// What the user is asked for, oldest first.
     waits: Vec<Wait>,
+    /// Events so far about questions of the main conversation; see
+    /// [`ClaudeSession::open_question`].
+    question_events: u64,
     /// The agents of the workflows in flight, and whether each still runs.
     workflow_agents: BTreeMap<String, bool>,
     /// Those workflows are over: the next workflow agent starts a new count.
@@ -390,6 +396,7 @@ impl ClaudeSession {
             halted: false,
             gave_up: false,
             waits: Vec::new(),
+            question_events: 0,
             workflow_agents: BTreeMap::new(),
             workflow_over: false,
         }
@@ -473,6 +480,7 @@ impl ClaudeSession {
             // In case Claude Code counts on; if it starts at 0, `apply_statusline` notices.
             fresh.cost_at_prompt = self.total_cost_usd;
         }
+        fresh.question_events = self.question_events;
         // The activity strip runs on across `/clear`: it's the same tab working.
         fresh.timeline = std::mem::take(&mut self.timeline);
         *self = fresh;
@@ -498,6 +506,12 @@ impl ClaudeSession {
         );
         if tool_event && msg.statusline.as_ref().is_none_or(|sl| sl.saved_at.is_none()) {
             self.turn_effort = msg.effort.clone();
+        }
+
+        if let HookEvent::PreToolUse(call) | HookEvent::PermissionRequest(call) | HookEvent::PostToolUse { call, .. } | HookEvent::PostToolUseFailure { call, .. } = &msg.event
+            && call.tool_name == ASK_TOOL
+        {
+            self.question_events += 1;
         }
 
         match &msg.event {
@@ -1052,6 +1066,14 @@ impl ClaudeSession {
         self.halted = false;
         self.interrupted = false;
         self.compacting = false;
+    }
+
+    /// Whether the main conversation has asked a question that is still open, as far as
+    /// events tell. The number changes with each event about its questions, so whoever
+    /// wants to know more about the dialog on screen knows when to look again.
+    pub fn open_question(&self) -> Option<u64> {
+        let asks = |w: &Wait| w.asker == Asker::Main && w.tool.as_deref() == Some(ASK_TOOL);
+        self.waits.iter().any(asks).then_some(self.question_events)
     }
 
     /// The turn is over, however it ended. What it left in the background is
@@ -2146,6 +2168,34 @@ mod tests {
         assert_eq!(s.status, Status::Working);
         assert_eq!(s.attention, None);
         assert!(s.questions.is_empty());
+    }
+
+    #[test]
+    fn an_open_question_is_the_main_conversations() {
+        let mut s = started("claude-opus-5-6");
+        let request = ASK.replace(r#""tool_use_id":"q1","#, "");
+        agent_ev(&mut s, 1, "a1", "Explore", "PreToolUse", ASK);
+        assert_eq!(s.open_question(), None);
+        ev(&mut s, 2, "PreToolUse", ASK);
+        let asked = s.open_question().unwrap();
+        // The dialog is there with the permission request.
+        ev(&mut s, 2, "PermissionRequest", &request);
+        let open = s.open_question().unwrap();
+        assert_ne!(open, asked);
+        // Other events say nothing about it.
+        agent_ev(&mut s, 3, "a1", "Explore", "PostToolUse", READ);
+        ev(&mut s, 3, "PostToolUse", READ);
+        assert_eq!(s.open_question(), Some(open));
+        ev(&mut s, 4, "PostToolUse", ASK);
+        assert_eq!(s.open_question(), None);
+        // The next one, also after /clear, is never taken for one of those.
+        ev(&mut s, 5, "SessionStart", r#""source":"clear","session_id":"other""#);
+        ev(&mut s, 6, "PreToolUse", &format!(r#"{ASK},"session_id":"other""#));
+        assert!(s.open_question().unwrap() > open);
+        // A permission isn't a question.
+        let mut s = started("claude-opus-5-6");
+        ev(&mut s, 1, "PermissionRequest", r#""tool_name":"Bash","tool_input":{"command":"ls"}"#);
+        assert_eq!((s.status, s.open_question()), (Status::WaitingForInput, None));
     }
 
     #[test]

@@ -11,8 +11,10 @@
 //! - [`protocol`]: the OSC payload and the typed hook events.
 //! - [`state`]: the session model and its status bar summary.
 //! - [`transcript`]: token usage from transcript lines.
+//! - [`answer`]: the files that carry a question's answer the other way.
 //! - [`install`]: adds and removes the hooks in a Claude Code settings dir.
 
+pub mod answer;
 pub mod hook;
 pub mod install;
 pub mod protocol;
