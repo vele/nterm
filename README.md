@@ -57,7 +57,7 @@ so you can search back through days of output.
   Shift+Enter makes a new line in Claude Code and Ctrl+I is not Tab in neovim.
 - **A side panel for agents, git, CI, runners, agent-32 and secrets.** Ctrl+Shift+A docks a panel listing every Claude
   Code session: its repository, branch and pull request, what it's doing or asking (the
-  question and its options) or last answered, its model and effort level, cost and context,
+  question and its options, to answer right there) or last answered, its model and effort level, cost and context,
   and the agents it started (running ones first, with what each is doing, and its
   model where that's another one). In each session a strip shows its last hour, two
   minutes a cell: orange while it worked, yellow while it waited for you, low and dim while
@@ -303,8 +303,8 @@ When Claude runs in a tab:
 - Ctrl+Shift+A opens the side panel with every session and its agents; click one to jump to it.
   It shows "Opus 5.6 · medium", with "fast" in fast mode, and a workflow's agents as one
   line ("workflow docs-check: 3 running, 12 done").
-- There, a session that asks something shows the question and its numbered options; answer it
-  in its pane. An idle one shows how Claude's last answer starts. Below the title is the
+- There, a session that asks something shows the question and its options, and you can answer
+  it without leaving the pane you're in (see below). An idle one shows how Claude's last answer starts. Below the title is the
   repository with its branch, pull request and checks: click it to open the pull request.
   "same checkout as tab 3" means that two sessions work on the same files, where they can
   overwrite each other's changes; click it to go to the other. Worktrees don't count.
@@ -323,6 +323,36 @@ When Claude runs in a tab:
 there still use the hooks of an older nterm, which know less. **Update** installs the
 current ones where those sessions run, on Windows itself or in their WSL distro. Nothing
 changes until you click it. For a remote machine, run `nterm --install-claude-hooks` there.
+
+**Answering questions from the side panel.** When Claude asks you to choose (its question
+dialog, not a permission prompt or a plan), the Agents tab lists every question with its
+options and what each one means. Click an option to pick it, or several where Claude takes
+several, then click **Send**: nothing is picked for you, and nothing goes out before that.
+Anywhere else in the question a click goes to the pane, and so does "Other", for an answer in
+your own words. The dialog stays usable in the pane the whole time, and whichever answer comes
+first counts. If Claude hasn't taken yours after three seconds, nterm withdraws it and says to
+answer in the pane.
+
+nterm never types into Claude for this. A second hook, for that dialog alone, waits next to it
+and hands your choice to Claude Code as its answer. So it reaches that question and no other,
+also with a half-written message in the prompt, or with an agent's permission prompt on top,
+which stays unanswered. The hook reads what you picked from a file in `~/.claude/nterm/ask/`
+that only you can read, and leaves when the question is over, when Claude exits, or after an
+hour.
+
+It works for Claude Code in WSL, and on Linux and macOS, with `jq` installed and the hooks of
+this version: click **Update** in the Agents tab once if it says that they are out of date, or
+run `nterm --install-claude-hooks`. The question is only for the pane when it's too long to
+show in full, when Claude asks two at once, over SSH, in tmux, and with Claude Code on Windows
+itself. To turn it off:
+
+```toml
+[claude]
+answer_questions = false
+```
+
+The panel then only shows questions, at once; in tabs opened from then on the hook doesn't
+wait either.
 
 **Parallel agents.** Ctrl+Shift+N (or "New Claude agent in its own worktree" in the
 palette) asks for a task, then opens a tab in the current repo running
@@ -387,7 +417,8 @@ does it (your own prompt, oh-my-posh included, still shows).
 Changes apply as soon as you save. You can set fonts (Consolas at 9 pt by default, as
 in Hyper; JetBrains Mono is bundled as the fallback; Ctrl+= / Ctrl+- zoom), the
 theme, padding, the status bar, history retention, arguments for new Claude agents
-(`agent_args` under `[claude]`), the cursor (`blink`, `smooth`), the
+(`agent_args` under `[claude]`), answering Claude's questions in the side panel
+(`answer_questions`, there too), the cursor (`blink`, `smooth`), the
 startup animation (`window.intro = false` turns it off), and extra `[[profiles]]`.
 Themes you save in the theme builder go to `themes/<name>.toml` next to `config.toml`;
 `[theme] name = "<name>"` picks one.
