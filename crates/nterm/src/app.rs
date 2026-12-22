@@ -31,7 +31,7 @@ use crate::links::{FileTarget, Link};
 use crate::pace::{Cause, FrameCount, Moving, Pacer, animation_interval, background_output_shows};
 use crate::panes::{Dir, Divider, Node, Toward};
 use crate::search::SearchState;
-use crate::session::{MIN_SIZE, Resuming, SavedNode, SavedTab, Session, Shape, Typed};
+use crate::session::{MIN_SIZE, RESUME_EVERY, Resuming, SavedNode, SavedTab, Screen, Session, Shape, Typed, Waiting, next_resume};
 
 /// What to open in the first tab, from the command line.
 #[derive(Default, Debug)]
@@ -110,6 +110,10 @@ pub const USAGE: &str = "usage: nterm [-p|--profile NAME] [-e|--exec COMMAND [AR
 ";
 
 const PANE_BUSY: &str = "The pane is busy: commands run at a shell prompt";
+/// Where a restored pane waits for its turn to resume Claude.
+const RESUMING: &str = "resuming Claude…";
+/// You typed something before it was its turn.
+const NOT_RESUMED: &str = "Claude isn't resumed, as you typed first: claude --resume brings it back";
 
 pub const PALETTE_PLACEHOLDER: &str = "Type a command, a profile, or a tab…";
 
@@ -119,6 +123,8 @@ pub enum UserEvent {
     Git,
     HistoryResults(u64, Vec<nterm_term::history::HistoryHit>),
     ConfigTick,
+    /// It's time to resume Claude in the next pane.
+    ResumeNext,
     Toast(String),
     /// The global hotkey was pressed.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -144,6 +150,9 @@ struct Slot {
     pending: Option<(String, Instant)>,
     /// The Claude session being resumed here after a restore, until it reports in.
     resuming: Option<Resuming>,
+    /// `claude` is only what `resuming` says: Claude is on the screen, but hasn't
+    /// reported in.
+    provisional: bool,
     /// The directory a restored pane started in, for shells that don't report theirs.
     start_cwd: Option<String>,
     /// The last finished command already looked at (by prompt number), for notifications.
@@ -164,7 +173,7 @@ type PromptMark = (f32, Option<i32>);
 
 impl Slot {
     fn new(pane: Pane) -> Self {
-        Self { pane, exit_code: None, git_cwd: None, claude: None, unread: None, pending: None, resuming: None, start_cwd: None, seen_exit: 0, prompt_marks: None, read_only: false, viewer: false }
+        Self { pane, exit_code: None, git_cwd: None, claude: None, unread: None, pending: None, resuming: None, provisional: false, start_cwd: None, seen_exit: 0, prompt_marks: None, read_only: false, viewer: false }
     }
 
     /// Pick up a saved pane where it was: remember its directory, and queue resuming
@@ -178,23 +187,53 @@ impl Slot {
         }
     }
 
-    /// Type the queued command once the shell is ready: it has reported its directory,
-    /// or it's had a moment to start. A shell that exited isn't going to be.
+    /// The queued resume command waits for its turn.
+    fn waits_to_resume(&self) -> bool {
+        self.pending.is_some() && self.resuming.is_some() && !self.pane.exited
+    }
+
+    /// Whether the queued command can be typed: the shell has reported its directory, or
+    /// it's had a moment to start. A shell that exited isn't going to be.
+    fn shell_is_up(&self) -> bool {
+        let up = |at: &Instant| self.pane.signals.lock().cwd.is_some() || at.elapsed() > Duration::from_millis(2500);
+        !self.pane.exited && self.pending.as_ref().is_some_and(|(_, at)| up(at))
+    }
+
+    fn on_alt_screen(&self) -> bool {
+        self.pane.term.lock().mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Type the queued command once the shell is ready.
     fn send_pending(&mut self) {
-        let (ready, now) = {
-            let signals = self.pane.signals.lock();
-            (signals.cwd.is_some(), Typed::now(&signals))
-        };
-        if self.pending.as_ref().is_some_and(|(_, at)| !self.pane.exited && (ready || at.elapsed() > Duration::from_millis(2500)))
+        let now = Typed::now(&self.pane.signals.lock());
+        if self.shell_is_up()
             && let Some((text, _)) = self.pending.take()
         {
+            let alt = self.on_alt_screen();
             if let Some(r) = self.resuming.as_mut() {
-                r.typed = Some(now);
+                r.typed_at(now, alt);
             }
             self.pane.write(text.into_bytes());
         }
         // Back at the prompt without a word from Claude: resuming it failed.
         self.resuming.take_if(|r| r.ended(now.finished));
+    }
+
+    /// Write what you typed, pasted or picked. (What the terminal itself tells the
+    /// program, such as mouse reports and answers, goes to the pane directly.) A resume
+    /// command that still waits is dropped, or it would end up in the line you began and
+    /// run it; the session stays saved. True if that happened.
+    fn type_input(&mut self, bytes: Vec<u8>) -> bool {
+        let dropped = self.waits_to_resume();
+        if dropped {
+            self.pending = None;
+        }
+        let alt = self.resuming.is_some() && self.on_alt_screen();
+        if let Some(r) = self.resuming.as_mut() {
+            r.typed_after(alt);
+        }
+        self.pane.write(bytes);
+        dropped
     }
 
     /// Apply what Claude Code's hooks sent.
@@ -203,17 +242,48 @@ impl Slot {
             let mut signals = self.pane.signals.lock();
             (std::mem::take(&mut signals.claude), signals.ended_since_claude)
         };
+        if !payloads.is_empty() && std::mem::take(&mut self.provisional) {
+            // Claude speaks for itself from here on.
+            self.claude = None;
+        }
         let t = crate::claude::apply_payloads(&mut self.claude, payloads, now);
-        if crate::claude::left_to_the_shell(ended)
-            && let Some(c) = self.claude.as_mut().filter(|c| c.status != nterm_claude::Status::Ended)
-        {
-            c.end(now);
+        if !self.provisional {
+            if crate::claude::left_to_the_shell(ended)
+                && let Some(c) = self.claude.as_mut().filter(|c| c.status != nterm_claude::Status::Ended)
+            {
+                c.end(now);
+            }
+            if self.claude.as_ref().is_some_and(|c| c.session_id.is_some()) {
+                self.resuming = None;
+            }
         }
-        if self.claude.as_ref().is_some_and(|c| c.session_id.is_some()) {
-            self.resuming = None;
-        }
+        self.list_resumed(now);
         crate::claude::expire(&mut self.claude, now);
         t
+    }
+
+    /// The resumed Claude came up or left without reporting in, and the list doesn't
+    /// show that yet.
+    fn resumed_news(&self) -> bool {
+        self.resuming.as_ref().is_some_and(|r| r.screen_with(self.on_alt_screen()) != r.screen)
+    }
+
+    /// While the resumed Claude is on the screen and hasn't reported in, list the session
+    /// that was saved.
+    fn list_resumed(&mut self, now: SystemTime) {
+        let alt = self.resuming.is_some() && self.on_alt_screen();
+        if let Some(r) = self.resuming.as_mut() {
+            r.watch(alt);
+        }
+        let shown = self.resuming.as_ref().filter(|r| r.screen == Screen::Claude);
+        if let Some(r) = shown {
+            if self.claude.is_none() {
+                self.claude = Some(r.session(now));
+                self.provisional = true;
+            }
+        } else if std::mem::take(&mut self.provisional) {
+            self.claude = None;
+        }
     }
 
     /// Whether it sits at a shell prompt, so a command can be typed there. A viewer
@@ -228,7 +298,9 @@ impl Slot {
             return false;
         }
         if signals.prompts > 0 {
-            signals.at_prompt() && signals.command_started.is_none()
+            // Not every shell says that a command has started: Claude may be on its way.
+            let resumes = self.resuming.as_ref().is_some_and(|r| r.running(&signals));
+            signals.at_prompt() && signals.command_started.is_none() && !resumes
         } else {
             // No shell integration: at least don't type into Claude Code.
             self.claude.as_ref().is_none_or(|c| c.status == nterm_claude::Status::Ended)
@@ -236,11 +308,11 @@ impl Slot {
     }
 
     /// Type `cmd` at the prompt and run it; false if there's no prompt to type it at.
-    fn run(&self, cmd: &str) -> bool {
+    fn run(&mut self, cmd: &str) -> bool {
         let ready = self.ready();
         if ready {
             self.pane.scroll(Scroll::Bottom);
-            self.pane.write(format!("{cmd}\r").into_bytes());
+            self.type_input(format!("{cmd}\r").into_bytes());
         }
         ready
     }
@@ -254,7 +326,8 @@ impl Slot {
     /// How to bring this pane back.
     fn saved(&self, with_claude: bool) -> SavedNode {
         if let Some(r) = self.resuming.as_ref().filter(|_| with_claude) {
-            return r.saved(self.pane.profile.name.clone(), &self.pane.signals.lock(), Instant::now());
+            let alt = self.on_alt_screen();
+            return r.saved(self.pane.profile.name.clone(), &self.pane.signals.lock(), alt, Instant::now());
         }
         let shell_cwd = self.pane.signals.lock().cwd.clone().or_else(|| self.start_cwd.clone());
         saved_pane(&self.pane.profile, shell_cwd, self.claude.as_ref().filter(|_| with_claude))
@@ -357,15 +430,41 @@ impl Tab {
         }
     }
 
-    /// Send typed input to the focused pane, or to every pane while broadcasting.
-    fn write_input(&self, bytes: Vec<u8>) {
-        if self.broadcast {
-            for s in self.slots.iter().filter(|s| !s.pane.exited) {
+    /// Send typed input to the focused pane, or to every pane while broadcasting. True
+    /// if Claude was about to be resumed in one, and now isn't ([`Slot::type_input`]).
+    fn write_input(&mut self, bytes: Vec<u8>) -> bool {
+        if !self.broadcast {
+            return self.slots[self.focus].type_input(bytes);
+        }
+        let mut dropped = false;
+        for s in self.slots.iter_mut().filter(|s| !s.pane.exited) {
+            dropped |= s.type_input(bytes.clone());
+        }
+        dropped
+    }
+
+    /// Tell the same panes that a key was let go, which types nothing.
+    fn write_release(&self, bytes: Vec<u8>) {
+        for (i, s) in self.slots.iter().enumerate() {
+            if i == self.focus || (self.broadcast && !s.pane.exited) {
                 s.pane.write(bytes.clone());
             }
-        } else {
-            self.pane().write(bytes);
         }
+    }
+
+    /// What to say of a pane that waits for its turn to resume Claude: the focused one,
+    /// or another if there's no Claude in that.
+    fn resume_note(&self) -> Option<String> {
+        if self.slot().waits_to_resume() {
+            return Some(RESUMING.into());
+        }
+        let other = self.slots.iter().position(Slot::waits_to_resume).filter(|_| self.slot().claude.is_none())?;
+        Some(format!("{RESUMING} · pane {}", other + 1))
+    }
+
+    /// The tab's text in the title bar.
+    fn label(&self) -> &str {
+        if self.name.is_none() && self.slot().waits_to_resume() { RESUMING } else { self.title() }
     }
 
     fn slot(&self) -> &Slot {
@@ -410,6 +509,23 @@ impl Tab {
         let panes: Vec<_> = self.slots.iter().enumerate().filter_map(|(i, s)| Some((s.claude.as_ref()?, i == self.focus, s.unread.is_some()))).collect();
         crate::claude::tab_mark(&panes)
     }
+}
+
+/// Type queued commands in the panes whose shell is ready, but resume Claude only in one
+/// of them, and not right after the `last`. True if it was.
+fn send_queued(tabs: &mut [Tab], active: usize, last: &mut Option<Instant>, now: Instant) -> bool {
+    let panes = tabs.iter().enumerate().flat_map(|(i, t)| t.slots.iter().map(move |s| (i, s)));
+    let waiting: Vec<Waiting> = panes.filter(|(_, s)| s.waits_to_resume()).map(|(i, s)| Waiting { pane: s.pane.id, active: i == active, ready: s.shell_is_up() }).collect();
+    let next = next_resume(&waiting, *last, now);
+    for slot in tabs.iter_mut().flat_map(|t| &mut t.slots) {
+        if !slot.waits_to_resume() || Some(slot.pane.id) == next {
+            slot.send_pending();
+        }
+    }
+    if next.is_some() {
+        *last = Some(now);
+    }
+    next.is_some()
 }
 
 /// Where a pane is drawn: its slot, and its whole-cell grid.
@@ -670,6 +786,8 @@ struct WindowState {
     scrolled_at: Option<Instant>,
     /// A scrollbar being dragged: the pane's slot.
     scroll_drag: Option<usize>,
+    /// When Claude was last resumed in a restored pane.
+    resumed_at: Option<Instant>,
     /// Tabs closed this session: where they were, and how to bring them back.
     closed: Vec<(usize, SavedTab)>,
     /// The key that closed a pane, while it's down: the pane that gets the keyboard
@@ -1200,7 +1318,18 @@ impl App {
     /// Type queued commands in the panes whose shell is ready.
     fn send_pending(&mut self) {
         let Some(state) = self.state.as_mut() else { return };
-        state.tabs.iter_mut().flat_map(|t| t.slots.iter_mut()).for_each(Slot::send_pending);
+        if !send_queued(&mut state.tabs, state.active, &mut state.resumed_at, Instant::now()) {
+            return;
+        }
+        state.window.request_redraw();
+        if state.tabs.iter().flat_map(|t| &t.slots).any(Slot::waits_to_resume) {
+            // The next tick may be a little too soon, and the one after is late.
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(RESUME_EVERY);
+                let _ = proxy.send_event(UserEvent::ResumeNext);
+            });
+        }
     }
 
     /// A new tab with the active pane's shell, in the same directory.
@@ -1510,6 +1639,7 @@ impl App {
                     let news = !signals.notifications.is_empty() || signals.exits.back().is_some_and(|&(n, _)| n > slot.seen_exit);
                     (!signals.claude.is_empty(), news, signals.progress)
                 };
+                let claude = claude || slot.resumed_news();
                 if news {
                     self.check_finished(id);
                     let Some(state) = self.state.as_mut() else { return };
@@ -1650,11 +1780,16 @@ impl App {
             self.toast("This pane is read-only (right-click to change)");
             return;
         }
-        if let Some(tab) = state.tabs.get(state.active) {
-            let pane = tab.pane();
-            let mode = *pane.term.lock().mode();
-            pane.scroll(Scroll::Bottom);
-            tab.write_input(input::paste_bytes(text, mode));
+        self.type_text(text);
+    }
+
+    /// Type `text` as a paste, wherever typing goes.
+    fn type_text(&mut self, text: &str) {
+        let Some(tab) = self.state.as_mut().and_then(|s| s.tabs.get_mut(s.active)) else { return };
+        let mode = *tab.pane().term.lock().mode();
+        tab.pane().scroll(Scroll::Bottom);
+        if tab.write_input(input::paste_bytes(text, mode)) {
+            self.toast(NOT_RESUMED);
         }
     }
 
@@ -1666,14 +1801,17 @@ impl App {
             && state.tabs.get(state.active).is_some_and(|t| t.focus != g.slot) {
                 self.focus_slot(g.slot);
             }
-        let Some(state) = self.state.as_ref() else { return };
-        let Some(tab) = state.tabs.get(state.active) else { return };
+        let Some(state) = self.state.as_mut() else { return };
+        let Some(tab) = state.tabs.get_mut(state.active) else { return };
         let pane = tab.pane();
         let text = format!("{} ", input::dropped_path(pane.profile.kind, &path.to_string_lossy()));
         let mode = *pane.term.lock().mode();
         pane.scroll(Scroll::Bottom);
-        pane.write(input::paste_bytes(&text, mode));
+        let dropped = tab.slots[tab.focus].type_input(input::paste_bytes(&text, mode));
         state.window.focus_window();
+        if dropped {
+            self.toast(NOT_RESUMED);
+        }
     }
 
     /// Copy the selection and clear it; returns false if there was nothing selected.
@@ -2961,11 +3099,7 @@ impl App {
             }
             Action::PasteText(text) => self.paste_text(&text),
             Action::TypeText(text) => {
-                if let Some(tab) = state.tabs.get(state.active) {
-                    tab.pane().scroll(Scroll::Bottom);
-                    let mode = *tab.pane().term.lock().mode();
-                    tab.write_input(input::paste_bytes(&text, mode));
-                }
+                self.type_text(&text);
             }
             Action::QuickSelect => self.start_quick(QuickMode::Copy),
             Action::QuickOpen => self.start_quick(QuickMode::Open),
@@ -2997,8 +3131,14 @@ impl App {
             Action::RunCommand(cmd) => {
                 // Only here, also while broadcasting: the other panes may be busy,
                 // with Claude Code for one. This one may be by now, too.
-                if state.tabs.get(state.active).is_some_and(|t| !t.slot().run(&cmd)) {
-                    self.toast(PANE_BUSY);
+                if let Some(tab) = state.tabs.get_mut(state.active) {
+                    let slot = &mut tab.slots[tab.focus];
+                    let waited = slot.waits_to_resume();
+                    if !slot.run(&cmd) {
+                        self.toast(PANE_BUSY);
+                    } else if waited {
+                        self.toast(NOT_RESUMED);
+                    }
                 }
             }
             Action::SetTheme(name) => {
@@ -3406,7 +3546,7 @@ impl App {
             return;
         }
 
-        let Some(tab) = state.tabs.get(state.active) else { return };
+        let Some(tab) = state.tabs.get_mut(state.active) else { return };
         if tab.pane().exited {
             // Any key closes a pane whose shell has exited, but not one still held down
             // from before (the q that left a pager), nor the Ctrl of a shortcut.
@@ -3444,7 +3584,9 @@ impl App {
                     }
                 }
             }
-            tab.write_input(bytes);
+            if tab.write_input(bytes) {
+                self.toast(NOT_RESUMED);
+            }
         }
     }
 
@@ -3462,7 +3604,7 @@ impl App {
         }
         let key_char = input::physical_char(event.physical_key);
         if let Some(bytes) = input::encode_key_event(&event.logical_key, key_char, None, state.modifiers, mode, input::KeyKind::Release) {
-            tab.write_input(bytes);
+            tab.write_release(bytes);
         }
     }
 
@@ -4147,6 +4289,9 @@ impl App {
         });
         if let Some(hint) = slot.closing_hint() {
             status.badge = Some((hint.into(), state.renderer.palette().colors[3]));
+        } else if let Some(note) = tab.resume_note() {
+            let palette = state.renderer.palette();
+            status.badge = Some((format!("✳ {note}"), nterm_render::palette::mix(palette.chrome, palette.foreground, 0.5)));
         } else if let Some((session, other)) = claude {
             let color = if session.status == nterm_claude::Status::WaitingForInput {
                 state.renderer.palette().colors[3]
@@ -4390,7 +4535,7 @@ impl App {
             .iter()
             .zip(&signals)
             .map(|(t, p)| TabView {
-                title: t.title(),
+                title: t.label(),
                 dot: profile_color(&t.pane().profile),
                 claude: t.claude_mark(),
                 progress: *p,
@@ -5032,6 +5177,7 @@ impl ApplicationHandler<UserEvent> for App {
             copy_mode: None,
             scrolled_at: None,
             scroll_drag: None,
+            resumed_at: None,
             closed: Vec::new(),
             closed_by: None,
             bell: None,
@@ -5077,6 +5223,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.save_session(true);
                 }
             }
+            UserEvent::ResumeNext => self.send_pending(),
             UserEvent::Toast(msg) => self.toast(msg),
             UserEvent::Hotkey => self.toggle_window(),
             UserEvent::FocusPane(id) => self.focus_pane(id),
@@ -5152,8 +5299,12 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(state) = self.state.as_mut() {
                     // Typing as much as a key press is, so its echo is drawn as soon.
                     state.blink_epoch = Instant::now();
-                    if let Some(tab) = state.tabs.get(state.active) {
-                        tab.write_input(text.into_bytes());
+                    // Giving up on a word commits nothing.
+                    if !text.is_empty()
+                        && let Some(tab) = state.tabs.get_mut(state.active)
+                        && tab.write_input(text.into_bytes())
+                    {
+                        self.toast(NOT_RESUMED);
                     }
                 }
             }
@@ -5513,5 +5664,203 @@ mod tests {
         slot.send_pending();
         // The shell never said where it is, so it stays where it was restored.
         assert_eq!(slot.saved(true), SavedNode::Pane { profile: "sh".into(), cwd: Some("/src/api".into()), claude: None, distro: None, mode: None, tries: 0 });
+    }
+
+    /// Tabs of one pane each, with this saved in it, and their shells up.
+    #[cfg(unix)]
+    fn restored_tabs(n: usize, script: &str) -> Vec<Tab> {
+        let mut tabs: Vec<Tab> = (0..n).map(|_| Tab::new(restored(&saved_claude(), script))).collect();
+        for (i, tab) in tabs.iter_mut().enumerate() {
+            wait_for(&tab.slots[0], |s| s.cwd.is_some());
+            tab.slots[0].pane.id = i as PaneId;
+            tab.tree = Node::Leaf(i as PaneId);
+        }
+        tabs
+    }
+
+    /// The text on a pane's screen.
+    #[cfg(unix)]
+    fn screen(slot: &Slot) -> String {
+        let term = slot.pane.term.lock();
+        let line = |l| (0..term.columns()).map(|c| term.grid()[Line(l)][Column(c)].c).collect::<String>();
+        (0..term.screen_lines() as i32).map(|l| line(l).trim_end().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[cfg(unix)]
+    fn wait_until(what: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !what() {
+            assert!(Instant::now() < deadline, "it never got there");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restored_sessions_are_resumed_one_by_one() {
+        let mut tabs = restored_tabs(4, "printf '\\033]7;file://h/home/me\\007'");
+        let waiting = |tabs: &[Tab]| tabs.iter().enumerate().filter(|(_, t)| t.slots[0].waits_to_resume()).map(|(i, _)| i).collect::<Vec<_>>();
+        let (t0, mut last) = (Instant::now(), None);
+        let mut left = Vec::new();
+        for ms in [0, 500, 1000, 1999, 2000, 3000, 4000] {
+            send_queued(&mut tabs, 2, &mut last, t0 + Duration::from_millis(ms));
+            left.push(waiting(&tabs));
+            // Closing the window at any moment loses none of them.
+            assert!(tabs.iter().all(|t| t.saved(true).tree == saved_claude()));
+        }
+        assert_eq!(left, [vec![0, 1, 3], vec![0, 1, 3], vec![1, 3], vec![1, 3], vec![3], vec![], vec![]]);
+        for tab in &tabs {
+            wait_until(|| screen(&tab.slots[0]).contains("claude --resume abc-1"));
+        }
+    }
+
+    /// What nterm types for another reason doesn't wait, nor hold up a resume.
+    #[cfg(unix)]
+    #[test]
+    fn other_tabs_open_while_sessions_wait() {
+        let mut tabs = restored_tabs(3, "printf '\\033]7;file://h/home/me\\007'");
+        // A tab opened by hand: "Shell" of an instance, say.
+        tabs[2].slots[0].resuming = None;
+        tabs[2].slots[0].pending = Some(("a32 shell x\r".into(), Instant::now()));
+        let (t0, mut last) = (Instant::now(), None);
+        assert!(send_queued(&mut tabs, 2, &mut last, t0));
+        assert_eq!([0, 1, 2].map(|i: usize| tabs[i].slots[0].pending.is_none()), [true, false, true]);
+        // The one you go to is next.
+        tabs.extend(restored_tabs(1, "printf '\\033]7;file://h/home/me\\007'"));
+        tabs[3].slots[0].pane.id = 3;
+        assert!(send_queued(&mut tabs, 3, &mut last, t0 + RESUME_EVERY));
+        assert_eq!([1, 3].map(|i: usize| tabs[i].slots[0].waits_to_resume()), [true, false]);
+        // A shell that exited has no turn, but its session is still saved.
+        tabs[1].slots[0].pane.exited = true;
+        assert!(!send_queued(&mut tabs, 3, &mut last, t0 + 2 * RESUME_EVERY));
+        assert_eq!(tabs[1].saved(true).tree, saved_claude());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_line_you_began_is_not_resumed_into() {
+        let mut tabs = restored_tabs(2, "printf '\\033]7;file://h/home/me\\007'");
+        let mut last = None;
+        // Neither the terminal's own answers nor a key let go count.
+        tabs[0].slots[0].pane.write(&b"\x1b[I"[..]);
+        tabs[0].write_release(b"\x1b[97;1:3u".to_vec());
+        assert!(tabs[0].slots[0].waits_to_resume());
+        assert_eq!((tabs[0].resume_note().as_deref(), tabs[0].label()), (Some(RESUMING), RESUMING));
+        assert!(tabs[0].write_input(b"echo half-typed ".to_vec()), "says so");
+        assert!(!tabs[0].write_input(b"more".to_vec()), "once");
+        assert_eq!((tabs[0].resume_note(), tabs[0].label()), (None, "sh"));
+        for s in 0..4 {
+            send_queued(&mut tabs, 0, &mut last, Instant::now() + s * RESUME_EVERY);
+        }
+        wait_until(|| screen(&tabs[1].slots[0]).contains("claude") && screen(&tabs[0].slots[0]).contains("more"));
+        let line = screen(&tabs[0].slots[0]);
+        assert!(line.ends_with("echo half-typed more") && !line.contains("claude"), "{line}");
+        // The next start resumes it, and this wasn't a failure.
+        tabs[0].slots[0].send_pending();
+        assert_eq!(tabs[0].saved(true).tree, saved_claude());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_to_several_panes_and_panel_commands_come_first_too() {
+        let prompt = "printf '\\033]133;A\\007$ \\033]7;file://h/home/me\\007'";
+        let mut tab = Tab::new(restored(&saved_claude(), prompt));
+        tab.slots.push(restored(&saved_claude(), prompt));
+        tab.slots.iter().for_each(|s| wait_for(s, |s| s.cwd.is_some()));
+        // Only the focused pane gets it, and the other one says that it waits.
+        assert!(tab.write_input(b"x".to_vec()));
+        assert_eq!([0, 1].map(|i: usize| tab.slots[i].waits_to_resume()), [false, true]);
+        assert_eq!(tab.resume_note(), Some(format!("{RESUMING} · pane 2")));
+        tab.broadcast = true;
+        assert!(tab.write_input(b"y".to_vec()));
+        assert!(!tab.slots[1].waits_to_resume());
+
+        let mut slot = restored(&saved_claude(), prompt);
+        wait_for(&slot, |s| s.cwd.is_some());
+        assert!(slot.ready() && slot.run("git fetch"));
+        assert!(!slot.waits_to_resume());
+        assert_eq!(slot.saved(true), saved_claude());
+        // Once the resume command is typed, nothing else is until it's over.
+        let mut slot = restored(&saved_claude(), prompt);
+        wait_for(&slot, |s| s.cwd.is_some());
+        slot.send_pending();
+        assert!(!slot.ready() && !slot.run("git fetch"));
+    }
+
+    /// A pane whose resumed Claude is on the screen and has told nterm nothing. The next
+    /// Enter makes it leave.
+    #[cfg(unix)]
+    fn resumed_in_silence() -> Slot {
+        let mut slot = restored(&saved_claude(), "printf '\\033]7;file://h/home/me\\007'; read x; printf '\\033[?1049h'; read y; printf '\\033[?1049l'; read z; printf '\\033[?1049h'");
+        wait_for(&slot, |s| s.cwd.is_some());
+        slot.sync_claude(SystemTime::now());
+        assert!(slot.claude.is_none(), "not before it's there");
+        slot.send_pending();
+        wait_until(|| slot.on_alt_screen());
+        assert!(slot.resumed_news(), "worth a redraw, once");
+        slot.sync_claude(SystemTime::now());
+        assert!(!slot.resumed_news());
+        slot
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resumed_claude_is_listed_before_it_reports_in() {
+        let mut slot = resumed_in_silence();
+        let c = slot.claude.as_ref().expect("listed");
+        assert_eq!((c.session_id.as_deref(), c.cwd.as_deref(), c.permission_mode.as_deref()), (Some("abc-1"), Some("/src/api"), Some("plan")));
+        assert_eq!((c.status, crate::claude::mark(c)), (nterm_claude::Status::Idle, Some(ClaudeMark::Idle)));
+        assert_eq!(crate::claude::outdated_hooks(c, &Default::default(), true), None);
+        // The git panel finds its folder, and types nothing there.
+        assert_eq!(pane_dir(&slot, None).unwrap().0, "/src/api");
+        assert!(!slot.ready());
+        // However many starts end like this, none counts as a failure.
+        slot.resuming.as_mut().unwrap().typed.as_mut().unwrap().at -= Duration::from_secs(61);
+        assert_eq!(slot.saved(true), saved_claude());
+        slot.sync_claude(SystemTime::now());
+        assert!(slot.provisional && slot.resuming.is_some());
+
+        // The first event says how it really is.
+        slot.pane.signals.lock().claude.push(payload(r#"{"hook_event_name":"UserPromptSubmit","session_id":"new-2","cwd":"/src/web","prompt":"go"}"#));
+        let later = SystemTime::now() + Duration::from_secs(60);
+        slot.sync_claude(later);
+        let c = slot.claude.as_ref().unwrap();
+        assert_eq!((c.session_id.as_deref(), c.started_at, c.permission_mode.as_deref()), (Some("new-2"), later, None));
+        assert!(!slot.provisional && slot.resuming.is_none());
+        // Leaving the screen says nothing about that one.
+        slot.type_input(b"\r".to_vec());
+        wait_until(|| !slot.on_alt_screen());
+        slot.sync_claude(later);
+        assert!(slot.claude.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_claude_that_leaves_is_forgotten() {
+        let mut slot = resumed_in_silence();
+        // Typing to Claude changes nothing, until it's gone.
+        slot.type_input(b"\r".to_vec());
+        wait_until(|| !slot.on_alt_screen());
+        slot.sync_claude(SystemTime::now());
+        assert!(slot.claude.is_none() && !slot.provisional);
+        assert_eq!(slot.saved(true), saved_claude());
+        // vim, or whatever comes next, isn't Claude.
+        slot.type_input(b"\r".to_vec());
+        wait_until(|| slot.on_alt_screen());
+        slot.sync_claude(SystemTime::now());
+        assert!(slot.claude.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_you_start_after_a_failed_resume_is_not_claude() {
+        let mut slot = restored(&saved_claude(), "printf '\\033]7;file://h/home/me\\007'; read x; echo no such session; read y; printf '\\033[?1049h'");
+        wait_for(&slot, |s| s.cwd.is_some());
+        slot.send_pending();
+        wait_until(|| screen(&slot).contains("no such session"));
+        slot.type_input(b"vim\r".to_vec());
+        wait_until(|| slot.on_alt_screen());
+        slot.sync_claude(SystemTime::now());
+        assert!(slot.claude.is_none());
     }
 }

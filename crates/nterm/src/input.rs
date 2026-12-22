@@ -522,6 +522,12 @@ mod tests {
         assert_eq!(ev(&ch("a"), Some("a"), ModifiersState::empty(), full, KeyKind::Press), Some(b"\x1b[97;1;97u".to_vec()));
         assert_eq!(ev(&ch("a"), None, ModifiersState::empty(), full, KeyKind::Release), Some(b"\x1b[97;1:3u".to_vec()));
         assert_eq!(ev(&enter, None, ModifiersState::empty(), full, KeyKind::Repeat), Some(b"\x1b[13;1:2u".to_vec()));
+        // A modifier alone is nothing typed.
+        for key in [NamedKey::Shift, NamedKey::Control, NamedKey::Alt, NamedKey::AltGraph, NamedKey::Super, NamedKey::CapsLock] {
+            for mode in [TermMode::empty(), k, full] {
+                assert_eq!(ev(&Key::Named(key), None, ModifiersState::empty(), mode, KeyKind::Press), None);
+            }
+        }
         // Shifted symbols report the unshifted key.
         assert_eq!(encode_key_event(&ch("!"), Some('1'), Some("!"), ModifiersState::SHIFT | ModifiersState::CONTROL, k, KeyKind::Press), Some(b"\x1b[49;6u".to_vec()));
     }

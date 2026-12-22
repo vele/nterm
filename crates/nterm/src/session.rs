@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
-use nterm_term::Signals;
+use nterm_claude::ClaudeSession;
+use nterm_term::{PaneId, Signals};
 use serde::{Deserialize, Serialize};
 
 use crate::panes::Dir;
@@ -27,6 +28,11 @@ const TAKE_OVER_AFTER: Duration = Duration::from_secs(60);
 /// How long a closed window's tabs come back in a second window. Older ones would be
 /// a surprise there, and make room for newer ones.
 const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
+/// How far apart Claude sessions are resumed. Claude Code drops what its start hook says
+/// if that comes before its screen is up, which happens to most of several that start at
+/// once, and to far fewer at this distance (one in four at worst, when measured). Less did
+/// no better, so one that reports in sooner doesn't bring the next one forward.
+pub const RESUME_EVERY: Duration = Duration::from_secs(1);
 /// The smallest the window gets, in logical pixels.
 pub const MIN_SIZE: (f64, f64) = (420.0, 240.0);
 
@@ -165,6 +171,22 @@ pub struct Resuming {
     pub tries: u32,
     /// The resume command was typed.
     pub typed: Option<Typed>,
+    /// Whose screen the pane has shown since.
+    pub screen: Screen,
+}
+
+/// Whose screen a pane shows after its resume command was typed, as far as that can be
+/// told without word from Claude's hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Screen {
+    /// Still the shell's.
+    #[default]
+    Shell,
+    /// Claude's: the alternate screen came on, and nothing else was typed that could
+    /// have done that.
+    Claude,
+    /// It could be anyone's.
+    Unknown,
 }
 
 /// When a command was typed into a pane, and the pane's [`Signals`] by then.
@@ -196,8 +218,49 @@ impl Resuming {
             return None;
         }
         let command = resume_command(claude, mode.as_deref())?;
-        let resuming = Self { claude: claude.clone(), cwd: cwd.clone(), distro: distro.clone(), mode: mode.clone(), tries: *tries, typed: None };
+        let resuming = Self { claude: claude.clone(), cwd: cwd.clone(), distro: distro.clone(), mode: mode.clone(), tries: *tries, typed: None, screen: Screen::Shell };
         Some((resuming, command))
+    }
+
+    /// The resume command is typed now, on the alternate screen (`alt`) or not.
+    pub fn typed_at(&mut self, now: Typed, alt: bool) {
+        self.typed = Some(now);
+        self.screen = if alt { Screen::Unknown } else { Screen::Shell };
+    }
+
+    /// The pane is on the alternate screen now, or isn't. Once Claude has left it, what
+    /// comes on next is another program's.
+    pub fn watch(&mut self, alt: bool) {
+        self.screen = self.screen_with(alt);
+    }
+
+    /// What [`Self::watch`] makes of it.
+    pub fn screen_with(&self, alt: bool) -> Screen {
+        match (self.screen, alt) {
+            (Screen::Shell, true) if self.typed.is_some() => Screen::Claude,
+            (Screen::Claude, false) => Screen::Unknown,
+            (screen, _) => screen,
+        }
+    }
+
+    /// You typed something into the pane. At the shell that may start any program.
+    pub fn typed_after(&mut self, alt: bool) {
+        self.watch(alt);
+        if self.typed.is_some() && self.screen == Screen::Shell {
+            self.screen = Screen::Unknown;
+        }
+    }
+
+    /// The session to list while Claude is on the screen and hasn't said anything: all
+    /// that's known is what was saved.
+    pub fn session(&self, now: SystemTime) -> ClaudeSession {
+        let mut session = ClaudeSession::new(now);
+        session.session_id = Some(self.claude.clone());
+        session.cwd = self.cwd.clone();
+        session.wsl_distro = self.distro.clone();
+        session.permission_mode = self.mode.clone();
+        session.skip_permissions = self.mode.as_deref() == Some("bypassPermissions");
+        session
     }
 
     /// The resume command ran and is over, with `finished` commands ended in the pane:
@@ -209,13 +272,15 @@ impl Resuming {
     /// The shell shows that the resume command is still going, however long it takes:
     /// it marks where commands start, or it marks its prompts and there's been none
     /// since (the first one doesn't count, a slow shell shows it after the typing).
-    fn running(typed: Typed, signals: &Signals) -> bool {
+    pub fn running(&self, signals: &Signals) -> bool {
+        let Some(typed) = self.typed else { return false };
         signals.command_started.is_some() || (signals.prompts > 0 && signals.prompts <= typed.prompts.max(1))
     }
 
-    /// The pane to save.
-    pub fn saved(&self, profile: String, signals: &Signals, now: Instant) -> SavedNode {
-        let waited = self.typed.is_some_and(|t| now.saturating_duration_since(t.at) >= Self::TRY_TAKES && !Self::running(t, signals));
+    /// The pane to save. On the alternate screen (`alt`) something runs, most likely
+    /// Claude: nothing says that it failed.
+    pub fn saved(&self, profile: String, signals: &Signals, alt: bool, now: Instant) -> SavedNode {
+        let waited = self.typed.is_some_and(|t| now.saturating_duration_since(t.at) >= Self::TRY_TAKES && !alt && !self.running(signals));
         SavedNode::Pane {
             profile,
             cwd: self.cwd.clone(),
@@ -225,6 +290,28 @@ impl Resuming {
             tries: self.tries + u32::from(waited),
         }
     }
+}
+
+/// A pane whose resume command still has to be typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    pub pane: PaneId,
+    /// It's in the active tab.
+    pub active: bool,
+    /// Its shell is up.
+    pub ready: bool,
+}
+
+/// Which of the `waiting` panes to resume Claude in at `now`, if it's time for the next;
+/// `last` is when one was resumed before.
+pub fn next_resume(waiting: &[Waiting], last: Option<Instant>, now: Instant) -> Option<PaneId> {
+    if last.is_some_and(|at| now.saturating_duration_since(at) < RESUME_EVERY) {
+        return None;
+    }
+    // The others also wait for the active tab's shell to come up. It gets a few
+    // seconds for that at most (see `Slot::shell_is_up`).
+    let active = waiting.iter().any(|w| w.active);
+    waiting.iter().find(|w| w.active == active && w.ready).map(|w| w.pane)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -796,9 +883,9 @@ mod tests {
         let round = |node: &SavedNode, before: u64, signals: &Signals, now: Instant| {
             let (mut r, command) = Resuming::from_saved(node).unwrap();
             assert_eq!(command, "claude --resume abc-1 --permission-mode plan");
-            assert_eq!(&r.saved("Ubuntu".into(), signals, now), node, "not typed yet");
+            assert_eq!(&r.saved("Ubuntu".into(), signals, false, now), node, "not typed yet");
             r.typed = Some(Typed { at: t0, finished: 0, prompts: before });
-            r.saved("Ubuntu".into(), signals, now)
+            r.saved("Ubuntu".into(), signals, false, now)
         };
         // Closed before Claude had time to start, however often: still there. The same
         // while the shell shows that the command is still going.
@@ -822,5 +909,61 @@ mod tests {
             }
             assert!(Resuming::from_saved(&node).is_none());
         }
+    }
+
+    #[test]
+    fn resumes_go_one_at_a_time_the_active_tab_first() {
+        let pane = |pane, active, ready| Waiting { pane, active, ready };
+        let t0 = Instant::now();
+        let after = |ms| t0 + Duration::from_millis(ms);
+        let all = [pane(1, false, true), pane(2, false, true), pane(3, true, true)];
+        assert_eq!(next_resume(&all, None, t0), Some(3));
+        assert_eq!(next_resume(&all[..2], Some(t0), after(999)), None, "too soon");
+        assert_eq!(next_resume(&all[..2], Some(t0), after(1000)), Some(1));
+        // The active tab's shell is slow, or a tab in the background.
+        assert_eq!(next_resume(&[pane(1, false, true), pane(3, true, false)], None, t0), None);
+        assert_eq!(next_resume(&[pane(3, true, false), pane(4, true, true)], None, t0), Some(4));
+        assert_eq!(next_resume(&[pane(1, false, false), pane(2, false, true)], None, t0), Some(2));
+        assert_eq!(next_resume(&[], None, t0), None);
+    }
+
+    #[test]
+    fn claudes_screen_is_the_one_the_resume_command_brings_up() {
+        let node = SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/src".into()), claude: Some("abc-1".into()), distro: None, mode: None, tries: 1 };
+        let fresh = Resuming::from_saved(&node).unwrap().0;
+        let typed = |alt| {
+            let mut r = fresh.clone();
+            r.typed_at(Typed { at: Instant::now(), finished: 0, prompts: 0 }, alt);
+            r
+        };
+        let watch = |mut r: Resuming, screens: &[bool]| {
+            screens.iter().for_each(|&alt| r.watch(alt));
+            r.screen
+        };
+        assert_eq!(watch(typed(false), &[false, true, true]), Screen::Claude);
+        // It left. What comes next is something else, vim say.
+        assert_eq!(watch(typed(false), &[true, false, true]), Screen::Unknown);
+        // Not before the command is typed, nor when something was there already.
+        assert_eq!(watch(fresh.clone(), &[true]), Screen::Shell);
+        assert_eq!(watch(typed(true), &[true]), Screen::Unknown);
+        // You typed at the shell: the screen may come from that. Typing to Claude is
+        // fine, also when nobody has looked at the pane since it came up.
+        let mut r = typed(false);
+        r.typed_after(false);
+        assert_eq!(watch(r, &[true]), Screen::Unknown);
+        let mut r = typed(false);
+        r.typed_after(true);
+        assert_eq!(watch(r, &[true]), Screen::Claude);
+    }
+
+    #[test]
+    fn on_the_alternate_screen_a_resume_has_not_failed() {
+        let node = SavedNode::Pane { profile: "Ubuntu".into(), cwd: Some("/src".into()), claude: Some("abc-1".into()), distro: None, mode: None, tries: 2 };
+        let mut r = Resuming::from_saved(&node).unwrap().0;
+        r.typed = Some(Typed { at: Instant::now(), finished: 0, prompts: 0 });
+        let late = Instant::now() + Duration::from_secs(90);
+        let saved = |alt| r.saved("Ubuntu".into(), &Signals::default(), alt, late);
+        assert_eq!(saved(true), node);
+        assert!(matches!(saved(false), SavedNode::Pane { tries: 3, .. }));
     }
 }
