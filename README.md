@@ -353,7 +353,8 @@ answer_questions = false
 ```
 
 The panel then only shows questions, at once; in tabs opened from then on the hook doesn't
-wait either.
+wait either. Turned on again, it works in tabs opened after that: those opened while it was
+off go on without it.
 
 **Parallel agents.** Ctrl+Shift+N (or "New Claude agent in its own worktree" in the
 palette) asks for a task, then opens a tab in the current repo running

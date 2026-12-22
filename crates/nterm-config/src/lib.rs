@@ -539,7 +539,8 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 
 [claude]
 # agent_args = ["--model", "opus"]   # added to every agent started with Ctrl+Shift+N; none by default
-# answer_questions = true            # answer Claude's questions in the side panel; false: only in the pane
+# answer_questions = true            # answer Claude's questions in the side panel; false: only in the pane.
+                                     # Turned on again, it works in tabs opened from then on
 
 [history]
 # enabled = true    # keep a searchable text log of every pane (Ctrl+Shift+F, then Tab)
