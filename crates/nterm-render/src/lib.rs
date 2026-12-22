@@ -98,11 +98,7 @@ impl Renderer {
         log::info!("GPU: {:?}", adapter.get_info());
 
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("nterm"),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-                ..Default::default()
-            })
+            .request_device(&device_descriptor(adapter.limits()))
             .await
             .context("creating GPU device")?;
         device.set_device_lost_callback(|reason, msg| log::error!("GPU device lost ({reason:?}): {msg}"));
@@ -524,7 +520,27 @@ fn prefer_dx12(#[allow(unused_mut)] mut desc: wgpu::InstanceDescriptor) -> wgpu:
     desc
 }
 
+/// What nterm asks of a GPU with the given limits.
+fn device_descriptor(limits: wgpu::Limits) -> wgpu::DeviceDescriptor<'static> {
+    wgpu::DeviceDescriptor {
+        label: Some("nterm"),
+        required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(limits),
+        // Blocks as large as nterm's few textures and buffers need. The default sets aside
+        // 192 MB of graphics memory on DX12, for games.
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    }
+}
+
 /// Points to pixels at the given DPI scale (1pt = 1/72", 96 px per inch at 100%).
 fn font_px(points: f32, scale: f32) -> f32 {
     (points * 96.0 / 72.0 * scale).round().max(4.0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_gpu_reserves_little_memory_up_front() {
+        assert!(matches!(super::device_descriptor(wgpu::Limits::default()).memory_hints, wgpu::MemoryHints::MemoryUsage));
+    }
 }
