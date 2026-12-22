@@ -5338,14 +5338,11 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Panes that changed their width give back the memory that cost, in every tab and
-        // minimized too. Not while a divider is dragged; nothing of it shows.
-        if let Some(state) = self.state.as_mut()
-            && state.pace.chores()
-            && state.drag.is_none() {
-                let panes = state.tabs.iter_mut().flat_map(|t| &mut t.slots).map(|s| &mut s.pane);
-                nterm_term::rows::copy_rows(panes, Instant::now());
-            }
+        // The panes of every tab, minimized too. Nothing of it shows.
+        if let Some(state) = self.state.as_mut() {
+            let panes = state.tabs.iter_mut().flat_map(|t| &mut t.slots).map(|s| &mut s.pane);
+            state.pace.chores(state.drag.is_some(), panes, Instant::now());
+        }
         match self.state.as_ref().and_then(|s| s.pace.deadline()) {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),

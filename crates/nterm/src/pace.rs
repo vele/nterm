@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use nterm_term::Progress;
+use nterm_term::{Pane, Progress};
 
 /// At most one frame for output in this long, however many pieces it arrives in.
 const OUTPUT_GAP: Duration = Duration::from_millis(16);
@@ -149,12 +149,13 @@ impl Pacer {
         self.ticked = true;
     }
 
-    /// Our event loop has done all there was to do. True once after each tick: time for a
-    /// few milliseconds of work that nobody waits for. While the window is dragged the
+    /// Our event loop has done all there was to do. Once after each tick that is time for
+    /// a few milliseconds of work that nobody waits for: panes that changed their width
+    /// give back the memory that cost. True if one did. While the window is dragged the
     /// loop stands still, so that never happens in the middle of it; nor does it need a
-    /// timer of its own.
-    pub fn chores(&mut self) -> bool {
-        std::mem::take(&mut self.ticked)
+    /// timer of its own. `divider` says that one between panes is being dragged.
+    pub fn chores<'a>(&mut self, divider: bool, panes: impl IntoIterator<Item = &'a mut Pane>, now: Instant) -> bool {
+        std::mem::take(&mut self.ticked) && !divider && nterm_term::rows::copy_rows(panes, now)
     }
 
     /// Output arrived. True: draw it now; otherwise its frame is on the timer.
@@ -411,17 +412,36 @@ mod tests {
         assert_eq!(sim.frames, [(1000, Cause::Output, 3)]);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn chores_get_one_turn_a_tick_and_none_while_the_window_is_dragged() {
+    fn rows_are_copied_once_a_tick_and_never_while_something_is_dragged() {
+        use nterm_config::Profile;
+        use nterm_term::GridSize;
+        let size = |cols| GridSize { cols, lines: 20, cell_width: 8, cell_height: 16 };
+        let cat = Profile { name: "cat".into(), command: "/bin/cat".into(), ..Default::default() };
+        let mut pane = Pane::spawn(1, &cat, size(100), 1000, false, std::sync::Arc::new(|_, _| {})).unwrap();
+        let later = || Instant::now() + Duration::from_secs(2);
         let mut pace = Pacer::new(Instant::now());
-        assert!(!pace.chores());
         pace.tick();
-        assert!(pace.chores());
-        assert!(!pace.chores(), "whatever else wakes the loop until the next tick");
-        // Five seconds of dragging: ticks, but no turn of the loop. Then one, not five.
+        assert!(!pace.chores(false, [&mut pane], later()), "the width never changed");
+
+        pane.resize(size(101));
+        assert!(!pace.chores(false, [&mut pane], later()), "whatever else wakes the loop until the next tick");
+        pace.tick();
+        assert!(!pace.chores(true, [&mut pane], later()), "a divider is dragged");
+        assert!(!pace.chores(false, [&mut pane], later()), "let go, but no tick yet");
+        pace.tick();
+        assert!(pace.chores(false, [&mut pane], later()));
+        pace.tick();
+        assert!(!pace.chores(false, [&mut pane], later()), "copied already");
+
+        // Five seconds of dragging the window: ticks, but no turn of the loop. Then one,
+        // not five.
         (0..5).for_each(|_| pace.tick());
-        assert!(pace.chores());
-        assert!(!pace.chores());
+        pane.resize(size(100));
+        assert!(pace.chores(false, [&mut pane], later()));
+        pane.resize(size(101));
+        assert!(!pace.chores(false, [&mut pane], later()));
         // It doesn't set the timer.
         assert_eq!(pace.deadline(), None);
     }
