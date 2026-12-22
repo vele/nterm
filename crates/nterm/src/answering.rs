@@ -4,7 +4,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use nterm_claude::ClaudeSession;
 use nterm_claude::answer::{Ask, folder};
@@ -145,16 +145,18 @@ pub fn profile_for(profile: &Profile, on: bool) -> Profile {
     profile
 }
 
-/// Brings `answering` in line with what `session` asks now; `on` is the setting.
-pub fn follow(answering: &mut Option<Answering>, session: Option<&ClaudeSession>, on: bool) {
+/// Brings `answering` in line with what `session` asks `now`; `on` is the setting.
+pub fn follow(answering: &mut Option<Answering>, session: Option<&ClaudeSession>, on: bool, now: SystemTime) {
     let Some((session, open)) = session.filter(|_| on).and_then(|s| Some((s, s.open_question()?))) else {
         *answering = None;
         return;
     };
     let a = answering.get_or_insert_with(|| Answering::new(open));
     a.open = open;
-    // The next one is on screen, and the look for it isn't done.
-    if a.ask().is_some_and(|ask| !ask.is_shown_as(&session.questions)) {
+    // The next one is on screen, and the look for it isn't done. Or nobody waits for the
+    // answer any more; one that was sent says itself what became of it.
+    let too_late = |ask: &Ask| a.progress == Progress::Choosing && ask.is_over(now);
+    if a.ask().is_some_and(|ask| !ask.is_shown_as(&session.questions) || too_late(ask)) {
         a.set_ask(None);
     }
 }
@@ -192,7 +194,6 @@ pub fn send(ask: Arc<Ask>, chosen: Vec<Vec<usize>>, not_taken: impl FnOnce(&Path
 mod tests {
     use super::*;
     use nterm_claude::protocol::parse_json;
-    use std::time::SystemTime;
 
     fn apply(s: &mut ClaudeSession, event: &str) {
         s.apply(&parse_json(event).unwrap(), SystemTime::now());
@@ -218,7 +219,7 @@ mod tests {
         let mut s = ClaudeSession::new(SystemTime::now());
         apply(&mut s, &asks("PreToolUse", "Which?"));
         let mut a = None;
-        follow(&mut a, Some(&s), true);
+        follow(&mut a, Some(&s), true, SystemTime::now());
         let open = a.as_mut().unwrap().look().unwrap();
         a.as_mut().unwrap().found(open, Some(ask("1", "Which?")));
         (s, a)
@@ -280,7 +281,7 @@ mod tests {
         assert!(a.ready());
         // More is heard of the same one.
         apply(&mut s, &asks("PermissionRequest", "Which?"));
-        follow(&mut answering, Some(&s), true);
+        follow(&mut answering, Some(&s), true, SystemTime::now());
         let a = answering.as_mut().unwrap();
         let first = a.look().unwrap();
         assert_eq!(a.look(), None, "one look at a time");
@@ -288,7 +289,7 @@ mod tests {
         assert!(a.ready());
         // The same question again, in a dialog of its own.
         apply(&mut s, &asks("PermissionRequest", "Which?"));
-        follow(&mut answering, Some(&s), true);
+        follow(&mut answering, Some(&s), true, SystemTime::now());
         let a = answering.as_mut().unwrap();
         a.found(first, Some(ask("1", "Which?")));
         assert!(a.look().is_some_and(|open| open > first), "that was from before");
@@ -297,7 +298,7 @@ mod tests {
         // Another question: not a moment under the old options.
         pick(a, "2");
         apply(&mut s, &asks("PreToolUse", "What now?"));
-        follow(&mut answering, Some(&s), true);
+        follow(&mut answering, Some(&s), true, SystemTime::now());
         let a = answering.as_ref().unwrap();
         assert!(a.ask().is_none() && !a.ready());
         // Several at once, or none that can be found: only in the pane.
@@ -308,12 +309,38 @@ mod tests {
     }
 
     #[test]
+    fn over_when_the_hook_stops_waiting() {
+        let later = |secs| SystemTime::now() + Duration::from_secs(secs);
+        let asked = |sent: bool| {
+            let (s, mut a) = open();
+            let mut dialog = ask("1", "Which?");
+            dialog.asked = Some(SystemTime::now());
+            a.as_mut().unwrap().set_ask(Some(dialog));
+            pick(a.as_mut().unwrap(), "1");
+            assert_eq!(sent, sent && a.as_mut().unwrap().send(Path::new("1")).is_some());
+            (s, a)
+        };
+        let (s, mut a) = asked(false);
+        follow(&mut a, Some(&s), true, later(3000));
+        assert!(a.as_ref().unwrap().ready());
+        follow(&mut a, Some(&s), true, later(3400));
+        let a = a.as_mut().unwrap();
+        assert!(a.ask().is_none() && !a.ready() && a.send(Path::new("1")).is_none());
+        assert_eq!(a.look(), None, "there's nothing to find");
+        // One that was sent just before still says that it wasn't taken.
+        let (s, mut a) = asked(true);
+        follow(&mut a, Some(&s), true, later(3400));
+        a.as_mut().unwrap().not_taken(Path::new("1"));
+        assert_eq!(a.unwrap().progress(), Progress::NotTaken);
+    }
+
+    #[test]
     fn over_when_answered_or_turned_off() {
         let (mut s, mut a) = open();
-        follow(&mut a, Some(&s), false);
+        follow(&mut a, Some(&s), false, SystemTime::now());
         assert_eq!(a, None);
         let (_, mut a) = open();
-        follow(&mut a, None, true);
+        follow(&mut a, None, true, SystemTime::now());
         assert_eq!(a, None);
         // The file goes first, then Claude says it.
         let (_, mut answering) = open();
@@ -323,7 +350,7 @@ mod tests {
         a.found(a.open, None);
         assert_eq!(a.progress(), Progress::Sent);
         apply(&mut s, &asks("PostToolUse", "Which?"));
-        follow(&mut answering, Some(&s), true);
+        follow(&mut answering, Some(&s), true, SystemTime::now());
         assert_eq!(answering, None);
     }
 }

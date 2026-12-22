@@ -4470,10 +4470,11 @@ impl App {
     /// Agents tab could answer.
     fn sync_answers(&mut self) {
         let on = self.config.claude.answer_questions;
+        let now = SystemTime::now();
         let Some(state) = self.state.as_mut() else { return };
         let shows = state.side.as_ref().is_some_and(|s| s.tab == SideTab::Agents);
         for slot in state.tabs.iter_mut().flat_map(|t| t.slots.iter_mut()) {
-            crate::answering::follow(&mut slot.answering, slot.claude.as_ref(), on);
+            crate::answering::follow(&mut slot.answering, slot.claude.as_ref(), on, now);
             let (Some(session), Some(answering)) = (&slot.claude, slot.answering.as_mut().filter(|_| shows)) else { continue };
             if let Some(open) = answering.look() {
                 let (proxy, pane) = (self.proxy.clone(), slot.pane.id);

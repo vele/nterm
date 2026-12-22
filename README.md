@@ -337,8 +337,8 @@ nterm never types into Claude for this. A second hook, for that dialog alone, wa
 and hands your choice to Claude Code as its answer. So it reaches that question and no other,
 also with a half-written message in the prompt, or with an agent's permission prompt on top,
 which stays unanswered. The hook reads what you picked from a file in `~/.claude/nterm/ask/`
-that only you can read, and leaves when the question is over, when Claude exits, or after an
-hour.
+that only you can read, and leaves when the question is over, when Claude exits, or after
+almost an hour: from then on the question is only for the pane.
 
 It works for Claude Code in WSL, and on Linux and macOS, with `jq` installed and the hooks of
 this version: click **Update** in the Agents tab once if it says that they are out of date, or

@@ -30,7 +30,8 @@ case "${NTERM_CLAUDE:-}" in
 esac
 [ "${NTERM_CLAUDE_JQ:-1}" != 0 ] && command -v jq >/dev/null || exit 0
 
-# When it gives up, well within ANSWER_TIMEOUT_SECS in src/install.rs.
+# When it gives up, well within ANSWER_TIMEOUT_SECS in src/install.rs. nterm knows
+# this number too: WAITS_SECS in src/answer.rs.
 # (NTERM_ANSWER_SECS is for testing.)
 end=$(($(date +%s) + ${NTERM_ANSWER_SECS:-3400})) || exit 0
 

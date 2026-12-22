@@ -12,6 +12,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -25,6 +26,10 @@ pub const FOLDER: &str = "ask";
 
 /// The first hooks that wait for an answer.
 const SINCE_VERSION: u32 = 3;
+
+/// How long the script waits, and how much earlier it's too late to start answering.
+const WAITS_SECS: u64 = 3400;
+const TOO_LATE_SECS: u64 = 10;
 
 /// No question is that long.
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -41,6 +46,8 @@ pub struct Ask {
     /// The checksum of that file, which goes back with the answer: it says what was
     /// read and shown.
     sum: String,
+    /// When it was asked, if [`find`] found it.
+    pub asked: Option<SystemTime>,
     pub questions: Vec<AskQuestion>,
 }
 
@@ -72,12 +79,19 @@ impl Ask {
     pub fn parse(path: PathBuf, bytes: &[u8], session: &str) -> Option<Self> {
         let file: AskFile = serde_json::from_slice(bytes).ok()?;
         let ok = file.session_id == session && !file.questions.is_empty() && file.questions.iter().all(|q| !q.options.is_empty());
-        ok.then(|| Self { path, sum: cksum(bytes), questions: file.questions })
+        ok.then(|| Self { path, sum: cksum(bytes), asked: None, questions: file.questions })
     }
 
     /// What tells this dialog from every other, also one that asks the same.
     pub fn id(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the script has stopped waiting by `now`, or is about to: nothing tells
+    /// nterm when it does. The dialog stays open in the pane.
+    pub fn is_over(&self, now: SystemTime) -> bool {
+        let waited = self.asked.and_then(|asked| now.duration_since(asked).ok());
+        waited.is_some_and(|t| t >= Duration::from_secs(WAITS_SECS - TOO_LATE_SECS))
     }
 
     /// Whether these are the `shown` questions, which came with an event: cut, and
@@ -161,10 +175,12 @@ pub fn find(folder: &Path, session: &str, shown: &[Question]) -> Option<Ask> {
     let mut asks = names.iter().filter(|n| n.strip_suffix(".ask").and_then(|n| n.rsplit_once('.')).is_some_and(|(s, _)| s == session));
     let (name, None) = (asks.next()?, asks.next()) else { return None };
     let path = folder.join(name);
-    if fs::metadata(&path).ok()?.len() > MAX_BYTES || path.with_extension("answer").exists() {
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() > MAX_BYTES || path.with_extension("answer").exists() {
         return None;
     }
-    Ask::parse(path.clone(), &fs::read(&path).ok()?, session).filter(|a| a.is_shown_as(shown))
+    let ask = Ask::parse(path.clone(), &fs::read(&path).ok()?, session).filter(|a| a.is_shown_as(shown))?;
+    Some(Ask { asked: meta.modified().ok(), ..ask })
 }
 
 fn cut(text: &str, n: usize) -> String {
@@ -233,6 +249,16 @@ mod tests {
     }
 
     #[test]
+    fn it_can_be_answered_as_long_as_the_script_waits() {
+        assert!(crate::install::ANSWER_SCRIPT.contains(&format!("${{NTERM_ANSWER_SECS:-{WAITS_SECS}}}")));
+        let asked = SystemTime::now();
+        let over = |secs| Ask { asked: Some(asked), ..ask() }.is_over(asked + Duration::from_secs(secs));
+        assert!(!over(0) && !over(3300) && over(3400) && over(9999));
+        // A clock that is behind, or none.
+        assert!(!Ask { asked: Some(asked + Duration::from_secs(60)), ..ask() }.is_over(asked) && !ask().is_over(asked));
+    }
+
+    #[test]
     fn it_must_ask_what_is_shown() {
         let fruit = json!({"question": "Which fruit?", "options": [{"label": "Apple"}, {"label": "Pear"}]});
         assert!(ask().is_shown_as(&shown(json!([fruit, {"question": "Which toppings?"}]))));
@@ -269,6 +295,11 @@ mod tests {
         fs::write(dir.join("s1.aa.ask"), FILE).unwrap();
         let ask = find(&dir, "s1", &q).unwrap();
         assert_eq!(ask.id(), dir.join("s1.aa.ask"));
+        // It's as old as its file.
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        assert!(!ask.is_over(SystemTime::now()));
+        fs::File::options().write(true).open(ask.id()).unwrap().set_modified(hour_ago).unwrap();
+        assert!(find(&dir, "s1", &q).unwrap().is_over(SystemTime::now()));
         assert!(find(&dir, "s1", &shown(json!([{"question": "Which size?"}]))).is_none());
         // Two at once.
         fs::write(dir.join("s1.bb.ask"), FILE).unwrap();

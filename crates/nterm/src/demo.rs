@@ -389,7 +389,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         "",
     );
     let mut answering = None;
-    crate::answering::follow(&mut answering, Some(&b), true);
+    crate::answering::follow(&mut answering, Some(&b), true, SystemTime::now());
     if let Some((a, open)) = answering.as_mut().and_then(|a| a.look().map(|open| (a, open))) {
         a.found(open, ask);
         a.choose(Path::new("ask"), 0, 0);

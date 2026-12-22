@@ -1662,7 +1662,7 @@ mod tests {
         let asks = ASKS.replace("{\"hook_event_name\"", "{\"session_id\":\"s\",\"hook_event_name\"").replace("And later?", "What else?");
         let x = session(&[&asks], NOW);
         let mut a = None;
-        crate::answering::follow(&mut a, Some(&x), true);
+        crate::answering::follow(&mut a, Some(&x), true, NOW);
         let open = a.as_mut().unwrap().look().unwrap();
         a.as_mut().unwrap().found(open, Some(ask.clone()));
         (x, a, ask)
