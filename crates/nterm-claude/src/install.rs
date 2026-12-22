@@ -4,7 +4,8 @@
 //! `<claude_dir>/settings.json` and writes the hook script to
 //! `<claude_dir>/nterm/nterm-hook.sh`. Everything else in the settings file
 //! is kept, including the user's own hooks, and running it again changes
-//! nothing. The first change backs the file up to `settings.json.nterm-backup`.
+//! nothing. The first change backs the file up to `settings.json.nterm-backup`, and
+//! each one to `settings.json.nterm-backup-last`.
 //!
 //! nterm also installs a status line command: it is what gives nterm the model
 //! name, cost and context use. Where the user already has one, nterm's chains
@@ -87,6 +88,10 @@ const CHAIN_CMD_FILE: &str = "statusline-chain.cmd";
 /// The user's whole `statusLine` setting, restored on uninstall.
 const CHAIN_JSON_FILE: &str = "statusline-chain.json";
 const BACKUP_SUFFIX: &str = ".nterm-backup";
+const LAST_BACKUP_SUFFIX: &str = ".nterm-backup-last";
+/// How often, and how long apart, to try again to replace a file that's in use.
+const DENIED_RETRIES: u32 = 10;
+const DENIED_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Options for [`install_hooks_with`].
 #[derive(Debug, Clone)]
@@ -132,7 +137,7 @@ pub enum StatusLineOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallReport {
     pub settings_path: PathBuf,
-    /// Set when this run made the backup.
+    /// The settings from before this run, if it changed them.
     pub backup_path: Option<PathBuf>,
     pub hook_script: PathBuf,
     /// The status line script, when nterm's status line is in use.
@@ -548,21 +553,28 @@ fn read_settings(path: &Path) -> Result<Option<Value>> {
     Ok(Some(value))
 }
 
-/// Copies settings.json to settings.json.nterm-backup unless a backup exists
-/// (the first one holds the settings from before nterm). Returns the backup
-/// path if one was made.
+/// Copies settings.json to settings.json.nterm-backup unless that exists (it holds the
+/// settings from before nterm), and to settings.json.nterm-backup-last every time.
+/// Returns the first of the two that was made, or `None` with nothing to back up.
 fn backup_settings(path: &Path, exists: bool) -> Result<Option<PathBuf>> {
     if !exists {
         return Ok(None);
     }
-    let mut backup = path.as_os_str().to_owned();
-    backup.push(BACKUP_SUFFIX);
-    let backup = PathBuf::from(backup);
-    if backup.exists() {
-        return Ok(None);
+    let with = |suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let (first, last) = (with(BACKUP_SUFFIX), with(LAST_BACKUP_SUFFIX));
+    let copy = |to: &Path| fs::copy(path, to).with_context(|| format!("backing up to {}", to.display()));
+    // A copy of a read-only file can't be written to.
+    let _ = fs::remove_file(&last);
+    copy(&last)?;
+    if first.exists() {
+        return Ok(Some(last));
     }
-    fs::copy(path, &backup).with_context(|| format!("backing up to {}", backup.display()))?;
-    Ok(Some(backup))
+    copy(&first)?;
+    Ok(Some(first))
 }
 
 fn write_settings(path: &Path, settings: &Value) -> Result<()> {
@@ -593,8 +605,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp.push(".nterm-tmp");
     let tmp = PathBuf::from(tmp);
     fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    while_denied(|| fs::rename(&tmp, path)).with_context(|| format!("replacing {}", path.display()))
+}
+
+/// Does `replace`, again for a moment while access is denied: Windows won't replace a
+/// file that something has open, as Claude Code does with a hook it runs.
+fn while_denied(mut replace: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 0..DENIED_RETRIES {
+        match replace() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => std::thread::sleep(DENIED_WAIT),
+            done => return done,
+        }
+    }
+    replace()
 }
 
 /// Where a candidate Claude Code settings directory lives.
@@ -813,6 +836,7 @@ mod tests {
         // Uninstall leaves exactly the user's settings.
         let un = uninstall_hooks(&tmp.0).unwrap();
         assert!(un.settings_changed);
+        assert_eq!(fs::read_to_string(tmp.0.join("settings.json.nterm-backup-last")).unwrap(), before);
         assert_eq!(un.removed.len(), HOOK_EVENTS.len());
         assert!(un.statusline_removed);
         assert_eq!(
@@ -856,6 +880,44 @@ mod tests {
         assert!(!dest.parent().unwrap().exists(), "nothing of nterm's stays");
         let settings = read(&tmp.0.join("settings.json"));
         assert!(settings.get("statusLine").is_none() && settings.get("hooks").is_none());
+    }
+
+    #[test]
+    fn every_change_backs_up_what_was_there() {
+        let tmp = TempDir::new();
+        let settings_path = tmp.0.join("settings.json");
+        let (first, last) = (tmp.0.join("settings.json.nterm-backup"), tmp.0.join("settings.json.nterm-backup-last"));
+        fs::write(&settings_path, USER_SETTINGS).unwrap();
+        assert_eq!(install_hooks(&tmp.0).unwrap().backup_path.as_ref(), Some(&first));
+        // Months later, with other settings, an update changes the hooks.
+        for model in ["sonnet", "haiku"] {
+            let mut settings = read(&settings_path);
+            settings["model"] = json!(model);
+            settings["hooks"].as_object_mut().unwrap().remove("Interrupt");
+            let now = serde_json::to_string(&settings).unwrap();
+            fs::write(&settings_path, &now).unwrap();
+            let report = install_hooks(&tmp.0).unwrap();
+            assert_eq!((report.added.as_slice(), report.backup_path.as_ref()), (&["Interrupt".to_string()][..], Some(&last)));
+            assert_eq!(fs::read_to_string(&last).unwrap(), now);
+        }
+        assert_eq!(fs::read_to_string(&first).unwrap(), USER_SETTINGS);
+    }
+
+    #[test]
+    fn a_file_in_use_is_tried_again() {
+        let fails = |n: u32, kind: io::ErrorKind| {
+            let mut tries = 0;
+            let result = while_denied(|| {
+                tries += 1;
+                if tries > n { Ok(()) } else { Err(kind.into()) }
+            });
+            (result.map_err(|e| e.kind()), tries)
+        };
+        use io::ErrorKind::{NotFound, PermissionDenied};
+        assert_eq!(fails(0, PermissionDenied), (Ok(()), 1));
+        assert_eq!(fails(3, PermissionDenied), (Ok(()), 4));
+        assert_eq!(fails(99, PermissionDenied), (Err(PermissionDenied), 11), "not for ever");
+        assert_eq!(fails(3, NotFound), (Err(NotFound), 1));
     }
 
     /// Not a test of its own: what the next one runs.

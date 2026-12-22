@@ -265,7 +265,8 @@ recorded in their final state.
 Run `nterm --install-claude-hooks` once (or pick "Install Claude Code hooks" in the
 command palette). It adds a small hook to `~/.claude/settings.json` (or
 `$CLAUDE_CONFIG_DIR`) on macOS, Linux and Windows, and in each WSL distro, backing the
-file up first and keeping your own hooks. If you already
+file up first and keeping your own hooks. (`settings.json.nterm-backup` holds the settings
+from before nterm, `settings.json.nterm-backup-last` those from before its last change.) If you already
 have a status line, nterm's runs in front of it and then shows yours unchanged (that's
 where cost and context % come from). `--uninstall-claude-hooks` puts everything back.
 
