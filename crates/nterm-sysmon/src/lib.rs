@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use process::started;
+pub use process::{private_memory, started};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 /// How often to go through the processes.

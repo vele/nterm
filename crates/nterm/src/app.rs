@@ -5215,7 +5215,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(state) = self.state.as_mut() {
                     state.pace.tick();
                     if let Some(line) = state.frames.report(Instant::now()) {
-                        log::info!("{line}");
+                        let panes: Vec<_> = state.tabs.iter().flat_map(|t| &t.slots).map(|s| s.pane.history_size()).collect();
+                        log::info!("{line}; {}", crate::logs::memory(nterm_sysmon::private_memory(), &panes, nterm_git::cached_answers()));
                     }
                 }
                 self.reload_config();
