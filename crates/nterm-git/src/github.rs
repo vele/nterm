@@ -538,8 +538,9 @@ mod tests {
                 let path = lines[0].split(' ').nth(1).unwrap().to_string();
                 let free = lines.iter().any(|l| l.to_lowercase() == format!("if-none-match: \"{path}\""));
                 let body = if free { String::new() } else { format!("\"{path}\"") };
+                // Before the answer: the client looks as soon as it has that.
+                seen.lock().unwrap().push((path.clone(), free));
                 let _ = write!(stream, "HTTP/1.1 {} X\r\nETag: \"{path}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", if free { 304 } else { 200 }, body.len());
-                seen.lock().unwrap().push((path, free));
             }
         });
 
