@@ -443,6 +443,17 @@ impl Tab {
         dropped
     }
 
+    /// Type `text` as a paste, wherever typing goes, and return what to say about it: that
+    /// it's `done`, unless there's something you should know instead.
+    fn paste(&mut self, text: &str, done: Option<String>) -> Option<String> {
+        if self.slot().read_only {
+            return Some("This pane is read-only (right-click to change)".into());
+        }
+        let mode = *self.pane().term.lock().mode();
+        self.pane().scroll(Scroll::Bottom);
+        if self.write_input(input::paste_bytes(text, mode)) { Some(NOT_RESUMED.into()) } else { done }
+    }
+
     /// Tell the same panes that a key was let go, which types nothing.
     fn write_release(&self, bytes: Vec<u8>) {
         for (i, s) in self.slots.iter().enumerate() {
@@ -1744,7 +1755,7 @@ impl App {
             state.window.request_redraw();
             return true;
         }
-        self.paste_text(&text);
+        self.paste_text(&text, None);
         true
     }
 
@@ -1771,27 +1782,15 @@ impl App {
             return true;
         }
         let text = format!("{} ", input::dropped_path(kind, &path.to_string_lossy()));
-        self.paste_text(&text);
-        self.toast(format!("Pasted the screenshot as {name} ({}×{})", img.width, img.height));
+        self.paste_text(&text, Some(format!("Pasted the screenshot as {name} ({}×{})", img.width, img.height)));
         true
     }
 
-    fn paste_text(&mut self, text: &str) {
-        let Some(state) = self.state.as_mut() else { return };
-        if state.tabs.get(state.active).is_some_and(|t| t.slot().read_only) {
-            self.toast("This pane is read-only (right-click to change)");
-            return;
-        }
-        self.type_text(text);
-    }
-
-    /// Type `text` as a paste, wherever typing goes.
-    fn type_text(&mut self, text: &str) {
+    /// Paste `text` into the active tab, and say that it's `done` if it went as usual.
+    fn paste_text(&mut self, text: &str, done: Option<String>) {
         let Some(tab) = self.state.as_mut().and_then(|s| s.tabs.get_mut(s.active)) else { return };
-        let mode = *tab.pane().term.lock().mode();
-        tab.pane().scroll(Scroll::Bottom);
-        if tab.write_input(input::paste_bytes(text, mode)) {
-            self.toast(NOT_RESUMED);
+        if let Some(msg) = tab.paste(text, done) {
+            self.toast(msg);
         }
     }
 
@@ -2749,7 +2748,7 @@ impl App {
         let Some((mode, hint)) = picked else { return };
         state.quick = None;
         match mode {
-            QuickMode::Copy if shift => self.paste_text(&hint.text),
+            QuickMode::Copy if shift => self.paste_text(&hint.text, None),
             QuickMode::Copy => {
                 if let Some(cb) = state.clipboard.as_mut() {
                     let _ = cb.set_text(hint.text.clone());
@@ -3101,10 +3100,7 @@ impl App {
                 }
                 self.toast("Copied");
             }
-            Action::PasteText(text) => self.paste_text(&text),
-            Action::TypeText(text) => {
-                self.type_text(&text);
-            }
+            Action::PasteText(text) | Action::TypeText(text) => self.paste_text(&text, None),
             Action::QuickSelect => self.start_quick(QuickMode::Copy),
             Action::QuickOpen => self.start_quick(QuickMode::Open),
             Action::CopyMode => self.start_copy_mode(),
@@ -5742,6 +5738,22 @@ mod tests {
             wait_until(|| screen(&tabs[i].slots[0]).contains("started"));
             assert!(tabs[i + 1..].iter().all(|t| !screen(&t.slots[0]).contains("claude")));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_paste_that_drops_a_resume_says_so() {
+        let mut tab = restored_tabs(1, "printf '\\033]7;file://h/home/me\\007'").remove(0);
+        let done = || Some("Pasted the screenshot".to_string());
+        assert_eq!(tab.paste("/tmp/a.png ", done()).as_deref(), Some(NOT_RESUMED));
+        assert!(!tab.slots[0].waits_to_resume());
+        assert_eq!(tab.paste("/tmp/b.png ", done()), done());
+        assert_eq!(tab.paste("ls", None), None);
+        // Nothing gets into a read-only pane, so nothing was pasted.
+        tab.slots[0].read_only = true;
+        assert!(tab.paste("/tmp/c.png ", done()).is_some_and(|m| m.contains("read-only")));
+        wait_until(|| screen(&tab.slots[0]).contains("b.png ls"));
+        assert!(!screen(&tab.slots[0]).contains("c.png"));
     }
 
     /// What nterm types for another reason doesn't wait, nor hold up a resume.
