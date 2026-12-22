@@ -284,6 +284,8 @@ pub fn agent_view(tab: &str, session: &ClaudeSession, now: SystemTime) -> Option
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookMode {
     Event,
+    /// The hook that would wait for an answer from the side panel.
+    Answer,
     StatusLine,
 }
 
@@ -291,13 +293,19 @@ pub enum HookMode {
 /// the installer makes) or with `--claude-hook` / `--claude-statusline`.
 pub fn hook_mode() -> Option<HookMode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--claude-statusline") => Some(HookMode::StatusLine),
-        Some("--claude-hook") => Some(HookMode::Event),
-        _ if is_hook_exe() && args.iter().any(|a| a == "--statusline") => Some(HookMode::StatusLine),
-        _ if is_hook_exe() => Some(HookMode::Event),
-        _ => None,
-    }
+    hook_mode_of(&args, is_hook_exe())
+}
+
+fn hook_mode_of(args: &[String], hook_exe: bool) -> Option<HookMode> {
+    let has = |arg: &str| args.iter().any(|a| a == arg);
+    let mode = match args.first().map(String::as_str) {
+        Some("--claude-statusline") => HookMode::StatusLine,
+        Some("--claude-hook") => HookMode::Event,
+        _ if hook_exe && has("--statusline") => HookMode::StatusLine,
+        _ if hook_exe => HookMode::Event,
+        _ => return None,
+    };
+    Some(if mode == HookMode::Event && has("--answer") { HookMode::Answer } else { mode })
 }
 
 fn is_hook_exe() -> bool {
@@ -311,6 +319,10 @@ fn is_hook_exe() -> bool {
 /// a hook that errors would show up in Claude Code.
 pub fn run_hook(mode: HookMode) {
     use std::io::{Read, Write};
+    if mode == HookMode::Answer {
+        // Only the script does that so far: the dialog stays, with nobody to wait for.
+        return;
+    }
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return;
@@ -327,6 +339,7 @@ pub fn run_hook(mode: HookMode) {
     let Some(here) = here else { return };
     let out = match mode {
         HookMode::StatusLine => Some(nterm_claude::hook::statusline_output(&input, &here)),
+        HookMode::Answer => None,
         HookMode::Event => {
             if !nterm_claude::hook::enabled(|k| std::env::var(k).ok()) {
                 return;
@@ -605,6 +618,20 @@ mod tests {
         assert_eq!(mark(s.as_ref().unwrap()), Some(ClaudeMark::Working));
         assert_eq!(apply(&mut s, now, &[&stop]), DONE);
         assert_eq!(mark(s.as_ref().unwrap()), Some(ClaudeMark::Idle));
+    }
+
+    #[test]
+    fn what_the_hook_executable_is_started_for() {
+        let mode = |line: &str, hook_exe| hook_mode_of(&line.split_whitespace().map(String::from).collect::<Vec<_>>(), hook_exe);
+        for exe in [true, false] {
+            assert_eq!(mode("--claude-hook", exe), Some(HookMode::Event));
+            assert_eq!(mode("--claude-statusline", exe), Some(HookMode::StatusLine));
+            // Its answer is to leave at once, and never to open a window.
+            assert_eq!(mode("--claude-hook --answer", exe), Some(HookMode::Answer));
+        }
+        assert_eq!(mode("--answer", true), Some(HookMode::Answer));
+        assert_eq!((mode("", true), mode("--statusline", true)), (Some(HookMode::Event), Some(HookMode::StatusLine)));
+        assert_eq!((mode("", false), mode("--answer", false), mode("-p Ubuntu", false)), (None, None, None));
     }
 
     #[test]

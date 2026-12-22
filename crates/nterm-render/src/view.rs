@@ -124,6 +124,12 @@ impl Layout {
         ((self.side.w - 2.0 * (14.0 * self.scale).round()).max(0.0) / self.cell_w).floor() as usize
     }
 
+    /// How many lines fit in the side panel below its header.
+    pub fn side_rows(&self) -> usize {
+        let head = (self.cell_h * 2.2).round() + 2.0 * (6.0 * self.scale).round();
+        ((self.side.h - head).max(0.0) / self.cell_h).floor() as usize
+    }
+
     /// The status bar's right segments that show, from the right: `spare` ones go while
     /// the left side has less than [`LEFT_CELLS`] for what Claude is doing.
     fn status_right<'a>(&self, status: &'a StatusView) -> Vec<&'a Segment> {
@@ -2156,6 +2162,11 @@ mod chrome_tests {
         // Kept to half the window: 480 - 2 * 21 is 39.8 cells.
         assert_eq!(layout(960.0, 1.5, 11.0, 52).side_cols(), 39);
         assert_eq!(layout(960.0, 1.5, 11.0, 0).side_cols(), 0);
+        // As many lines as it says are laid out.
+        let l = layout(1280.0, 1.0, 7.0, 52);
+        let line = SideItem::Line { spans: Vec::new(), indent: 0, clickable: false };
+        let shown = |n| l.side_panel_items(&SidePanelView { items: vec![line.clone(); n], ..Default::default() }).iter().filter(|(_, h)| matches!(h, SideHit::Row(_))).count();
+        assert_eq!((shown(l.side_rows()), shown(l.side_rows() + 9)), (l.side_rows(), l.side_rows()));
     }
 
     #[test]

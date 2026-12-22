@@ -40,14 +40,23 @@ pub struct Config {
     pub claude: ClaudeConfig,
 }
 
-/// `[claude]`: how nterm starts Claude Code.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+/// `[claude]`: how nterm starts Claude Code, and works with it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ClaudeConfig {
     /// Arguments added to every agent started with Ctrl+Shift+N, each as it is:
     /// nterm quotes them for the profile's shell (see [`Profile::shell_kind`]), so
     /// that expands nothing in them.
     pub agent_args: Vec<String>,
+    /// Claude's questions can be answered in the side panel. When off, a click there
+    /// goes to the pane, and the hook in panes opened from then on doesn't wait.
+    pub answer_questions: bool,
+}
+
+impl Default for ClaudeConfig {
+    fn default() -> Self {
+        Self { agent_args: Vec::new(), answer_questions: true }
+    }
 }
 
 /// `[panels]`: what the side panel's tabs show.
@@ -530,6 +539,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 
 [claude]
 # agent_args = ["--model", "opus"]   # added to every agent started with Ctrl+Shift+N; none by default
+# answer_questions = true            # answer Claude's questions in the side panel; false: only in the pane
 
 [history]
 # enabled = true    # keep a searchable text log of every pane (Ctrl+Shift+F, then Tab)
@@ -574,6 +584,13 @@ mod tests {
     fn default_config_file_parses() {
         let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn questions_can_be_answered_unless_turned_off() {
+        let on = |text: &str| toml::from_str::<Config>(text).unwrap().claude.answer_questions;
+        assert!(on("") && on("[claude]\nagent_args = [\"--model\", \"opus\"]"));
+        assert!(!on("[claude]\nanswer_questions = false"));
     }
 
     #[test]

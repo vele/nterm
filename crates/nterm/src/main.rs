@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod a32;
+mod answering;
 mod app;
 mod claude;
 mod commands;

@@ -378,6 +378,22 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         )?,
         ago(60),
     );
+    // In full, as its hook has it: the first option is picked.
+    let ask = nterm_claude::answer::Ask::parse(
+        "ask".into(),
+        r#"{"session_id":"","questions":[{
+            "question":"The users table has 4 million rows. Should the migration run online or in one go?","header":"Migration","multiSelect":false,
+            "options":[{"label":"Online, in batches of 10,000","description":"Takes about an hour; the API stays up."},
+                {"label":"In one go, in the nightly window","description":"Four minutes with the table locked."}]}]}"#
+            .as_bytes(),
+        "",
+    );
+    let mut answering = None;
+    crate::answering::follow(&mut answering, Some(&b), true);
+    if let Some((a, open)) = answering.as_mut().and_then(|a| a.look().map(|open| (a, open))) {
+        a.found(open, ask);
+        a.choose(Path::new("ask"), 0, 0);
+    }
     b.model = Some("Sonnet 5.6".into());
     b.effort_level = Some("low".into());
     b.total_cost_usd = Some(0.87);
@@ -454,11 +470,11 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
     let agent = repo("web", "worktree-follow-the-system-dark-mode", Some((12, 9, 0)))
         .map(|web| nterm_git::RepoStatus { root: "/home/you/src/web/.claude/worktrees/follow-the-system-dark-mode".into(), name: "follow-the-system-dark-mode".into(), ..web });
     fn row<'a>(tab: usize, title: &str, session: &'a ClaudeSession, repo: Option<nterm_git::RepoStatus>) -> crate::sidepanel::AgentRow<'a> {
-        crate::sidepanel::AgentRow { pane: tab as u64, place: (tab, None), tab: title.into(), session, unread: false, repo }
+        crate::sidepanel::AgentRow { pane: tab as u64, place: (tab, None), tab: title.into(), session, unread: false, repo, answering: None }
     }
     let rows = vec![
         row(1, "~/src/nterm", &a, repo("nterm", "side-panel", Some((48, 5, 1)))),
-        row(2, "~/src/api", &b, repo("api", "users-table", None)),
+        crate::sidepanel::AgentRow { answering: answering.as_ref(), ..row(2, "~/src/api", &b, repo("api", "users-table", None)) },
         crate::sidepanel::AgentRow { unread: true, ..row(3, "follow-the-system-dark-mode", &d, agent) },
         row(4, "~/src/nterm", &e, repo("nterm", "side-panel", Some((48, 5, 1)))),
         row(5, "~/src/docs", &c, repo("docs", "main", None)),

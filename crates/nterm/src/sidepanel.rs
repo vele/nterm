@@ -3,10 +3,12 @@
 //! buttons for the usual git commands (Ctrl+Shift+G), and GitHub Actions runs
 //! and deployments for the repositories open in panes, and self-hosted runners.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use nterm_claude::{ClaudeSession, Status, Subagent};
+use nterm_claude::answer::Ask;
 use nterm_claude::protocol::Question;
 use nterm_config::ProfileKind;
 use nterm_git::GitHubRepo;
@@ -15,6 +17,7 @@ use nterm_git::cli::{Change, Snapshot};
 use nterm_render::palette::{Palette, mix};
 use nterm_render::{CLAUDE_COLOR, Rgba, SideHit, SideItem, cells, fit_cells, shorten};
 
+use crate::answering::{Answering, Progress};
 use crate::claude::{HookPlace, ago};
 use crate::usage::{Usage, resets};
 
@@ -92,6 +95,10 @@ pub enum Do {
     ToggleHost(String),
     /// Reinstall the Claude Code hooks in these places.
     UpdateHooks(Vec<HookPlace>),
+    /// Pick an option of the question dialog `ask` that this pane has open.
+    Choose { pane: nterm_term::PaneId, ask: PathBuf, question: usize, option: usize },
+    /// Answer that dialog with what's picked.
+    Answer { pane: nterm_term::PaneId, ask: PathBuf },
 }
 
 #[derive(Default)]
@@ -148,6 +155,8 @@ pub struct AgentRow<'a> {
     pub unread: bool,
     /// The repository Claude works in.
     pub repo: Option<nterm_git::RepoStatus>,
+    /// Its open question, if it can be answered here.
+    pub answering: Option<&'a Answering>,
 }
 
 fn s(t: impl Into<String>, c: Rgba) -> (String, Rgba, bool) {
@@ -267,8 +276,12 @@ pub fn agents(p: &Palette, usage: &Usage, sessions: &[AgentRow], outdated: &[Hoo
         } else {
             c.line(2, line, go());
         }
-        for (text, color) in question_lines(&x.questions, cols.saturating_sub(2)) {
-            c.line(2, vec![s(text, if color { fg } else { muted })], go());
+        if let Some((a, ask)) = row.answering.and_then(|a| Some((a, a.ask()?))) {
+            answer_rows(&mut c, p, a, ask, row.pane, cols);
+        } else {
+            for (text, color) in question_lines(&x.questions, cols.saturating_sub(2)) {
+                c.line(2, vec![s(text, if color { fg } else { muted })], go());
+            }
         }
 
         // Cents that add up to the total say nothing more.
@@ -382,6 +395,92 @@ fn question_lines(questions: &[Question], width: usize) -> Vec<(String, bool)> {
         out.push((more.join(" · "), false));
     }
     out
+}
+
+/// A line of a question that can be answered here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AskLine {
+    /// Which of several questions, and that it takes several options.
+    Note(String),
+    Question(String),
+    /// Of an option (question, option): its label, first the line with the mark.
+    Label(usize, usize, bool, String),
+    Description(usize, usize, String),
+}
+
+/// All the questions of a dialog with all their options, nothing cut, in lines for
+/// `width` cells. What's picked isn't in it: lines that moved with a click could put
+/// something else under the next one.
+fn ask_lines(ask: &Ask, width: usize) -> Vec<AskLine> {
+    let all = |text: &str, indent: usize| wrap(&text.replace(|c: char| c.is_control() && !c.is_whitespace(), "?"), width.saturating_sub(indent), usize::MAX);
+    let mut out = Vec::new();
+    for (i, q) in ask.questions.iter().enumerate() {
+        if ask.questions.len() > 1 {
+            out.push(AskLine::Note(format!("{} of {}", i + 1, ask.questions.len())));
+        }
+        out.extend(all(&q.question, 0).into_iter().map(AskLine::Question));
+        if q.multi_select {
+            out.push(AskLine::Note("pick any number".into()));
+        }
+        for (j, o) in q.options.iter().enumerate() {
+            out.extend(all(&o.label, 2).into_iter().enumerate().map(|(k, l)| AskLine::Label(i, j, k == 0, l)));
+            out.extend(all(o.description.as_deref().unwrap_or_default(), 2).into_iter().map(|l| AskLine::Description(i, j, l)));
+        }
+    }
+    out
+}
+
+/// Whether a question can be shown in full, with its buttons, in a panel of `rows`
+/// lines of `cols` cells. Otherwise it's for the pane.
+pub fn ask_fits(ask: &Ask, cols: usize, rows: usize) -> bool {
+    // With the gap around them.
+    const BUTTONS: usize = 3;
+    ask_lines(ask, cols.saturating_sub(2)).len() + BUTTONS <= rows
+}
+
+/// A question with its options to pick from, and Send. A click anywhere else in it
+/// goes to the pane, as does every click once the answer is on its way.
+fn answer_rows(c: &mut Content, p: &Palette, a: &Answering, ask: &Ask, pane: nterm_term::PaneId, cols: usize) {
+    let fg = p.foreground;
+    let muted = mix(p.chrome, fg, 0.5);
+    let go = Some(Do::FocusPane(pane));
+    let choosing = a.progress() == Progress::Choosing;
+    let pick = |question: usize, option: usize| {
+        if choosing { Some(Do::Choose { pane, ask: ask.id().into(), question, option }) } else { go.clone() }
+    };
+    for line in ask_lines(ask, cols.saturating_sub(2)) {
+        match line {
+            AskLine::Note(t) => c.line(2, vec![s(t, muted)], go.clone()),
+            AskLine::Question(t) => c.line(2, vec![s(t, fg)], go.clone()),
+            AskLine::Label(q, o, first, t) => {
+                let on = a.is_chosen(q, o);
+                let mark = match (first, ask.questions[q].multi_select, on) {
+                    (false, ..) => "  ",
+                    (_, false, false) => "○ ",
+                    (_, false, true) => "● ",
+                    (_, true, false) => "☐ ",
+                    (_, true, true) => "☑ ",
+                };
+                let color = if on { p.accent } else { fg };
+                c.line(2, vec![s(mark, if on { p.accent } else { muted }), (t, color, on)], pick(q, o));
+            }
+            AskLine::Description(q, o, t) => c.line(4, vec![s(t, muted)], pick(q, o)),
+        }
+    }
+    if a.progress() != Progress::NotTaken {
+        c.push(SideItem::Gap, None);
+    }
+    let send = match a.progress() {
+        Progress::Choosing => ("Send", a.ready().then(|| Do::Answer { pane, ask: ask.id().into() })),
+        Progress::Sent => ("Sent", None),
+        Progress::NotTaken => {
+            c.line(2, vec![s("Claude didn't take that: answer it in the pane", p.colors[3])], go.clone());
+            c.push(SideItem::Gap, None);
+            c.buttons(vec![("Go to the pane", go)]);
+            return;
+        }
+    };
+    c.buttons(vec![send, ("Other: in the pane", go)]);
 }
 
 /// A session's repository: its name, the branch, the pull request and its checks in
@@ -1453,7 +1552,7 @@ mod tests {
 
     /// A session in the only pane of tab 1.
     fn row(session: &ClaudeSession) -> AgentRow<'_> {
-        AgentRow { pane: 1, place: (1, None), tab: "tab".into(), session, unread: false, repo: None }
+        AgentRow { pane: 1, place: (1, None), tab: "tab".into(), session, unread: false, repo: None, answering: None }
     }
 
     /// The rows as text; sections and the like are empty.
@@ -1551,6 +1650,94 @@ mod tests {
         let mut x = x;
         x.apply(&nterm_claude::protocol::parse_json(r#"{"hook_event_name":"PostToolUse","tool_name":"AskUserQuestion","tool_use_id":"q"}"#).unwrap(), NOW);
         assert!(!show(&[row(&x)], NOW).0.iter().any(|t| t.contains("Postgres")));
+    }
+
+    /// Two questions, the first long and for one option, the second for any number.
+    fn two_questions() -> (ClaudeSession, Option<Answering>, Ask) {
+        let file = r#"{"session_id":"s","questions":[
+            {"question":"Which of the two databases should the new service write to while the old one is still being read?","header":"Db","multiSelect":false,
+             "options":[{"label":"Postgres","description":"One place, but the old service has to learn to read from it before anything else can go on."},{"label":"Both","description":null}]},
+            {"question":"What else?","header":null,"multiSelect":true,"options":[{"label":"Index","description":"Faster"},{"label":"Log\u001b[2K","description":"More to see"}]}]}"#;
+        let ask = Ask::parse("s.1.ask".into(), file.as_bytes(), "s").unwrap();
+        let asks = ASKS.replace("{\"hook_event_name\"", "{\"session_id\":\"s\",\"hook_event_name\"").replace("And later?", "What else?");
+        let x = session(&[&asks], NOW);
+        let mut a = None;
+        crate::answering::follow(&mut a, Some(&x), true);
+        let open = a.as_mut().unwrap().look().unwrap();
+        a.as_mut().unwrap().found(open, Some(ask.clone()));
+        (x, a, ask)
+    }
+
+    #[test]
+    fn a_question_is_answered_with_a_pick_and_then_send() {
+        let (x, mut a, ask) = two_questions();
+        fn view(x: &ClaudeSession, a: &Option<Answering>) -> (Vec<String>, Content) {
+            let shown = show(&[AgentRow { answering: a.as_ref(), ..row(x) }], NOW);
+            let at = shown.0.iter().position(|t| t == "  Question · 0s").unwrap();
+            assert!(shown.0[at + 1].starts_with("  1 of 2"));
+            shown
+        }
+        let button = |(text, c): &(Vec<String>, Content), j: usize| c.action(SideHit::Button(text.iter().position(|t| t.starts_with('[')).unwrap(), j));
+        let before = view(&x, &a);
+        let at = before.0.iter().position(|t| t == "  1 of 2").unwrap();
+        assert_eq!(
+            before.0[at..at + 16],
+            [
+                "  1 of 2",
+                "  Which of the two databases should the new service",
+                "  write to while the old one is still being read?",
+                "  ○ Postgres",
+                "    One place, but the old service has to learn to",
+                "    read from it before anything else can go on.",
+                "  ○ Both",
+                "  2 of 2",
+                "  What else?",
+                "  pick any number",
+                "  ☐ Index",
+                "    Faster",
+                "  ☐ Log?[2K",
+                "    More to see",
+                "",
+                "[Send][Other: in the pane]",
+            ]
+        );
+        // Around the options a click goes to the pane, and there's nothing to send yet.
+        let pane = Some(Do::FocusPane(1));
+        for line in ["  1 of 2", "  Which of", "  write to", "  What else?"] {
+            assert_eq!(click(line, &before), pane, "{line}");
+        }
+        assert_eq!((button(&before, 0), button(&before, 1)), (None, pane.clone()));
+        // An option and its description pick it.
+        for (line, question, option) in [("  ○ Both", 0, 1), ("    read from it", 0, 0), ("  ☐ Log", 1, 1), ("    Faster", 1, 0)] {
+            let Some(Do::Choose { pane: 1, ask: id, question: q, option: o }) = click(line, &before) else { panic!("{line}") };
+            assert_eq!((id.as_path(), q, o), (ask.id(), question, option));
+            a.as_mut().unwrap().choose(&id, q, o);
+        }
+        let picked = view(&x, &a);
+        assert_eq!(picked.0[at + 3..at + 14].iter().filter(|t| t.contains(['●', '☑'])).collect::<Vec<_>>(), ["  ● Postgres", "  ☑ Index", "  ☑ Log?[2K"]);
+        // Nothing moved: a double click hits what the first one did.
+        assert_eq!(picked.0.len(), before.0.len());
+        assert_eq!(button(&picked, 0), Some(Do::Answer { pane: 1, ask: ask.id().into() }));
+
+        // Sent: no second time, and every click goes to the pane.
+        let a_ = a.as_mut().unwrap();
+        assert!(a_.send(ask.id()).is_some());
+        let sent = view(&x, &a);
+        assert_eq!((sent.0.len(), button(&sent, 0), click("  ○ Both", &sent)), (before.0.len(), None, pane.clone()));
+        assert!(sent.0.contains(&"[Sent][Other: in the pane]".to_string()));
+        a.as_mut().unwrap().not_taken(ask.id());
+        let over = view(&x, &a);
+        assert_eq!((click("  Claude didn't take that: answer it in the pane", &over), button(&over, 0)), (pane.clone(), pane));
+        // Without its file it's as before.
+        assert!(!show(&[row(&x)], NOW).0.iter().any(|t| t.starts_with('[') || t.contains('○')));
+    }
+
+    #[test]
+    fn a_question_too_long_to_show_in_full_is_for_the_pane() {
+        let ask = two_questions().2;
+        let lines = ask_lines(&ask, 50).len();
+        assert!(ask_fits(&ask, 52, lines + 3) && !ask_fits(&ask, 52, lines + 2));
+        assert!(!ask_fits(&ask, 20, lines + 3), "a narrow panel takes more lines");
     }
 
     #[test]

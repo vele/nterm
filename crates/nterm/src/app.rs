@@ -131,6 +131,11 @@ pub enum UserEvent {
     Hotkey,
     /// A notification about this pane was clicked.
     FocusPane(PaneId),
+    /// The dialog that this pane's Claude session has open, if it can be answered from
+    /// here, looked for as [`crate::answering::Answering::look`] said.
+    Asked(PaneId, u64, Option<nterm_claude::answer::Ask>),
+    /// The answer to this dialog should have been taken by now.
+    AnswerOver(PaneId, std::path::PathBuf),
 }
 
 /// Lets the Win32 message hook (set before the event loop exists) reach the app.
@@ -144,6 +149,8 @@ struct Slot {
     git_cwd: Option<String>,
     /// Claude Code running in this pane, from its hook events.
     claude: Option<nterm_claude::ClaudeSession>,
+    /// The question it has open, for the side panel.
+    answering: Option<crate::answering::Answering>,
     /// When that session finished a turn you haven't seen yet.
     unread: Option<SystemTime>,
     /// A command to type once the shell is up (resuming Claude after a restore).
@@ -173,7 +180,7 @@ type PromptMark = (f32, Option<i32>);
 
 impl Slot {
     fn new(pane: Pane) -> Self {
-        Self { pane, exit_code: None, git_cwd: None, claude: None, unread: None, pending: None, resuming: None, provisional: false, start_cwd: None, seen_exit: 0, prompt_marks: None, read_only: false, viewer: false }
+        Self { pane, exit_code: None, git_cwd: None, claude: None, answering: None, unread: None, pending: None, resuming: None, provisional: false, start_cwd: None, seen_exit: 0, prompt_marks: None, read_only: false, viewer: false }
     }
 
     /// Pick up a saved pane where it was: remember its directory, and queue resuming
@@ -975,7 +982,8 @@ impl App {
         let sink = Arc::new(move |id, ev| {
             let _ = proxy.send_event(UserEvent::Term(id, ev));
         });
-        match Pane::spawn(id, profile, Self::grid_size(state), self.config.scrollback, self.config.history.enabled, sink) {
+        let profile = crate::answering::profile_for(profile, self.config.claude.answer_questions);
+        match Pane::spawn(id, &profile, Self::grid_size(state), self.config.scrollback, self.config.history.enabled, sink) {
             Ok(pane) => Some(Slot::new(pane)),
             Err(e) => {
                 log::error!("could not start {}: {e:#}", profile.name);
@@ -2246,6 +2254,8 @@ impl App {
         let palette = state.renderer.palette();
         Some(match side.tab {
             SideTab::Agents => {
+                let layout = state.renderer.layout();
+                let (cols, lines) = (layout.side_cols(), layout.side_rows());
                 let rows: Vec<crate::sidepanel::AgentRow> = agent_slots(&state.tabs)
                     .into_iter()
                     .filter_map(|(i, si)| {
@@ -2257,6 +2267,7 @@ impl App {
                             session: slot.claude.as_ref()?,
                             unread: slot.unread.is_some(),
                             repo: self.git.get(slot.pane.id),
+                            answering: slot.answering.as_ref().filter(|a| a.ask().is_some_and(|ask| crate::sidepanel::ask_fits(ask, cols, lines))),
                         })
                     })
                     .collect();
@@ -2268,7 +2279,7 @@ impl App {
                         }
                     }
                 }
-                crate::sidepanel::agents(palette, &self.plan_usage(state), &rows, &outdated, state.renderer.layout().side_cols(), SystemTime::now())
+                crate::sidepanel::agents(palette, &self.plan_usage(state), &rows, &outdated, cols, SystemTime::now())
             }
             SideTab::Ci => {
                 let here = state.tabs.get(state.active).and_then(|t| self.git.get(t.pane().id));
@@ -2343,6 +2354,17 @@ impl App {
     fn side_do(&mut self, event_loop: &ActiveEventLoop, action: SideDo) {
         match action {
             SideDo::FocusPane(id) => self.focus_pane(id),
+            SideDo::Choose { pane, ask, question, option } => self.with_answering(pane, |a| a.choose(&ask, question, option)),
+            SideDo::Answer { pane, ask } => {
+                let proxy = self.proxy.clone();
+                self.with_answering(pane, |a| {
+                    if let Some((ask, chosen)) = a.send(&ask) {
+                        crate::answering::send(ask, chosen, move |ask| {
+                            let _ = proxy.send_event(UserEvent::AnswerOver(pane, ask.into()));
+                        });
+                    }
+                });
+            }
             SideDo::UpdateHooks(places) => {
                 let (proxy, updated) = (self.proxy.clone(), self.hooks_updated.clone());
                 // What sessions sent until now says nothing about the new hooks.
@@ -4444,6 +4466,34 @@ impl App {
         }
     }
 
+    /// Keep up with the questions that sessions have open, and look for those that the
+    /// Agents tab could answer.
+    fn sync_answers(&mut self) {
+        let on = self.config.claude.answer_questions;
+        let Some(state) = self.state.as_mut() else { return };
+        let shows = state.side.as_ref().is_some_and(|s| s.tab == SideTab::Agents);
+        for slot in state.tabs.iter_mut().flat_map(|t| t.slots.iter_mut()) {
+            crate::answering::follow(&mut slot.answering, slot.claude.as_ref(), on);
+            let (Some(session), Some(answering)) = (&slot.claude, slot.answering.as_mut().filter(|_| shows)) else { continue };
+            if let Some(open) = answering.look() {
+                let (proxy, pane) = (self.proxy.clone(), slot.pane.id);
+                crate::answering::look(session, move |ask| {
+                    let _ = proxy.send_event(UserEvent::Asked(pane, open, ask));
+                });
+            }
+        }
+    }
+
+    /// Change what the side panel knows about a pane's open question.
+    fn with_answering(&mut self, pane: PaneId, change: impl FnOnce(&mut crate::answering::Answering)) {
+        let Some(state) = self.state.as_mut() else { return };
+        if let Some(a) = state.tabs.iter_mut().flat_map(|t| t.slots.iter_mut()).find(|s| s.pane.id == pane).and_then(|s| s.answering.as_mut()) {
+            change(a);
+            state.pace.ask(Cause::Panels);
+            state.window.request_redraw();
+        }
+    }
+
     /// Point the git watcher at each pane's current directory.
     fn sync_git(&mut self) {
         let default = self.default_distro();
@@ -4460,6 +4510,7 @@ impl App {
     fn render(&mut self) {
         self.sync_git();
         self.sync_claude();
+        self.sync_answers();
         // Nothing to draw while minimized: building a frame Windows won't show
         // cost as much as showing it. Restoring the window resizes and redraws it.
         let minimized = self.state.as_ref().is_some_and(|s| s.window.is_minimized() == Some(true));
@@ -5231,6 +5282,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Toast(msg) => self.toast(msg),
             UserEvent::Hotkey => self.toggle_window(),
             UserEvent::FocusPane(id) => self.focus_pane(id),
+            UserEvent::Asked(pane, open, ask) => self.with_answering(pane, |a| a.found(open, ask)),
+            UserEvent::AnswerOver(pane, ask) => self.with_answering(pane, |a| a.not_taken(&ask)),
             UserEvent::HistoryResults(generation, hits) => {
                 if let Some(state) = self.state.as_mut() {
                     if let Some(search) = state.search.as_mut() {
