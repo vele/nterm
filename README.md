@@ -30,7 +30,7 @@ so you can search back through days of output.
   closes one, Alt+arrows move between them, and dividers drag. Run Claude in one pane and
   your tests in another.
 - **Shows what you pressed.** Key combinations such as Ctrl+Shift+S or Shift+Insert appear in
-  the status bar for two seconds; plain typing never does.
+  the status bar for four seconds; plain typing never does.
 - **Command palette.** Ctrl+Shift+P: every action, profile and open tab, fuzzy-matched.
 - **Themes, and a theme builder.** Ten built in, from nterm's own and Hyper's to Catppuccin, Dracula,
   Gruvbox, Nord and Solarized Light. Ctrl+Shift+, opens the theme builder: step through

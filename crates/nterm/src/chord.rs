@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 /// How long a combination stays after the last press.
-const SHOWN: Duration = Duration::from_secs(2);
+const SHOWN: Duration = Duration::from_secs(4);
 
 /// The name of the combination of `key` with `mods`, or None for what is just typing: a
 /// key by itself, or one with Shift that types something. So what you type, a password
@@ -162,9 +162,9 @@ mod tests {
         assert_eq!(press("Shift+Insert", false, 1500).as_deref(), Some("Shift+Insert ×2"));
         assert_eq!(press("Shift+Insert", true, 1600).as_deref(), Some("Shift+Insert ×2"), "held");
         assert_eq!(press("Ctrl+C", false, 1700).as_deref(), Some("Ctrl+C"));
-        assert_eq!(press("Ctrl+C", false, 5000).as_deref(), Some("Ctrl+C"), "the first is long gone");
+        assert_eq!(press("Ctrl+C", false, 6000).as_deref(), Some("Ctrl+C"), "the first is long gone");
         let p = last.unwrap();
-        assert_eq!(p.left(at(6500)), Some(Duration::from_millis(500)));
-        assert_eq!((p.left(at(7000)), p.label(at(7000))), (None, None));
+        assert_eq!(p.left(at(9500)), Some(Duration::from_millis(500)));
+        assert_eq!((p.left(at(10_000)), p.label(at(10_000))), (None, None));
     }
 }

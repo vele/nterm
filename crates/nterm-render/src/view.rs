@@ -1383,8 +1383,9 @@ fn paint_status(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, 
         let w = text_width(cache, keys) + 2.0 * pad;
         x -= w;
         let h = (layout.cell_h + 4.0 * s).round().min(r.h);
-        rrect(&mut layers.chrome_bg, Rect { x, y: (r.y + (r.h - h) / 2.0).round(), w, h }, mix(chrome, fg, 0.16), (4.0 * s).round());
-        text(&mut layers.chrome_fg, cache, x + pad, ty, keys, fg, false, f32::MAX);
+        rrect(&mut layers.chrome_bg, Rect { x, y: (r.y + (r.h - h) / 2.0).round(), w, h }, palette.accent, (4.0 * s).round());
+        // It comes and goes at the edge of your view, so it has to stand out.
+        text(&mut layers.chrome_fg, cache, x + pad, ty, keys, chrome, true, f32::MAX);
         x -= gap;
     }
     let right_edge = x;
