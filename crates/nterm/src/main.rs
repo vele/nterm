@@ -4,6 +4,7 @@
 mod a32;
 mod answering;
 mod app;
+mod chord;
 mod claude;
 mod commands;
 mod demo;

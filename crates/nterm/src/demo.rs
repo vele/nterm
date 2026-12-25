@@ -91,6 +91,7 @@ fn status(palette_green: Rgba, muted: Rgba) -> StatusView {
             Segment::Badge { text: "1 needs you".into(), color: rgb(0xe0af68) },
         ],
         spare: Vec::new(),
+        keys: None,
     }
 }
 
@@ -215,6 +216,7 @@ fn render_tools(dir: &Path, r: &mut Renderer) -> Result<()> {
         progress: None,
         right: vec![Segment::Badge { text: "⎇ api main".into(), color: muted }, Segment::Text { text: format!("{}×{}", l.cols, l.lines), warn: false }],
         spare: Vec::new(),
+        keys: None,
     };
     let frame = |term, pane: PaneView<'_, VoidListener>, status| Ui {
         tabs: vec![
@@ -795,6 +797,7 @@ fn render_themes(dir: &Path) -> Result<()> {
                     Segment::Badge { text: "#42 ✓".into(), color: p.colors[2] },
                 ],
                 spare: Vec::new(),
+        keys: None,
             },
             menu: None,
             search: None,
@@ -980,6 +983,8 @@ pub fn run(dir: &Path) -> Result<()> {
         let marks = |i: usize| if i == 2 { vec![(0, 0)] } else { Vec::new() };
         scene.panes = terms.iter().enumerate().map(|(i, (t, grid, lines, focused))| PaneView { term: t, grid: *grid, lines: *lines, focused: *focused, marks: marks(i), hints: Vec::new(), copy_cursor: None, header: None, scrollbar: None, broadcast: false, flash: 0.0, masked: Vec::new() }).collect();
         scene.dividers = dividers.iter().map(|d| d.rect).collect();
+        // Just split.
+        scene.status.keys = Some("Ctrl+Shift+E".into());
         save(dir, "panes.png", &r.render_to_rgba(&scene)?)?;
     }
 

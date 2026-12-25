@@ -83,9 +83,12 @@ pub fn animation_interval(focused: bool, m: Moving) -> Duration {
         33
     } else if m.sweeping && focused {
         40
-    } else if m.sweeping || m.working {
+    } else if m.sweeping || (m.working && focused) {
         // Slow enough a change to look the same at 10 frames a second.
         100
+    } else if m.working {
+        // You're in another window, and Claude can be at work all day: enough to see it is.
+        250
     } else if m.ages {
         1000
     } else {
@@ -330,8 +333,8 @@ mod tests {
         for focused in [true, false] {
             assert_eq!(animation_interval(focused, Moving { smooth: true, ..WORKING }), ms(16));
             assert_eq!(animation_interval(focused, Moving { caret: true, ..WORKING }), ms(33));
-            // The pulse is slow; it doesn't need more, in the window or out of it.
-            assert_eq!(animation_interval(focused, WORKING), ms(100));
+            // The pulse is slow; it doesn't need more, and less while you're elsewhere.
+            assert_eq!(animation_interval(focused, WORKING), ms(if focused { 100 } else { 250 }));
             assert_eq!(animation_interval(focused, Moving { ages: true, ..still }), ms(1000));
             assert_eq!(animation_interval(focused, still), ms(5000));
         }

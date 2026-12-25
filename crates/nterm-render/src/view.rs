@@ -136,7 +136,8 @@ impl Layout {
         let s = self.scale;
         let gap = (18.0 * s).round();
         // The margins, the dot and the gap between the sides.
-        let edges = 2.0 * (12.0 * s).round() + (7.0 * s).round() + (8.0 * s).round() + gap;
+        let keys = status.keys.as_ref().map_or(0.0, |k| (cells(k) as f32 + 2.0 * KEYS_PAD) * self.cell_w + gap);
+        let edges = 2.0 * (12.0 * s).round() + (7.0 * s).round() + (8.0 * s).round() + gap + keys;
         let width = |i: &usize| status.right[*i].width(self) + gap;
         let mut shown: Vec<usize> = (0..status.right.len()).collect();
         for spare in &status.spare {
@@ -448,6 +449,8 @@ pub enum Segment {
 
 /// How many cells the left side of the status bar gets, if need be, when it has a badge.
 const LEFT_CELLS: f32 = 40.0;
+/// Cells on either side of the text on the key combination's cap.
+const KEYS_PAD: f32 = 0.75;
 
 impl Segment {
     /// How wide it is in the status bar.
@@ -471,6 +474,8 @@ pub struct StatusView {
     /// Indexes into `right` of what may go when there's no room for the badge, the
     /// least useful first.
     pub spare: Vec<usize>,
+    /// The key combination just pressed, left of `right`.
+    pub keys: Option<String>,
 }
 
 /// One Claude Code session in the agents panel.
@@ -1373,6 +1378,15 @@ fn paint_status(layers: &mut Layers, cache: &mut GlyphCache, palette: &Palette, 
         }
         x -= gap;
     }
+    if let Some(keys) = &status.keys {
+        let pad = KEYS_PAD * layout.cell_w;
+        let w = text_width(cache, keys) + 2.0 * pad;
+        x -= w;
+        let h = (layout.cell_h + 4.0 * s).round().min(r.h);
+        rrect(&mut layers.chrome_bg, Rect { x, y: (r.y + (r.h - h) / 2.0).round(), w, h }, mix(chrome, fg, 0.16), (4.0 * s).round());
+        text(&mut layers.chrome_fg, cache, x + pad, ty, keys, fg, false, f32::MAX);
+        x -= gap;
+    }
     let right_edge = x;
 
     let mut lx = (12.0 * s).round();
@@ -2273,6 +2287,10 @@ mod chrome_tests {
         assert_eq!(shown(&status, 900.0), ["⎇ payments feature/retry", "#1234 ✗ 1 failing", "2 need you · 1 done", "◐ nterm"]);
         // What isn't spare stays however small it is.
         assert_eq!(shown(&status, 400.0), ["#1234 ✗ 1 failing", "2 need you · 1 done", "◐ nterm"]);
+        // A key combination takes its room for as long as it shows.
+        status.keys = Some("Ctrl+Shift+S".into());
+        assert_eq!(shown(&status, 1280.0), ["⎇ payments feature/retry", "#1234 ✗ 1 failing", "CPU", "week 41%", "2 need you · 1 done", "◐ nterm"]);
+        status.keys = None;
         // Without a badge on the left, nothing goes.
         status.badge = None;
         assert_eq!(shown(&status, 700.0).len(), 10);

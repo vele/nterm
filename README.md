@@ -29,6 +29,8 @@ so you can search back through days of output.
   starting the same shell in the same directory; Ctrl+Shift+S swaps panes, Ctrl+Shift+W
   closes one, Alt+arrows move between them, and dividers drag. Run Claude in one pane and
   your tests in another.
+- **Shows what you pressed.** Key combinations such as Ctrl+Shift+S or Shift+Insert appear in
+  the status bar for two seconds; plain typing never does.
 - **Command palette.** Ctrl+Shift+P: every action, profile and open tab, fuzzy-matched.
 - **Themes, and a theme builder.** Ten built in, from nterm's own and Hyper's to Catppuccin, Dracula,
   Gruvbox, Nord and Solarized Light. Ctrl+Shift+, opens the theme builder: step through
@@ -418,7 +420,8 @@ does it (your own prompt, oh-my-posh included, still shows).
 `%APPDATA%\nterm\config.toml`, created on first run with every option commented out.
 Changes apply as soon as you save. You can set fonts (Consolas at 9 pt by default, as
 in Hyper; JetBrains Mono is bundled as the fallback; Ctrl+= / Ctrl+- zoom), the
-theme, padding, the status bar, history retention, arguments for new Claude agents
+theme, padding, the status bar (`keys = false` under `[status_bar]` stops it showing the
+key combination you just pressed), history retention, arguments for new Claude agents
 (`agent_args` under `[claude]`), answering Claude's questions in the side panel
 (`answer_questions`, there too), the cursor (`blink`, `smooth`), the
 startup animation (`window.intro = false` turns it off), and extra `[[profiles]]`.
@@ -429,7 +432,7 @@ Themes you save in the theme builder go to `themes/<name>.toml` next to `config.
 
 nterm draws when something changes: output arriving in pieces shares a frame (up to about
 60 a second, or 10 while you're in another window and not scrolling this one), the ✳ pulses
-at 10, and minimized it draws nothing. Once an hour it logs how many frames it drew, what
+at 10 (4 in another window), and minimized it draws nothing. Once an hour it logs how many frames it drew, what
 for, and how long drawing took, to its log (below).
 
 ### Memory use
@@ -443,7 +446,8 @@ second after the last change nterm starts to give that back, pane by pane over t
 seconds, or once the full-screen program in the pane ends. (On Linux the C library may keep
 it for nterm's next use rather than return it to the system.)
 
-The hourly line in the log says where memory goes: nterm's private bytes, the lines of history
+The hourly line in the log says where memory goes: nterm's private bytes, how much of that is
+its own data (on Windows: the heap; graphics memory is most of the rest), the lines of history
 and columns of each pane (`10000x214`; `?` while a full-screen program hides the history), and
 how many of GitHub's answers it keeps to ask again for free. Those are forgotten after two
 hours without use.

@@ -7,6 +7,7 @@ mod tee;
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener, Notify, OnResize, WindowSize};
@@ -32,10 +33,18 @@ pub type EventSink = Arc<dyn Fn(PaneId, Event) + Send + Sync>;
 pub struct Listener {
     id: PaneId,
     sink: EventSink,
+    /// A wake-up is on its way that nobody has seen yet.
+    woken: Arc<AtomicBool>,
 }
 
 impl EventListener for Listener {
+    /// One wake-up stands for all the output until [`Pane::woke`]. Windows holds 10,000
+    /// messages for the window and drops the rest, which a busy program could get to
+    /// while the window waits for the display.
     fn send_event(&self, event: Event) {
+        if matches!(event, Event::Wakeup) && self.woken.swap(true, Ordering::AcqRel) {
+            return;
+        }
         (self.sink)(self.id, event);
     }
 }
@@ -82,6 +91,7 @@ pub struct Pane {
     /// The shell's process id, for the resource monitor.
     pub pid: Option<u32>,
     pub exited: bool,
+    woken: Arc<AtomicBool>,
     notifier: Notifier,
     size: GridSize,
     /// The last change of width, until the rows were copied after it (see [`rows`]).
@@ -134,7 +144,8 @@ impl Pane {
         #[cfg(not(windows))]
         let pid = Some(pty.child().id());
 
-        let listener = Listener { id, sink };
+        let woken = Arc::new(AtomicBool::new(false));
+        let listener = Listener { id, sink, woken: woken.clone() };
         let signals = Arc::new(Mutex::new(Signals::default()));
         let history = history.then(|| history::HistoryWriter::create(id, &profile.name));
         let pty = tee::TeePty::new(pty, signals.clone(), history);
@@ -154,10 +165,17 @@ impl Pane {
             signals,
             pid,
             exited: false,
+            woken,
             notifier,
             size,
             widened: None,
         })
+    }
+
+    /// Call on [`Event::Wakeup`], before looking at what's new: output from here on
+    /// sends another.
+    pub fn woke(&self) {
+        self.woken.store(false, Ordering::Release);
     }
 
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -281,6 +299,50 @@ mod tests {
         assert_eq!(uri(1, 0).as_deref(), Some("nterm:prompt/2"));
         let signals = pane.signals.lock();
         assert_eq!((signals.prompts, signals.exit_code(1)), (2, Some(3)));
+    }
+
+    #[test]
+    fn one_wake_up_until_it_is_seen() {
+        use super::*;
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (seen, woken) = (got.clone(), Arc::new(AtomicBool::new(false)));
+        let l = Listener { id: 7, sink: Arc::new(move |id, e| seen.lock().push((id, format!("{e:?}")))), woken: woken.clone() };
+        for _ in 0..3 {
+            l.clone().send_event(Event::Wakeup);
+        }
+        // Everything else gets through, each time.
+        l.send_event(Event::Bell);
+        l.send_event(Event::Bell);
+        assert_eq!(std::mem::take(&mut *got.lock()), [(7, "Wakeup".into()), (7, "Bell".into()), (7, "Bell".into())]);
+        woken.store(false, Ordering::Release);
+        l.send_event(Event::Wakeup);
+        assert_eq!(got.lock().len(), 1);
+    }
+
+    /// Output after a wake-up was seen sends the next one.
+    #[cfg(unix)]
+    #[test]
+    fn later_output_wakes_again() {
+        use super::*;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let profile = Profile { name: "sh".into(), command: "/bin/sh".into(), args: vec!["-c".into(), "while read x; do echo $x; done".into()], ..Default::default() };
+        let sink: EventSink = Arc::new(move |_, e| if matches!(e, Event::Wakeup) { let _ = tx.lock().send(()); });
+        let pane = Pane::spawn(1, &profile, size(40), 100, false, sink).unwrap();
+        for i in 0..5 {
+            let want = format!("line{i}");
+            pane.write(format!("{want}\n").into_bytes());
+            loop {
+                rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a wake-up for each line");
+                pane.woke();
+                let term = pane.term.lock();
+                let text: String = term.grid().display_iter().map(|c| c.c).collect();
+                // Echoed by the terminal and then printed.
+                if text.matches(&want).count() == 2 {
+                    break;
+                }
+            }
+        }
     }
 
     /// A pane whose shell ran `script` and is still there.

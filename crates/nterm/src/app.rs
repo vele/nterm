@@ -815,6 +815,8 @@ struct WindowState {
     closed_by: Option<PhysicalKey>,
     /// The last bell, for the visual flash.
     bell: Option<(PaneId, Instant)>,
+    /// The last key combination, for the status bar.
+    pressed: Option<crate::chord::Pressed>,
     theme_builder: Option<ThemeBuilder>,
     /// The docked side panel, when open.
     side: Option<SidePanel>,
@@ -1651,6 +1653,7 @@ impl App {
         let slot = &mut tab.slots[si];
         match event {
             TermEvent::Wakeup => {
+                slot.pane.woke();
                 let first = !is_active && !tab.activity;
                 if first {
                     tab.activity = true;
@@ -3195,6 +3198,15 @@ impl App {
         }
     }
 
+    /// Show a key combination in the status bar for a moment.
+    fn note_keys(&mut self, event: &KeyEvent) {
+        let Some(state) = self.state.as_mut().filter(|_| event.state == ElementState::Pressed && self.config.status_bar.keys) else { return };
+        if let Some(name) = crate::chord::name(&event.logical_key, input::physical_char(event.physical_key), event.text.as_deref(), state.modifiers) {
+            crate::chord::Pressed::note(&mut state.pressed, name, event.repeat, Instant::now());
+            state.window.request_redraw();
+        }
+    }
+
     /// On macOS, Cmd+key and Cmd+Shift+key do what Ctrl+Shift+key does (Cmd+Shift+P
     /// opens the palette, Cmd+C/V copy and paste, Cmd+T/W/D tabs and splits), plus
     /// the Mac's own Cmd+1–9, Cmd+=/−/0, Cmd+K and Cmd+Shift+[ / ]. A Cmd key nterm
@@ -4435,6 +4447,7 @@ impl App {
                 week_at = Some(status.right.len());
                 status.right.push(Segment::Badge { text: format!("week {:.0}%", week.percent), color });
             }
+        status.keys = state.pressed.as_ref().filter(|_| self.config.status_bar.keys).and_then(|p| p.label(Instant::now()));
         // The least useful first. The pull request and what wants you stay.
         status.spare = [wsl_vm, processes, size_at, meters.map(|cpu| cpu + 1), meters, week_at, branch].into_iter().flatten().collect();
         // Rightmost, so clicks there are easy to find (see `right_badge_at`).
@@ -4647,6 +4660,26 @@ impl App {
 
         // A token being typed shows as dots.
         let palette_items = state.commands.as_ref().map(|p| (if p.prompt == Some(Prompt::VaultToken) { "•".repeat(p.query.chars().count()) } else { p.query.clone() }, p.selected, p.prompt));
+        // Wait for the display before locking the terminals, not after.
+        let frame = match state.renderer.next_frame() {
+            Ok(Some(frame)) => {
+                state.skipped_frames = 0;
+                frame
+            }
+            skipped => {
+                if let Err(e) = skipped {
+                    log::error!("render: {e:#}");
+                }
+                // This would leave stale (or black) pixels: try again soon, backing off to
+                // once a second while Windows keeps refusing (e.g. a locked screen).
+                let retry = Duration::from_millis(100 << state.skipped_frames.min(3)).min(Duration::from_secs(1));
+                state.skipped_frames = state.skipped_frames.saturating_add(1);
+                let now = Instant::now();
+                state.pace.schedule(now + retry, Cause::Other);
+                state.frames.add(cause, now - started);
+                return;
+            }
+        };
         // Lock every visible pane once; the focused one also drives the cursor and search.
         let layout = state.renderer.layout();
         let (geoms, dividers) = state.tabs.get(state.active).map(|t| tab_geometry(&layout, t)).unwrap_or_default();
@@ -4778,15 +4811,10 @@ impl App {
             }),
             time,
         };
-        let presented = match state.renderer.render(&ui) {
-            Ok(p) => p,
-            Err(e) => {
-                log::error!("render: {e:#}");
-                false
-            }
-        };
+        let drawn = state.renderer.draw_frame(&ui, &frame);
         drop(ui);
         drop(guards);
+        state.renderer.present(frame, drawn);
 
         // Animations redraw on a timer rather than every vsync, each as often as it needs.
         let flashing = state.bell.is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(220));
@@ -4802,17 +4830,14 @@ impl App {
         };
         let now = Instant::now();
         state.pace.schedule(now + animation_interval(state.focused, moving), Cause::Animation);
-        // A skipped frame would leave stale (or black) pixels: try again soon, backing
-        // off to once a second while Windows keeps refusing (e.g. a locked screen).
-        if presented {
-            state.skipped_frames = 0;
-            if let Some(side) = state.side.as_mut() {
-                side.shown.note(controls, now);
-            }
+        if let Some(side) = state.side.as_mut() {
+            side.shown.note(controls, now);
+        }
+        // Take the key combination away again.
+        if let Some(left) = state.pressed.as_ref().and_then(|p| p.left(now)) {
+            state.pace.schedule(now + left, Cause::Input);
         } else {
-            let retry = Duration::from_millis(100 << state.skipped_frames.min(3)).min(Duration::from_secs(1));
-            state.skipped_frames = state.skipped_frames.saturating_add(1);
-            state.pace.schedule(now + retry, Cause::Other);
+            state.pressed = None;
         }
         // Come back when the link preview is due.
         if let Some(wait) = tip_wait.filter(|w| !w.is_zero()) {
@@ -5207,6 +5232,9 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(session) = &restore {
             self.shape = session.shape((self.shape.width, self.shape.height));
         }
+        // Every move of the mouse as the device sends it, up to 8,000 a second. nterm goes
+        // by the window's own events.
+        event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
         let attrs = Window::default_attributes()
             .with_title("nterm")
             .with_inner_size(LogicalSize::new(self.shape.width, self.shape.height))
@@ -5283,6 +5311,7 @@ impl ApplicationHandler<UserEvent> for App {
             closed: Vec::new(),
             closed_by: None,
             bell: None,
+            pressed: None,
             theme_builder: None,
             side: None,
             theme_discard_warned: false,
@@ -5318,7 +5347,7 @@ impl ApplicationHandler<UserEvent> for App {
                     state.pace.tick();
                     if let Some(line) = state.frames.report(Instant::now()) {
                         let panes: Vec<_> = state.tabs.iter().flat_map(|t| &t.slots).map(|s| s.pane.history_size()).collect();
-                        log::info!("{line}; {}", crate::logs::memory(nterm_sysmon::private_memory(), &panes, nterm_git::cached_answers()));
+                        log::info!("{line}; {}", crate::logs::memory(nterm_sysmon::private_memory(), nterm_sysmon::heap(), &panes, nterm_git::cached_answers()));
                     }
                 }
                 self.reload_config();
@@ -5402,7 +5431,10 @@ impl ApplicationHandler<UserEvent> for App {
                     Self::update_link(state, self.config.links.file_paths);
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => self.handle_key(event_loop, event),
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.note_keys(&event);
+                self.handle_key(event_loop, event);
+            }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 if let Some(state) = self.state.as_mut() {
                     // Typing as much as a key press is, so its echo is drawn as soon.

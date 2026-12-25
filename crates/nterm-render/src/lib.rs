@@ -34,6 +34,12 @@ struct Globals {
     atlas: [f32; 2],
 }
 
+/// The window's next frame, from [`Renderer::next_frame`].
+pub struct Frame(wgpu::SurfaceTexture);
+
+/// What to draw in it.
+pub struct Drawn(wgpu::CommandBuffer);
+
 pub struct Renderer {
     /// The window's surface; `None` for offscreen rendering (screenshots, tests).
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
@@ -356,9 +362,12 @@ impl Renderer {
         }
     }
 
-    /// Draw `ui` to the window. Ok(false): the frame was skipped (the window is
-    /// hidden or the swapchain was rebuilt); draw again shortly.
-    pub fn render<T: alacritty_terminal::event::EventListener>(&mut self, ui: &Ui<'_, T>) -> Result<bool> {
+    /// Wait until the window takes another frame, which can be a second while the display
+    /// is off. Don't hold a terminal's lock meanwhile: the thread that reads its output
+    /// doesn't sleep until it gets that, it keeps trying as fast as it can.
+    /// None: no frame now (the window is hidden or the swapchain was rebuilt); draw again
+    /// shortly.
+    pub fn next_frame(&mut self) -> Result<Option<Frame>> {
         let Some((surface, config)) = &self.surface else {
             return Err(anyhow!("headless renderer: use render_to_rgba"));
         };
@@ -370,20 +379,28 @@ impl Renderer {
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 log::debug!("frame skipped: window occluded or GPU busy");
-                return Ok(false);
+                return Ok(None);
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 log::info!("swapchain outdated or lost; rebuilding it");
                 surface.configure(&self.device, config);
-                return Ok(false);
+                return Ok(None);
             }
             wgpu::CurrentSurfaceTexture::Validation => return Err(anyhow!("surface validation error")),
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let encoder = self.draw(ui, &view);
-        self.queue.submit([encoder.finish()]);
-        self.queue.present(frame);
-        Ok(true)
+        Ok(Some(Frame(frame)))
+    }
+
+    /// Record how `ui` is drawn. This is all that needs the terminals; [`Self::present`]
+    /// shows it.
+    pub fn draw_frame<T: alacritty_terminal::event::EventListener>(&mut self, ui: &Ui<'_, T>, frame: &Frame) -> Drawn {
+        let view = frame.0.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Drawn(self.draw(ui, &view).finish())
+    }
+
+    pub fn present(&self, frame: Frame, drawn: Drawn) {
+        self.queue.submit([drawn.0]);
+        self.queue.present(frame.0);
     }
 
     /// Draw `ui` offscreen and return the pixels as tightly packed RGBA rows.

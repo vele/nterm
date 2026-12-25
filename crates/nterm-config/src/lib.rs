@@ -258,11 +258,13 @@ pub struct StatusBarConfig {
     pub refresh_ms: u64,
     /// Show your Claude plan's weekly usage, read with Claude Code's login.
     pub claude_usage: bool,
+    /// Show the key combination you just pressed.
+    pub keys: bool,
 }
 
 impl Default for StatusBarConfig {
     fn default() -> Self {
-        Self { enabled: true, refresh_ms: 1000, claude_usage: true }
+        Self { enabled: true, refresh_ms: 1000, claude_usage: true, keys: true }
     }
 }
 
@@ -529,6 +531,7 @@ const DEFAULT_CONFIG: &str = r##"# nterm configuration. Saved changes apply live
 # enabled = true
 # refresh_ms = 1000
 # claude_usage = true   # weekly Claude plan usage, read with Claude Code's own login
+# keys = true           # the key combination you just pressed, such as Ctrl+Shift+S; never plain typing
 
 [panels]
 # ci_repos = ["owner/repo"]   # the CI tab always shows these, besides the repos open in panes

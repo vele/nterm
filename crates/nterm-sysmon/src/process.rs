@@ -28,6 +28,34 @@ pub fn private_memory() -> Option<u64> {
     }
 }
 
+/// How much of the heap is in use, and how much of it Windows has set aside, in bytes:
+/// what nterm's own data takes, without the graphics driver's. `None` elsewhere.
+pub fn heap() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct HeapSummaryInfo {
+            size: u32,
+            allocated: usize,
+            committed: usize,
+            reserved: usize,
+            max_reserve: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetProcessHeap() -> isize;
+            fn HeapSummary(heap: isize, flags: u32, summary: *mut HeapSummaryInfo) -> i32;
+        }
+        let mut s = HeapSummaryInfo { size: std::mem::size_of::<HeapSummaryInfo>() as u32, ..Default::default() };
+        // Safety: the process's own heap is always there, and `s` is what the call fills.
+        let ok = unsafe { HeapSummary(GetProcessHeap(), 0, &mut s) } != 0;
+        ok.then_some((s.allocated as u64, s.committed as u64))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 /// Memory that isn't a file's, in RAM or swapped out, from Linux's `/proc/<pid>/status`.
 fn anonymous_memory(status: &str) -> Option<u64> {
     let field = |name: &str| {
@@ -51,6 +79,17 @@ mod tests {
         // Other tests of this process come and go meanwhile, but not with this much.
         assert!((150 << 20..300 << 20).contains(&(with - before)), "{before}, then {with}");
         assert_eq!(block[block.len() / 2], 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_heap_has_what_we_allocate() {
+        let before = heap().unwrap();
+        let blocks = std::hint::black_box((0..5000).map(|_| vec![1u8; 4096]).collect::<Vec<_>>());
+        let with = heap().unwrap();
+        assert!((15 << 20..40 << 20).contains(&(with.0 - before.0)), "{before:?}, then {with:?}");
+        assert!(with.1 >= with.0);
+        assert_eq!(blocks.len(), 5000);
     }
 
     #[test]

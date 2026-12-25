@@ -20,10 +20,11 @@ pub fn create(dir: &Path) -> io::Result<File> {
 /// What nterm's memory goes to, for the hourly line: its private bytes, each pane's lines
 /// of history by columns (`?` while a full-screen program hides the history), and how
 /// many of GitHub's answers it keeps and their bytes.
-pub fn memory(private: Option<u64>, panes: &[(Option<usize>, usize)], (answers, bytes): (usize, usize)) -> String {
+pub fn memory(private: Option<u64>, heap: Option<(u64, u64)>, panes: &[(Option<usize>, usize)], (answers, bytes): (usize, usize)) -> String {
     let private = private.map(|b| format!("{} MB private; ", b >> 20)).unwrap_or_default();
+    let heap = heap.map(|(used, all)| format!("{} of {} MB heap in use; ", used >> 20, all >> 20)).unwrap_or_default();
     let panes: Vec<String> = panes.iter().map(|(lines, cols)| format!("{}x{cols}", lines.map_or("?".into(), |n| n.to_string()))).collect();
-    format!("{private}history {}; {answers} GitHub answers kept, {} KB", panes.join(" "), bytes.div_ceil(1024))
+    format!("{private}{heap}history {}; {answers} GitHub answers kept, {} KB", panes.join(" "), bytes.div_ceil(1024))
 }
 
 /// The process a log belongs to, from its name; `Some(None)` for the logs of nterm
@@ -64,8 +65,8 @@ mod tests {
     #[test]
     fn says_where_the_memory_goes() {
         let panes = [(Some(10_000), 214), (None, 106), (Some(0), 107)];
-        assert_eq!(memory(Some(512 << 20), &panes, (14, 1_200_000)), "512 MB private; history 10000x214 ?x106 0x107; 14 GitHub answers kept, 1172 KB");
-        assert_eq!(memory(None, &panes[..1], (0, 0)), "history 10000x214; 0 GitHub answers kept, 0 KB");
+        assert_eq!(memory(Some(512 << 20), Some((300 << 20, 350 << 20)), &panes, (14, 1_200_000)), "512 MB private; 300 of 350 MB heap in use; history 10000x214 ?x106 0x107; 14 GitHub answers kept, 1172 KB");
+        assert_eq!(memory(None, None, &panes[..1], (0, 0)), "history 10000x214; 0 GitHub answers kept, 0 KB");
     }
 
     #[test]
