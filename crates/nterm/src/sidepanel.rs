@@ -1188,6 +1188,13 @@ pub fn a32(p: &Palette, fleet: &crate::a32::Fleet, now: SystemTime) -> Content {
             let gb = |b: f64| b / 1_073_741_824.0;
             c.push(SideItem::Bar { label: "Memory".into(), value: v, text: format!("{:.1} of {:.0} GB", gb(used), gb(limit)), color: load_color(p, v) }, None);
         }
+        if let Some((free, total)) = i.disk.filter(|(_, t)| *t > 0.0) {
+            let v = (1.0 - free / total).clamp(0.0, 1.0) as f32;
+            let gb = |b: f64| b / 1_073_741_824.0;
+            // Under 10 GB the tenths count.
+            let free = if gb(free) < 10.0 { format!("{:.1}", gb(free)) } else { format!("{:.0}", gb(free)) };
+            c.push(SideItem::Bar { label: "Disk".into(), value: v, text: format!("{free} GB free of {:.0}", gb(total)), color: load_color(p, v) }, None);
+        }
         let (agents, execs): (Vec<_>, Vec<_>) = i.jobs.iter().partition(|j| j.kind != "exec");
         for j in agents.iter().take(6) {
             let took = j.started_at.map(|t| format!(" · {}", since(now, t))).unwrap_or_default();

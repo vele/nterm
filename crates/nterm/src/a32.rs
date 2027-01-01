@@ -1,10 +1,10 @@
-//! agent-32 instances for the side panel: status, CPU and memory, the jobs
-//! and agents running on each, and the workspace's balance.
+//! agent-32 instances for the side panel: status, CPU, memory and disk, the
+//! jobs and agents running on each, and the workspace's balance.
 //!
 //! The API key is `A32_API_KEY` (with `A32_URL`) from nterm's environment, else
 //! from the a32 CLI's env file (`~/.config/a32/env`, also in WSL homes). Only
-//! passive endpoints are polled (`/usage`, `/jobs`): watching never wakes an
-//! instance or keeps it awake.
+//! passive endpoints are polled (`/usage`, `/jobs`, `/diagnostics/sandbox`):
+//! watching never wakes an instance or keeps it awake.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -35,6 +35,8 @@ pub struct Instance {
     pub cpu: Option<(f64, f64)>,
     /// Bytes used / limit.
     pub memory: Option<(f64, f64)>,
+    /// Bytes free / in all, on the volume with the home folder.
+    pub disk: Option<(f64, f64)>,
     pub jobs: Vec<Job>,
 }
 
@@ -197,7 +199,10 @@ fn poll(shared: &Mutex<(Fleet, bool)>, rx: &Receiver<Msg>, find: impl Fn() -> Re
         if let Ok(mut s) = shared.lock() {
             let note = s.0.note.take();
             match fetched {
-                Ok(f) => s.0 = Fleet { note, ..f },
+                Ok(mut f) => {
+                    keep_disks(&mut f.instances, &s.0.instances);
+                    s.0 = Fleet { note, ..f };
+                }
                 Err(e) => {
                     s.0.error = Some(e);
                     s.0.busy = false;
@@ -232,35 +237,63 @@ fn fetch(l: &Login) -> Result<Fleet, String> {
             fleet.spend = b["burn_hourly_uc"].as_f64().filter(|v| *v > 0.0).map(|v| format!("{}/h", money(v, 3, currency)));
         }
     }
-    for i in list["instances"].as_array().into_iter().flatten() {
-        let s = |k: &str| i[k].as_str().unwrap_or_default().to_string();
-        let mut inst = Instance {
-            id: s("id"),
-            name: s("name"),
-            plan: s("plan"),
-            status: if i["sleeping"].as_bool() == Some(true) { "asleep".into() } else { s("status") },
-            message: s("status_message"),
-            suspended: i["suspended"].as_bool() == Some(true),
-            hourly_uc: i["hourly_uc"].as_f64().unwrap_or(0.0),
-            last_active: i["last_active_at"].as_str().and_then(parse_time),
-            url: s("url"),
-            cpu: None,
-            memory: None,
-            jobs: Vec::new(),
-        };
-        if inst.running() {
-            let id = inst.id.clone();
-            if let Ok(u) = get(&format!("/v1/instances/{id}/usage")) {
-                inst.cpu = u["cpu"]["cores"].as_f64().zip(u["cpu"]["limit_cores"].as_f64());
-                inst.memory = u["memory"]["used_bytes"].as_f64().zip(u["memory"]["limit_bytes"].as_f64());
-            }
-            if let Ok(j) = get(&format!("/v1/instances/{id}/jobs?limit=40")) {
-                inst.jobs = j["jobs"].as_array().into_iter().flatten().filter(|j| j["status"] == "running").map(job).collect();
-            }
-        }
-        fleet.instances.push(inst);
+    let list = list["instances"].as_array().map(Vec::as_slice).unwrap_or_default();
+    // Several at a time: each takes a second or two to answer everything.
+    for some in list.chunks(8) {
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = some.iter().map(|i| scope.spawn(|| instance(i, &get))).collect();
+            fleet.instances.extend(asked.into_iter().filter_map(|a| a.join().ok()));
+        });
     }
     Ok(fleet)
+}
+
+/// An instance from the list, and if it runs, what it says about itself.
+fn instance(i: &Value, get: &impl Fn(&str) -> Result<Value, String>) -> Instance {
+    let s = |k: &str| i[k].as_str().unwrap_or_default().to_string();
+    let mut inst = Instance {
+        id: s("id"),
+        name: s("name"),
+        plan: s("plan"),
+        status: if i["sleeping"].as_bool() == Some(true) { "asleep".into() } else { s("status") },
+        message: s("status_message"),
+        suspended: i["suspended"].as_bool() == Some(true),
+        hourly_uc: i["hourly_uc"].as_f64().unwrap_or(0.0),
+        last_active: i["last_active_at"].as_str().and_then(parse_time),
+        url: s("url"),
+        cpu: None,
+        memory: None,
+        disk: None,
+        jobs: Vec::new(),
+    };
+    if inst.running() {
+        let base = format!("/v1/instances/{}", inst.id);
+        if let Ok(u) = get(&format!("{base}/usage")) {
+            inst.cpu = u["cpu"]["cores"].as_f64().zip(u["cpu"]["limit_cores"].as_f64());
+            inst.memory = u["memory"]["used_bytes"].as_f64().zip(u["memory"]["limit_bytes"].as_f64());
+        }
+        // `/status` has the disk too, in a hundred times the bytes.
+        if let Ok(d) = get(&format!("{base}/diagnostics/sandbox")) {
+            inst.disk = disk(&d);
+        }
+        if let Ok(j) = get(&format!("{base}/jobs?limit=40")) {
+            inst.jobs = j["jobs"].as_array().into_iter().flatten().filter(|j| j["status"] == "running").map(job).collect();
+        }
+    }
+    inst
+}
+
+/// Free and total bytes of the volume that stays when the instance restarts.
+fn disk(sandbox: &Value) -> Option<(f64, f64)> {
+    let d = sandbox["disks"].as_array()?.iter().find(|d| d["persistent"] == true)?;
+    d["free_bytes"].as_f64().zip(d["total_bytes"].as_f64())
+}
+
+/// What's on a disk stays as it was while its instance sleeps or restarts.
+fn keep_disks(new: &mut [Instance], old: &[Instance]) {
+    for i in new.iter_mut().filter(|i| i.disk.is_none()) {
+        i.disk = old.iter().find(|o| o.id == i.id).and_then(|o| o.disk);
+    }
 }
 
 fn job(j: &Value) -> Job {
@@ -365,7 +398,7 @@ mod tests {
         let f = fetch(&login(&[], "").unwrap().login).unwrap();
         println!("workspace {:?} balance {:?}", f.workspace, f.balance);
         for i in &f.instances {
-            println!("{} {} {} cpu {:?} jobs {}", i.name, i.plan, i.status, i.cpu, i.jobs.len());
+            println!("{} {} {} cpu {:?} disk {:?} jobs {}", i.name, i.plan, i.status, i.cpu, i.disk, i.jobs.len());
             for j in i.jobs.iter().filter(|j| j.kind != "exec").take(3) {
                 println!("   {} {:.60} in {}", j.kind, j.what, j.cwd);
             }
@@ -434,6 +467,49 @@ mod tests {
         poller.join().unwrap();
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(shared.lock().unwrap().0.error, None);
+    }
+
+    /// Every instance in the list's order with its own figures; one that sleeps isn't
+    /// asked, and keeps the disk it had.
+    #[test]
+    fn instances_say_how_full_their_disk_is() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut stream = stream.unwrap();
+                let head: Vec<String> = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let path = head[0].split(' ').nth(1).unwrap().to_string();
+                let body = if path == "/v1/instances" {
+                    let list: Vec<Value> = (0..12).map(|n| serde_json::json!({"id": format!("i{n}"), "status": "running", "sleeping": n == 5})).collect();
+                    serde_json::json!({ "instances": list })
+                } else if let Some(n) = path.strip_prefix("/v1/instances/i").and_then(|p| p.strip_suffix("/diagnostics/sandbox")) {
+                    let free: u64 = n.parse().unwrap();
+                    serde_json::json!({"disks": [{"path": "/tmp", "total_bytes": 1, "free_bytes": 1, "persistent": false}, {"path": "/home/agent", "total_bytes": 100, "free_bytes": free, "persistent": true}]})
+                } else {
+                    serde_json::json!({})
+                };
+                log.lock().unwrap().push(path);
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut fleet = fetch(&Login { url, key: "k".into() }).unwrap();
+        let disks: Vec<_> = fleet.instances.iter().map(|i| (i.id.clone(), i.disk)).collect();
+        let want: Vec<_> = (0..12).map(|n| (format!("i{n}"), (n != 5).then_some((f64::from(n), 100.0)))).collect();
+        assert_eq!(disks, want);
+        assert!(!asked.lock().unwrap().iter().any(|p| p.contains("/i5/")), "asleep");
+
+        let mut before = fleet.instances.clone();
+        before[5].disk = Some((42.0, 100.0));
+        before[6].disk = Some((1.0, 100.0));
+        keep_disks(&mut fleet.instances, &before);
+        assert_eq!(fleet.instances[5].disk, Some((42.0, 100.0)));
+        assert_eq!(fleet.instances[6].disk, Some((6.0, 100.0)), "a new figure wins");
+        assert_eq!(disk(&serde_json::json!({"state": "unsupported"})), None);
     }
 
     #[test]

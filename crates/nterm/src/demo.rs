@@ -679,7 +679,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
 
     use crate::a32::{Fleet, Instance, Job as A32Job};
     let agent = |dir: &str, mins: u64| A32Job { id: String::new(), kind: "claude".into(), what: dir.into(), cwd: String::new(), model: Some("opus-5-6".into()), started_at: Some(ago(mins * 60)) };
-    let inst = |name: &str, plan: &str, status: &str, cpu, mem, jobs| Instance {
+    let inst = |name: &str, plan: &str, status: &str, cpu, mem, disk, jobs| Instance {
         id: format!("i-{name}"),
         name: name.into(),
         plan: plan.into(),
@@ -691,6 +691,7 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
         url: String::new(),
         cpu,
         memory: mem,
+        disk,
         jobs,
     };
     let fleet = Fleet {
@@ -701,10 +702,11 @@ fn render_side_panels(dir: &Path, r: &mut Renderer, term: &Term<VoidListener>) -
                 "running",
                 Some((8.8, 16.0)),
                 Some((5.1e9, 17.2e9)),
+                Some((24.3e9, 42.1e9)),
                 vec![agent("api_142", 12), agent("web_88", 4), A32Job { id: String::new(), kind: "exec".into(), what: "cargo test --workspace".into(), cwd: String::new(), model: None, started_at: Some(ago(40)) }],
             ),
-            inst("review", "pro-40gb", "running", Some((14.6, 16.0)), Some((12.9e9, 17.2e9)), vec![agent("api_139", 31)]),
-            inst("scratch", "pro-40gb", "asleep", None, None, Vec::new()),
+            inst("review", "pro-40gb", "running", Some((14.6, 16.0)), Some((12.9e9, 17.2e9)), Some((3.4e9, 42.1e9)), vec![agent("api_139", 31)]),
+            inst("scratch", "pro-40gb", "asleep", None, None, Some((11.9e9, 42.1e9)), Vec::new()),
         ],
         workspace: Some("Personal".into()),
         balance: Some("€18.40".into()),

@@ -95,7 +95,7 @@ so you can search back through days of output.
   you've run it (or click to refresh). When GitHub can't be reached, the last list stays, with the error
   below it. The **a32**
   tab lists your agent-32 instances with CPU,
-  memory and the Claude/Codex agents running on each, buttons to start, stop, restart or
+  memory, free disk space and the Claude/Codex agents running on each, buttons to start, stop, restart or
   wake them, and Shell / Chat to open `a32 shell` / `a32 chat` in a tab (the key comes
   from `A32_API_KEY` or `~/.config/a32/env`; watching never wakes an instance). The
   **Vault** tab browses HashiCorp Vault (KV v1 and v2, `VAULT_ADDR` + `VAULT_TOKEN` or
